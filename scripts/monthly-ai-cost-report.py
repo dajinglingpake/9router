@@ -183,12 +183,11 @@ def platform_costs(snapshot, profile, extras):
         if type(count) is not int or count < 0:
             raise ValueError(f"{provider} 的账号数必须是非负整数。")
         unit = cents(rule["unit_cny"])
-        pools[provider] = (count, count * unit, rule.get("label", LABELS.get(provider, provider)),
-                           f"{count} 个 × {money(unit)} 元")
+        pools[provider] = (count * unit, f"{count} 个 × {money(unit)} 元")
     for provider, value in extras.get("platform_bills_cny", {}).items():
         if provider in pools:
             raise ValueError(f"{provider} 已按账号计费，请保留一种付款口径。")
-        pools[provider] = (None, cents(value), LABELS.get(provider, provider), "平台账单")
+        pools[provider] = (cents(value), "平台账单")
     return pools
 
 
@@ -223,9 +222,9 @@ def calculate(snapshot, profile, extras):
         own[name] += amount
         own_by_provider[provider] += amount
 
-    shares = {provider: allocate(pool[1], weights[provider]) for provider, pool in pools.items()}
+    shares = {provider: allocate(pool[0], weights[provider]) for provider, pool in pools.items()}
     shared_by_name = {name: sum(values.get(name, 0) for values in shares.values()) for name in calls_by_name}
-    shared_paid = sum(pool[1] for pool in pools.values())
+    shared_paid = sum(pool[0] for pool in pools.values())
     independent_paid = sum(own.values())
     paid = shared_paid + independent_paid
     displayed_shared = sum(shared_by_name.values())
@@ -311,8 +310,8 @@ def render(snapshot, profile, result, output):
     for provider in sorted(providers, key=lambda name: (-totals.get(name, [0, 0])[1], name)):
         calls, cost = totals.get(provider, (0, Decimal(0)))
         pool = pools.get(provider)
-        known = (pool[1] if pool else 0) + independent[provider]
-        basis = [pool[3]] if pool else []
+        known = (pool[0] if pool else 0) + independent[provider]
+        basis = [pool[1]] if pool else []
         if independent[provider]:
             basis.append(f"独立账号 {money(independent[provider])} 元")
         if provider in zero and not pool:
@@ -323,11 +322,6 @@ def render(snapshot, profile, result, output):
                  percent(total_usd, total_usd), money(result["paid"]), ""))
     table(("平台", "调用（次）", "API 折算（美元）", "折算占比（%）", "费用（元）", "费用依据"),
           rows, (2.6, 2.2, 3.2, 2.75, 2.75, 3.9), left_columns=(0, 5))
-    doc.add_paragraph("共享平台费用汇总", "Heading 2")
-    shared_rows = [(pool[2], str(pool[0]) if pool[0] is not None else "—", money(pool[1]))
-                   for _, pool in sorted(pools.items())]
-    shared_rows.append(("合计", str(sum(pool[0] or 0 for pool in pools.values())), money(result["shared_paid"])))
-    table(("共享平台", "账号数（个）", "费用（元）"), shared_rows, (8.8, 3.5, 5.1))
     if result["unallocated"]:
         doc.add_paragraph(f"未分摊费用 {money(result['unallocated'])} 元")
 

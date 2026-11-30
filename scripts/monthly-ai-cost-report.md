@@ -48,7 +48,7 @@ Codex 共享账号按启用的 Plus 计数，Kimi 按启用账号计数。套餐
 
 ```json
 {
-  "shared": { "codex": { "plan": "plus", "unit_cny": "120.00", "label": "Codex Plus" } },
+  "shared": { "codex": { "plan": "plus", "unit_cny": "120.00" } },
   "zero_cost": { "openai": "赠送额度" },
   "exclude": []
 }
