@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { formatResetTime, getRemainingPercentage } from "./utils";
 
 const PAGE_SIZE = 10;
+const estimateUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 /**
  * Format reset time display (Today, 12:00 PM)
@@ -152,6 +153,7 @@ export default function QuotaTable({
         {currentPageRows.map((quota) => {
           const isUnlimited = quota.unlimited === true;
           const isCreditBalance = quota.isCreditBalance === true;
+          const dollars = quota.codexQuotaDollars;
           const colors = isCreditBalance
             ? { text: "text-blue-600 dark:text-blue-400", bg: "bg-blue-500", bgLight: "bg-blue-500/10", emoji: "💰" }
             : getColorClasses(quota.colorPercentage ?? quota.remaining);
@@ -204,7 +206,7 @@ export default function QuotaTable({
           return (
             <div
               key={`${quota.name}-${quota.index}`}
-              className={`flex items-center gap-2 border-b border-black/5 dark:border-white/5 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${cellPad}`}
+              className={`flex items-center gap-x-2 border-b border-black/5 dark:border-white/5 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors ${dollars ? "flex-wrap gap-y-1" : ""} ${cellPad}`}
             >
               {/* Name */}
               <div className="flex w-36 min-w-0 items-center gap-1.5">
@@ -284,6 +286,14 @@ export default function QuotaTable({
                     visibility_off
                   </span>
                 </button>
+              )}
+              {dollars && (
+                <div className="flex basis-full flex-wrap gap-x-2 pl-4 text-[10px] tabular-nums text-text-muted" title="美元等值按近 14 天记录的 API 费用和额度降幅估算">
+                  {dollars.fullUsd === null ? "API 等值样本不足" : <>
+                    <span>API 满额约 {estimateUsd.format(dollars.fullUsd)}</span>
+                    {dollars.remainingUsd !== null && <span>剩余约 {estimateUsd.format(dollars.remainingUsd)}</span>}
+                  </>}
+                </div>
               )}
             </div>
           );

@@ -44,26 +44,24 @@ export default function CodexQuotaSummary() {
     };
   }, [refresh]);
 
-  return <Card className="mb-4" padding="sm" aria-label="Codex 额度汇总">
+  return <Card className="mb-4" padding="sm" aria-label="Codex 共享额度汇总">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 className="text-lg font-semibold text-text-primary">Codex 额度汇总</h2>
-        <p className="text-xs text-text-muted">汇总所有已启用的 Codex 账号，共享额度按套餐分组。</p>
+        <h2 className="text-lg font-semibold text-text-primary">Codex 共享额度汇总</h2>
+        <p className="text-xs text-text-muted">按套餐汇总所有已启用的共享账号。</p>
       </div>
       <Button size="sm" variant="secondary" icon="refresh" disabled={loading} onClick={() => refresh(true)}>刷新额度</Button>
     </div>
     {error && <p role="alert" className="mt-3 text-sm text-red-500">{error}{summary ? "，下方保留上次结果。" : ""}</p>}
-    {loading && !summary && <p role="status" className="mt-3 text-sm text-text-muted">正在汇总 Codex 额度…</p>}
+    {loading && !summary && <p role="status" className="mt-3 text-sm text-text-muted">正在汇总共享额度…</p>}
     {summary && <>
       <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-text-muted">
-        <span>启用账号：{summary.accountCount} 个</span>
         <span>共享账号：{summary.sharedAccountCount} 个</span>
-        <span>专用账号：{summary.dedicatedAccountCount} 个</span>
         <span>更新时间：{new Date(summary.generatedAt).toLocaleTimeString("zh-CN", { hour12: false })}</span>
       </div>
-      {!summary.accountCount && <p className="mt-3 text-sm text-text-muted">暂无启用的 Codex 账号。</p>}
-      <CodexSharedQuotaGroups summary={summary} showEstimates />
-      {summary.accountCount > 0 && <p className="mt-3 text-xs text-text-muted">美元等值使用近 14 天 9Router 记录的 API 费用，在同一重置周期内观察到至少 5 个百分点的额度降幅后计算。其他客户端的用量也可能影响估算。</p>}
+      {!summary.sharedAccountCount && <p className="mt-3 text-sm text-text-muted">暂无启用的共享 Codex 账号。</p>}
+      <CodexSharedQuotaGroups summary={summary} />
+      {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">美元等值使用近 14 天 9Router 记录的 API 费用，在同一重置周期内观察到至少 5 个百分点的额度降幅后计算。其他客户端的用量也可能影响估算。</p>}
       {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">5 小时与每周分别判断告警，同时触发合并通知。</p>}
     </>}
   </Card>;

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_QUOTA_WINDOW_SECONDS as periods } from "open-sse/config/local/codexQuotaWindows.js";
 import { estimateCodexQuota } from "@/lib/local/codexQuotaEstimate.js";
 import { buildCodexQuotaSummary } from "@/lib/local/codexQuotaSummary.js";
+import { parseQuotaData } from "@/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 
 const loadUsage = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/providerUsage.js", () => ({ loadConnectionUsage: loadUsage }));
@@ -127,6 +128,30 @@ describe("Codex quota usage logging", () => {
     expect(group.session.dollars.remainingUsd).toBeCloseTo(rows[1].cost / 0.10 * 0.88);
     expect(group.weekly.dollars.fullUsd).toBeCloseTo(rows[1].cost / 0.05);
     expect(group.weekly.dollars.remainingUsd).toBeCloseTo(rows[1].cost / 0.05 * 0.94);
+
+    const key = await db.createApiKey("Quota fixture owner", "quota-test");
+    await db.updateProviderConnection(connection.id, { exclusiveApiKeyIds: [key.id] });
+    const { groups: [dedicated] } = await loadCodexQuotaSummary({ force: true, includeEstimates: true });
+    expect(dedicated.scope).toBe("dedicated");
+    expect(dedicated.session.dollars).toBeUndefined();
+    expect(dedicated.weekly.dollars).toBeUndefined();
+
+    const { GET } = await import("@/app/api/usage/[connectionId]/route.js");
+    const requestUsage = async () => (await GET(new Request(`http://localhost/api/usage/${connection.id}`), {
+      params: Promise.resolve({ connectionId: connection.id }),
+    })).json();
+    const usage = await requestUsage();
+    const quotas = parseQuotaData("codex", usage);
+    const session = quotas.find(row => row.quotaType === "session");
+    const weekly = quotas.find(row => row.quotaType === "weekly");
+    expect(session.codexQuotaDollars.fullUsd).toBeCloseTo(rows[1].cost / 0.10);
+    expect(weekly.codexQuotaDollars.remainingUsd).toBeCloseTo(rows[1].cost / 0.05 * 0.94);
+
+    const weeklyQuota = quota("weekly", 91);
+    loadUsage.mockResolvedValueOnce({
+      plan: "plus", quotas: { session: { ...weeklyQuota, sharedWith: "weekly" }, weekly: weeklyQuota },
+    });
+    expect((await requestUsage()).codexQuotaDollars).not.toHaveProperty("session");
   });
 
   it("gives completions during an in-flight read a fresh, shared sample", async () => {

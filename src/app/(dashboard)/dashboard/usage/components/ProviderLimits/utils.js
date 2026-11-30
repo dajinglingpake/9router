@@ -591,6 +591,7 @@ export function parseQuotaData(provider, data) {
               total: quota.total || 0,
               remaining: quota.remaining,
               resetAt: quota.resetAt || null,
+              codexQuotaDollars: data.codexQuotaDollars?.[quotaType],
             });
           });
         }

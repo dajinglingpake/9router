@@ -24,7 +24,7 @@ function QuotaDollars({ dollars }) {
   </div>;
 }
 
-function QuotaMetric({ title, quota, accountCount, showEstimates }) {
+function QuotaMetric({ title, quota, accountCount }) {
   const known = quota.knownAccounts > 0;
   const color = quota.remainingPercent <= 10 ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400";
   return <div className="min-w-0 rounded-xl border border-border-subtle bg-bg p-4">
@@ -41,21 +41,21 @@ function QuotaMetric({ title, quota, accountCount, showEstimates }) {
     </>}
     {quota.accountCount < accountCount && <p className="mt-2 text-xs text-text-muted">此周期适用于 {quota.accountCount} / {accountCount} 个账号</p>}
     {quota.knownAccounts < quota.accountCount && <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">已获取 {quota.knownAccounts} / {quota.accountCount} 个账号，汇总尚不完整</p>}
-    {showEstimates && <QuotaDollars dollars={quota.dollars} />}
+    <QuotaDollars dollars={quota.dollars} />
   </div>;
 }
 
-export default function CodexSharedQuotaGroups({ summary, showEstimates = false }) {
-  const groups = summary.groups.filter(group => group.scope === "shared" || showEstimates);
+export default function CodexSharedQuotaGroups({ summary }) {
+  const groups = summary.groups.filter(group => group.scope === "shared");
   return <>
     {groups.map(group => {
-      const title = group.scope === "shared" ? `共享额度 · ${planLabel(group.plan)}` : `专用额度 · ${group.name} · ${planLabel(group.plan)}`;
+      const title = `共享额度 · ${planLabel(group.plan)}`;
       return <section key={group.key} aria-label={title} className="mt-4">
         <h3 className="mb-2 text-sm font-medium text-text-main">{title} · {group.accountCount} 个账号<span className="ml-2 text-xs text-text-muted">已耗尽 {group.depletedAccounts} 个</span></h3>
         {group.sharedWeeklyAccounts > 0 && <p className="mb-2 text-xs text-text-muted">{group.sharedWeeklyAccounts === group.accountCount ? "5 小时与每周使用同一份额度。" : `${group.sharedWeeklyAccounts} 个账号的 5 小时额度与周额度共用。`}</p>}
         <div className={`grid grid-cols-1 gap-3 ${group.session.accountCount && group.weekly.accountCount ? "sm:grid-cols-2" : ""}`}>
-          {group.session.accountCount > 0 && <QuotaMetric title="5 小时剩余" quota={group.session} accountCount={group.accountCount} showEstimates={showEstimates} />}
-          {group.weekly.accountCount > 0 && <QuotaMetric title="每周剩余" quota={group.weekly} accountCount={group.accountCount} showEstimates={showEstimates} />}
+          {group.session.accountCount > 0 && <QuotaMetric title="5 小时剩余" quota={group.session} accountCount={group.accountCount} />}
+          {group.weekly.accountCount > 0 && <QuotaMetric title="每周剩余" quota={group.weekly} accountCount={group.accountCount} />}
         </div>
       </section>;
     })}

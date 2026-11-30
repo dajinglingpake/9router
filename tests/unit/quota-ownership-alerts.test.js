@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   fetch: vi.fn(), settings: vi.fn(), connection: vi.fn(), connections: vi.fn(), keys: vi.fn(),
-  meta: new Map(), snapshot: vi.fn(), usage: vi.fn(),
+  meta: new Map(), snapshot: vi.fn(), usage: vi.fn(), usageRows: vi.fn(),
 }));
 vi.mock("undici", () => ({ fetch: mocks.fetch }));
 vi.mock("@/lib/db/repos/settingsRepo.js", () => ({ getSettings: mocks.settings }));
@@ -15,10 +15,15 @@ vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => ({
 }) }));
 vi.mock("@/sse/local/quotaRouting.js", () => ({ loadCodexQuotaSnapshot: mocks.snapshot }));
 vi.mock("@/lib/providerUsage.js", () => ({ loadConnectionUsage: mocks.usage, supportsConnectionUsage: () => true }));
-vi.mock("@/lib/db/repos/usageRepo.js", () => ({ getActiveRequests: async () => ({ activeRequests: [] }) }));
+vi.mock("@/lib/db/repos/usageRepo.js", () => ({
+  getActiveRequests: async () => ({ activeRequests: [] }),
+  getCodexQuotaUsageRows: mocks.usageRows,
+}));
 
 import { buildCodexQuotaSummary } from "@/lib/local/codexQuotaSummary.js";
 import { loadCodexQuotaSummary } from "@/lib/local/loadCodexQuotaSummary.js";
+import { loadCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates.js";
+import { GET as getDashboardSummary } from "@/app/api/usage/codex-summary/route.js";
 import { getCodexTotalQuotaAlerts, notifyCodexQuotaSummary } from "@/lib/alerts/codexQuota.js";
 import { getAccountAlerts, notifyAccountUsage, checkAccountAlerts } from "@/lib/alerts/monitor.js";
 import { notifyRequestError, queueAlert } from "@/lib/alerts/wecom.js";
@@ -58,6 +63,7 @@ beforeEach(async () => {
   ]);
   mocks.snapshot.mockResolvedValue(usage());
   mocks.usage.mockResolvedValue(usage());
+  mocks.usageRows.mockResolvedValue([]);
   mocks.fetch.mockImplementation(async () => {
     // Keep the sender's rate limiter out of these mocked transport tests.
     vi.setSystemTime(Date.now() + 5000);
@@ -95,6 +101,36 @@ describe("quota ownership summaries", () => {
     expect(result.groups[0].exclusiveApiKeyNames).toEqual(["Alice.User", "Bob.User（已停用）", "Alice.User"]);
     expect(JSON.stringify(result)).not.toMatch(/private-token|private-refresh|accessToken/);
     expect(mocks.snapshot).toHaveBeenCalledWith(expect.any(Object), { force: true });
+  });
+
+  it("answers the dashboard immediately when all accounts are dedicated, even on manual refresh", async () => {
+    mocks.connections.mockResolvedValue([alice, bob]);
+    const result = await getDashboardSummary(new Request("http://localhost/api/usage/codex-summary?force=1"));
+    expect(result.ok).toBe(true);
+    expect(await result.json()).toMatchObject({ sharedAccountCount: 0, groups: [] });
+    expect(mocks.snapshot).not.toHaveBeenCalled();
+    expect(mocks.usageRows).not.toHaveBeenCalled();
+    expect(mocks.keys).not.toHaveBeenCalled();
+  });
+
+  it("queries only shared accounts when dashboard results include estimates", async () => {
+    const result = await getDashboardSummary(new Request("http://localhost/api/usage/codex-summary"));
+    expect((await result.json()).groups).toMatchObject([{ scope: "shared", accountCount: 1 }]);
+    expect(mocks.snapshot).toHaveBeenCalledExactlyOnceWith(shared, { force: false });
+    expect(mocks.usageRows).toHaveBeenCalledExactlyOnceWith([shared.id], expect.any(Number));
+  });
+
+  it("reuses estimates until expiry and reloads immediately when the plan changes", async () => {
+    const id = "estimate-cache-fixture";
+    const now = Date.now();
+    await loadCodexQuotaEstimates([[id, usage()]], now);
+    await loadCodexQuotaEstimates([[id, usage(80)]], now + 60_000);
+    expect(mocks.usageRows).toHaveBeenCalledTimes(1);
+
+    await loadCodexQuotaEstimates([[id, { ...usage(), plan: "pro" }]], now + 120_000);
+    expect(mocks.usageRows).toHaveBeenCalledTimes(2);
+    await loadCodexQuotaEstimates([[id, { ...usage(), plan: "pro" }]], now + 420_000);
+    expect(mocks.usageRows).toHaveBeenCalledTimes(3);
   });
 
   it("preserves model-switch calculations for the selected shared or dedicated pool", () => {

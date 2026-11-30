@@ -9,7 +9,7 @@ export function remainingFraction(quota, now) {
   return Math.max(0, Math.min(1, (quota.total - quota.used) / quota.total));
 }
 
-function metric(values, estimates) {
+function metric(values, includeDollars) {
   const known = values.map(value => value.remaining).filter(Number.isFinite);
   const resets = values.map(value => value.resetAt).filter(Boolean).sort();
   const equivalentAccounts = known.reduce((sum, value) => sum + value, 0);
@@ -21,7 +21,7 @@ function metric(values, estimates) {
     knownResetAccounts: resets.length,
     earliestResetAt: resets[0] || null,
     latestResetAt: resets.at(-1) || null,
-    ...(estimates && { dollars: dollarMetric(values) }),
+    ...(includeDollars && { dollars: dollarMetric(values) }),
   };
 }
 
@@ -89,8 +89,8 @@ export function buildCodexQuotaSummary(connections, snapshots, now = Date.now(),
       accountCount: rows.length,
       depletedAccounts: rows.filter(row => row.session.remaining === 0 || row.weekly.remaining === 0).length,
       sharedWeeklyAccounts: rows.filter(row => row.sharedWeekly).length,
-      session: metric(rows.filter(row => row.session.applicable).map(row => row.session), estimates),
-      weekly: metric(rows.filter(row => row.weekly.applicable).map(row => row.weekly), estimates),
+      session: metric(rows.filter(row => row.session.applicable).map(row => row.session), estimates && group.scope === "shared"),
+      weekly: metric(rows.filter(row => row.weekly.applicable).map(row => row.weekly), estimates && group.scope === "shared"),
     })).sort((a, b) => b.scope.localeCompare(a.scope) || a.plan.localeCompare(b.plan) || a.key.localeCompare(b.key)),
   };
 }
