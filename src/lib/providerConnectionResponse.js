@@ -11,10 +11,15 @@ export function toProviderConnectionResponse(connection) {
   const accountPlan = getAccountPlan(connection);
   if (accountPlan) safe.accountPlan = accountPlan;
 
-  if (!usesAwsCredentialForm(connection.provider) || !connection.providerSpecificData) {
+  if (!connection.providerSpecificData) {
     return safe;
   }
 
-  const { sessionToken, ...providerSpecificData } = connection.providerSpecificData;
+  // Credentials that live inside providerSpecificData must never reach the client.
+  const { sessionToken, opendesignControlKey, ...providerSpecificData } = connection.providerSpecificData;
+  if (!usesAwsCredentialForm(connection.provider) && opendesignControlKey === undefined) {
+    return safe;
+  }
+
   return { ...safe, providerSpecificData };
 }

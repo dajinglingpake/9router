@@ -7,6 +7,7 @@ const { upstream, router } = vi.hoisted(() => ({ upstream: vi.fn(), router: vi.f
 vi.mock("open-sse/handlers/chatCore.js", () => ({ handleChatCore: upstream }));
 vi.mock("open-sse/handlers/systemoneCore.js", () => ({ handleSystemoneCore: router }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({ checkAndRefreshToken: async (_p, c) => c, updateProviderCredentials: vi.fn() }));
+vi.mock("@/lib/openaiModels", () => ({ resolveOpenAIModels: async () => ({ models: [] }) }));
 vi.mock("@/lib/providerUsage.js", () => ({ loadConnectionUsage: vi.fn().mockResolvedValue(null) }));
 vi.mock("@/lib/alerts/wecom.js", () => ({ notifyRequestError: vi.fn().mockResolvedValue(undefined) }));
 
@@ -28,6 +29,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await global._requestErrorWrites?.pending;
   global._dbAdapter?.instance?.close?.();
   delete global._dbAdapter;
@@ -175,6 +177,7 @@ describe("disabled combo API Key allowlist", () => {
   it("publishes disabled combo names and cc aliases only for allowed callers", async () => {
     const { owner, other, combo } = await whitelistFixture();
     const { GET } = await import("@/app/api/v1/models/route.js");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
     const names = async key => {
       const response = await GET(new Request("http://localhost/v1/models", { headers: key ? { Authorization: `Bearer ${key}` } : {} }));
       expect(response.status).toBe(200);

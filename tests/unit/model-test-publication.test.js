@@ -57,6 +57,12 @@ const passed = ["oc/muse-spark-1.2-contributor-free", "nvidia/nvidia/catalog-mod
 
 let db;
 beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    data: [
+      { id: "muse-spark-1.2-contributor-free", limit: { context: 280000, output: 12000 } },
+      { id: "big-pickle", limit: { context: 240000 } },
+    ],
+  })));
   db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE kv(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope, key));
     CREATE TABLE apiKeys(id TEXT, key TEXT, isActive INTEGER, accessRestricted INTEGER, allowedIps TEXT)`);
@@ -82,7 +88,10 @@ beforeEach(() => {
   fixture.ping.mockReset().mockImplementation(async model =>
     passed.includes(model) ? { ok: true, status: 200, latencyMs: 5 } : { ok: false, status: 429, error: "Quota exceeded" });
 });
-afterEach(() => db.close());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  db.close();
+});
 
 const request = (path, apiKey) => new Request(local + path, apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : undefined);
 const test = model => runTest(new Request(local + "/api/models/test", { method: "POST", body: JSON.stringify({ model }) }));
@@ -139,7 +148,12 @@ describe("model tests and public catalog visibility", () => {
     expect(available.results["deepseek-ai/catalog-model"].status).toBe("error");
 
     const untested = "oc/muse-spark-1.3-contributor-free";
-    const ids = await externalIds();
+    const entries = (await (await listModels(request("/v1/models"))).json()).data;
+    const ids = entries.map(model => model.id);
+    expect(entries.filter(model => model.id === passed[0])).toEqual([
+      expect.objectContaining({ context_length: 280000, max_completion_tokens: 12000 }),
+    ]);
+    expect(ids).toContain("oc/big-pickle");
     for (const model of passed) expect(ids.indexOf(model)).toBeLessThan(ids.indexOf(untested));
     for (const model of failed) expect(ids.indexOf(model)).toBeGreaterThan(ids.indexOf(untested));
 

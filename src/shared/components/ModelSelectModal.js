@@ -13,7 +13,7 @@ import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS,
 import { parseSearchQuery, matchesSearch } from "@/shared/utils/modelSearchFilter";
 import { getDeactivatedProviderIds } from "@/shared/utils/connectionStatus";
 import { useCodexModels } from "@/shared/hooks/useCodexModels";
-import { getPassthroughChatModels, NO_AUTH_PROVIDER_IDS } from "@/shared/utils/selectableModels";
+import { getPassthroughChatModels, NO_AUTH_PROVIDER_IDS, LIVE_CATALOG_PROVIDERS, liveModelCaps } from "@/shared/utils/selectableModels";
 
 // Provider order: OAuth first, then Free Tier, then API Key (matches dashboard/providers)
 const PROVIDER_ORDER = [
@@ -54,11 +54,6 @@ function getCircularComboNames(combos, comboContext) {
   );
 }
 
-// Providers with per-account live catalogs via /api/providers/[id]/models.
-// Static registry stays as fallback when live fetch fails or is empty.
-// zed added in #4244: its backend customResolver already returns live models
-// but the frontend omitted it, hiding Zed entirely from the Combo picker.
-const LIVE_CATALOG_PROVIDERS = ["cursor", "cline", "clinepass", "zed", "openai", "kimi", "kilocode", "gemini"];
 
 // Fetch a provider's account-scoped catalog for every active connection and merge
 // the results. Entries collapse by model id on purpose: two connections of the
@@ -192,6 +187,8 @@ export default function ModelSelectModal({
   const clineConnectionIds = liveConnectionIdsByProvider.cline;
   const clinepassConnectionIds = liveConnectionIdsByProvider.clinepass;
   const zedConnectionIds = liveConnectionIdsByProvider.zed;
+  const claudeConnectionIds = liveConnectionIdsByProvider.claude;
+  const commandcodeConnectionIds = liveConnectionIdsByProvider.commandcode;
 
   const { models: cursorModels } = useLiveProviderCatalog(isOpen, cursorConnectionIds, "Cursor");
   const { models: clineModels } = useLiveProviderCatalog(isOpen, clineConnectionIds, "Cline");
@@ -203,6 +200,8 @@ export default function ModelSelectModal({
   const { models: kiloModels } = useLiveProviderCatalog(isOpen, liveConnectionIdsByProvider.kilocode, "Kilo Code");
   const useChatCatalog = !kindFilter || kindFilter === "llm";
   const geminiCatalog = useLiveProviderCatalog(isOpen && useChatCatalog, liveConnectionIdsByProvider.gemini, "Gemini", "/api/providers/gemini/models?visible=1");
+  const { models: claudeModels } = useLiveProviderCatalog(isOpen, claudeConnectionIds, "Claude");
+  const { models: commandcodeModels } = useLiveProviderCatalog(isOpen, commandcodeConnectionIds, "CommandCode");
 
   const fetchCombos = async () => {
     try {
@@ -273,6 +272,20 @@ export default function ModelSelectModal({
   // Group models by provider with priority order
   const groupedModels = useMemo(() => {
     const groups = {};
+    // Keyed by provider id so a provider added to LIVE_CATALOG_PROVIDERS only needs
+    // its connection ids above, not another ternary.
+    const liveModelsByProvider = {
+      cursor: cursorModels,
+      cline: clineModels,
+      clinepass: clinepassModels,
+      zed: zedModels,
+      claude: claudeModels,
+      commandcode: commandcodeModels,
+      openai: openaiModels,
+      kimi: kimiModels,
+      kilocode: kiloModels,
+      codex: codexCatalog.models,
+    };
 
     // Kinds where the provider IS the model (no per-model selection needed)
     const PROVIDER_AS_MODEL_KINDS = new Set(["webSearch", "webFetch"]);
@@ -382,7 +395,9 @@ export default function ModelSelectModal({
             if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
           }
         } else {
-          combined = getPassthroughChatModels(providerId, customRegisteredModels, aliasModels, providerId === "kilocode" ? kiloModels : undefined);
+          const liveModels = liveModelsByProvider[providerId];
+          const catalog = providerId === "kilocode" || liveModels?.length > 0 ? liveModels : undefined;
+          combined = getPassthroughChatModels(providerId, customRegisteredModels, aliasModels, catalog);
         }
 
         if (combined.length > 0) {
@@ -447,7 +462,7 @@ export default function ModelSelectModal({
           hasModels: mergedModels.length > 0,
         };
       } else {
-        const liveModels = providerId === "codex" ? codexCatalog.models : providerId === "cursor" ? cursorModels : providerId === "cline" ? clineModels : providerId === "clinepass" ? clinepassModels : providerId === "zed" ? zedModels : providerId === "openai" ? openaiModels : providerId === "kimi" ? kimiModels : [];
+        const liveModels = liveModelsByProvider[providerId] || [];
         const useGeminiChatCatalog = providerId === "gemini" && useChatCatalog;
         const catalogOnly = providerId === "codex" || (useGeminiChatCatalog && geminiCatalog.freeOnly !== false);
         const hardcodedModels = useGeminiChatCatalog ? geminiCatalog.models : providerId === "codex" || liveModels.length > 0
@@ -476,7 +491,7 @@ export default function ModelSelectModal({
           .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, isCustom: true }));
 
         const merged = [
-          ...applyQoderModelNames(hardcodedModels, customModels, alias).map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) })),
+          ...applyQoderModelNames(hardcodedModels, customModels, alias).map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m), caps: liveModelCaps(m) })),
           ...(catalogOnly ? [] : customAliasModels),
           ...(catalogOnly ? [] : customRegisteredModels),
         ];
@@ -545,7 +560,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, openaiModels, kimiModels, kiloModels, geminiCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, openaiModels, kimiModels, kiloModels, geminiCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
