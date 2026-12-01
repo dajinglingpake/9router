@@ -40,9 +40,6 @@ import {
   getPaginationPageValue,
   getProviderOptions,
   reconcileConnectionsPage,
-  getQuotaCache,
-  setQuotaCache,
-  QUOTA_CACHE_KEY,
   REFRESH_INTERVAL_MS,
   CLAUDE_REFRESH_INTERVAL_MS,
   DEPLETED_QUOTA_THRESHOLD,
@@ -60,6 +57,10 @@ import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import GeminiQuota from "./GeminiQuota";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { runQuotaRequests } from "@/shared/utils/quotaRequests.js";
+
+const REQUEST_TIMEOUT_MS = 20_000;
+const REFRESH_SECONDS = REFRESH_INTERVAL_MS / 1000;
 
 // Maps the stored providerSpecificData.authMethod to a human label for Kiro.
 // Values come from the Kiro connect flows: builder-id/idc (device code),
@@ -163,6 +164,52 @@ function formatTimeRemaining(value) {
   return days > 0 ? `${days}d ${hours}h` : `${hours}h`;
 }
 
+function QuotaAutoRefresh({ enabled, ready, refreshing, onToggle, onRefresh }) {
+  const [countdown, setCountdown] = useState(REFRESH_SECONDS);
+
+  useEffect(() => {
+    if (!enabled || !ready || refreshing) return;
+    let timer;
+    function syncTimer() {
+      clearInterval(timer);
+      if (document.hidden) return;
+      setCountdown(REFRESH_SECONDS);
+      let deadline = Date.now() + REFRESH_INTERVAL_MS;
+      timer = setInterval(() => {
+        const remaining = Math.ceil((deadline - Date.now()) / 1000);
+        if (remaining > 0) {
+          setCountdown(remaining);
+          return;
+        }
+        deadline = Date.now() + REFRESH_INTERVAL_MS;
+        setCountdown(REFRESH_SECONDS);
+        void onRefresh();
+      }, 1000);
+    }
+    syncTimer();
+    document.addEventListener("visibilitychange", syncTimer);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncTimer);
+    };
+  }, [enabled, ready, refreshing, onRefresh]);
+
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2 text-xs transition-colors hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"
+      title={enabled ? "Disable auto-refresh" : "Enable auto-refresh"}
+    >
+      <span className={`material-symbols-outlined text-[14px] ${enabled ? "text-primary" : "text-text-muted"}`}>
+        {enabled ? "toggle_on" : "toggle_off"}
+      </span>
+      <span className="hidden text-text-primary sm:inline">Auto-refresh</span>
+      {enabled && <span className="text-[10px] text-text-muted tabular-nums">({refreshing ? REFRESH_SECONDS : countdown}s)</span>}
+    </button>
+  );
+}
+
 export default function ProviderLimits() {
   const { copied, copy } = useCopyToClipboard();
   const searchParams = useSearchParams();
@@ -175,11 +222,10 @@ export default function ProviderLimits() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [autoPingConfigs, setAutoPingConfigs] = useState({ claude: {}, codex: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
-  const [lastUpdated, setLastUpdated] = useState(null);
   const [hasHydratedAutoRefresh, setHasHydratedAutoRefresh] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
-  const [countdown, setCountdown] = useState(60);
   const [connectionsLoading, setConnectionsLoading] = useState(true);
+  const [connectionsError, setConnectionsError] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [togglingId, setTogglingId] = useState(null);
   const [resettingLimitId, setResettingLimitId] = useState(null);
@@ -232,12 +278,12 @@ export default function ProviderLimits() {
     providerFilteredConnections: 0,
   });
 
-  const intervalRef = useRef(null);
-  const countdownRef = useRef(null);
+  const refreshController = useRef(null);
   const tickCountRef = useRef(0);
 
   const fetchConnections = useCallback(
-    async (targetPage = page) => {
+    async (targetPage = page, signal) => {
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       try {
         const params = new URLSearchParams({
           page: String(targetPage),
@@ -253,11 +299,13 @@ export default function ProviderLimits() {
 
         const response = await fetch(
           `/api/providers/client?${params.toString()}`,
+          { signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
         );
         if (!response.ok) throw new Error("Failed to fetch connections");
 
         const data = await response.json();
-        const connectionList = data.connections || [];
+        if (signal?.aborted) return null;
+        const connectionList = Array.isArray(data.connections) ? data.connections : [];
         const nextPagination = getSafePagination(data.pagination, pageSize);
         const nextTotals = getSafeTotals(data.totals, connectionList.length);
 
@@ -266,33 +314,36 @@ export default function ProviderLimits() {
         setPagination(nextPagination);
         setTotals(nextTotals);
         setPage(getPaginationPageValue(data.pagination, targetPage));
+        setConnectionsError(false);
         return connectionList;
       } catch (error) {
+        if (signal?.aborted) return null;
         console.error("Error fetching connections:", error);
+        setConnectionsError(true);
         setConnections([]);
         setProviderOptions([]);
         setPagination({ page: 1, pageSize, total: 0, totalPages: 1 });
         setTotals({ eligibleConnections: 0, providerFilteredConnections: 0 });
-        return [];
+        return null;
       }
     },
-    [accountFilter, expiringFirst, page, pageSize, providerFilter, quotaScope],
+    [accountFilter, page, pageSize, providerFilter, quotaScope],
   );
 
   // Fetch quota for a specific connection
-  const fetchQuota = useCallback(async (connectionId, provider, { force = false } = {}) => {
+  const fetchQuota = useCallback(async (connectionId, provider, { force = false, signal } = {}) => {
     setLoading((prev) => ({ ...prev, [connectionId]: true }));
     setErrors((prev) => ({ ...prev, [connectionId]: null }));
 
     try {
-      console.log(
-        `[ProviderLimits] Fetching quota for ${provider} (${connectionId})`,
-      );
       const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const response = await fetch(url);
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      if (signal?.aborted) return;
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
+        if (signal?.aborted) return;
         const errorMsg = errorData.error || response.statusText;
 
         // Handle different error types gracefully
@@ -318,7 +369,6 @@ export default function ProviderLimits() {
             ...prev,
             [connectionId]: quotaEntry,
           }));
-          setQuotaCache(connectionId, quotaEntry);
           return;
         }
 
@@ -326,7 +376,7 @@ export default function ProviderLimits() {
       }
 
       const data = await response.json();
-      console.log(`[ProviderLimits] Got quota for ${provider}:`, data);
+      if (signal?.aborted) return;
 
       // Parse quota data using provider-specific parser
       const parsedQuotas = parseQuotaData(provider, data);
@@ -334,7 +384,6 @@ export default function ProviderLimits() {
       const quotaEntry = {
         quotas: parsedQuotas,
         plan: data.plan || null,
-        cachedAt: new Date().toISOString(),
         message: data.message || null,
         raw: data,
       };
@@ -343,18 +392,18 @@ export default function ProviderLimits() {
         ...prev,
         [connectionId]: quotaEntry,
       }));
-      setQuotaCache(connectionId, quotaEntry);
     } catch (error) {
+      if (signal?.aborted) return;
       console.error(
         `[ProviderLimits] Error fetching quota for ${provider} (${connectionId}):`,
         error,
       );
       setErrors((prev) => ({
         ...prev,
-        [connectionId]: error.message || "Failed to fetch quota",
+        [connectionId]: error.name === "TimeoutError" ? "额度查询超时，请重试。" : error.message || "Failed to fetch quota",
       }));
     } finally {
-      setLoading((prev) => ({ ...prev, [connectionId]: false }));
+      if (!signal?.aborted) setLoading((prev) => ({ ...prev, [connectionId]: false }));
     }
   }, []);
 
@@ -362,7 +411,6 @@ export default function ProviderLimits() {
   const refreshProvider = useCallback(
     async (connectionId, provider) => {
       await fetchQuota(connectionId, provider, { force: true });
-      setLastUpdated(new Date());
     },
     [fetchQuota],
   );
@@ -389,7 +437,6 @@ export default function ProviderLimits() {
         }
 
         await fetchQuota(connectionId, provider, { force: true });
-        setLastUpdated(new Date());
       } catch (error) {
         setErrors((prev) => ({ ...prev, [connectionId]: error.message || "Failed to reset limit" }));
       } finally {
@@ -446,21 +493,6 @@ export default function ProviderLimits() {
             delete next[id];
             return next;
           });
-
-          if (typeof window !== "undefined") {
-            try {
-              const cache = getQuotaCache();
-              if (cache[id]) {
-                delete cache[id];
-                window.localStorage.setItem(
-                  QUOTA_CACHE_KEY,
-                  JSON.stringify(cache),
-                );
-              }
-            } catch (e) {
-              console.error("Error deleting cache entry:", e);
-            }
-          }
 
           await reconcileConnectionsPage(fetchConnections, page);
         }
@@ -543,66 +575,46 @@ export default function ProviderLimits() {
     };
   }, []);
 
-  const refreshAll = useCallback(async (force = false) => {
-    if (refreshingAll) return;
-
+  const refreshAll = useCallback(async (force = false, initial = false) => {
+    if (refreshController.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    refreshController.current = controller;
     setRefreshingAll(true);
-    setCountdown(60);
-
-    // Throttle Claude: poll its quota every Nth auto-tick (manual force bypasses)
-    const tick = (tickCountRef.current += 1);
-    const claudeEvery = Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS);
-    const shouldFetch = (conn) =>
-      force || conn.provider !== "claude" || tick % claudeEvery === 0;
+    if (initial) setConnectionsLoading(true);
 
     try {
-      const visibleConnections = await fetchConnections(page);
+      const visibleConnections = await fetchConnections(page, signal);
+      if (signal.aborted) return;
+      setConnectionsLoading(false);
+      if (!visibleConnections) return;
 
-      setLoading(buildLoadingState(visibleConnections));
-      setErrors((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
+      // Throttle Claude on automatic ticks; first load and manual refresh include it.
+      const tick = initial ? 0 : ++tickCountRef.current;
+      const claudeEvery = Math.round(CLAUDE_REFRESH_INTERVAL_MS / REFRESH_INTERVAL_MS);
+      const targets = visibleConnections.filter(conn =>
+        initial || force || conn.provider !== "claude" || tick % claudeEvery === 0,
       );
-      setQuotaData((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
+      setLoading(buildLoadingState(targets));
+      setErrors(prev => filterQuotaStateByConnections(prev, visibleConnections));
+      setQuotaData(prev => filterQuotaStateByConnections(prev, visibleConnections));
 
-      await Promise.all(
-        visibleConnections
-          .filter(shouldFetch)
-          .map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
-
-      setLastUpdated(new Date());
-    } catch (error) {
-      console.error("Error refreshing all providers:", error);
+      await runQuotaRequests(targets, conn => fetchQuota(conn.id, conn.provider, { signal }), signal);
     } finally {
-      setRefreshingAll(false);
+      if (refreshController.current === controller) {
+        refreshController.current = null;
+        setRefreshingAll(false);
+      }
     }
-  }, [refreshingAll, fetchConnections, fetchQuota, page]);
+  }, [fetchConnections, fetchQuota, page]);
 
   useEffect(() => {
-    const initializeData = async () => {
-      setConnectionsLoading(true);
-      const visibleConnections = await fetchConnections(page);
-      setConnectionsLoading(false);
-
-      // Always fetch fresh quota on mount, no cache display
-      setLoading(buildLoadingState(visibleConnections));
-      setErrors((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-      setQuotaData((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-
-      await Promise.all(
-        visibleConnections.map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
-      setLastUpdated(new Date());
+    void refreshAll(false, true);
+    return () => {
+      refreshController.current?.abort();
+      refreshController.current = null;
     };
-
-    initializeData();
-  }, [fetchConnections, fetchQuota, page]);
+  }, [refreshAll]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -736,66 +748,6 @@ export default function ProviderLimits() {
     updateQuotaVisibility(next, previous);
   }, [quotaVisibility, updateQuotaVisibility]);
 
-  // Auto-refresh interval
-  useEffect(() => {
-    if (!hasHydratedAutoRefresh || !autoRefresh) {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
-      }
-      if (countdownRef.current) {
-        clearInterval(countdownRef.current);
-        countdownRef.current = null;
-      }
-      return;
-    }
-
-    // Main refresh interval
-    intervalRef.current = setInterval(() => {
-      refreshAll();
-    }, REFRESH_INTERVAL_MS);
-
-    // Countdown interval
-    countdownRef.current = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) return 60;
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      if (countdownRef.current) clearInterval(countdownRef.current);
-    };
-  }, [autoRefresh, refreshAll, hasHydratedAutoRefresh]);
-
-  // Pause auto-refresh when tab is hidden (Page Visibility API)
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        if (intervalRef.current) {
-          clearInterval(intervalRef.current);
-          intervalRef.current = null;
-        }
-        if (countdownRef.current) {
-          clearInterval(countdownRef.current);
-          countdownRef.current = null;
-        }
-      } else if (autoRefresh && hasHydratedAutoRefresh) {
-        // Resume auto-refresh when tab becomes visible
-        intervalRef.current = setInterval(() => refreshAll(), REFRESH_INTERVAL_MS);
-        countdownRef.current = setInterval(() => {
-          setCountdown((prev) => (prev <= 1 ? 60 : prev - 1));
-        }, 1000);
-      }
-    };
-
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [autoRefresh, refreshAll, hasHydratedAutoRefresh]);
-
   const sortedConnections = useMemo(
     () =>
       sortVisibleConnections(
@@ -869,7 +821,7 @@ export default function ProviderLimits() {
   const isCustomPageSize = !ACCOUNT_PAGE_SIZE_OPTIONS.includes(pageSize);
   const pageSizeLabel = getPageSizeLabel(pageSize, isCustomPageSize);
 
-  if (!connectionsLoading && !hasEligibleConnections) {
+  if (!connectionsLoading && !connectionsError && !hasEligibleConnections) {
     return (
       <Card padding="lg">
         <div className="text-center py-12">
@@ -1073,29 +1025,13 @@ export default function ProviderLimits() {
             <span className="hidden sm:inline">Turn on Available</span>
           </button>
 
-          {/* Auto-refresh toggle */}
-          <button
-            onClick={() => setAutoRefresh((prev) => !prev)}
-            className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2 text-xs transition-colors hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"
-            title={autoRefresh ? "Disable auto-refresh" : "Enable auto-refresh"}
-          >
-            <span
-              className={`material-symbols-outlined text-[14px] ${
-                autoRefresh ? "text-primary" : "text-text-muted"
-              }`}
-            >
-              {autoRefresh ? "toggle_on" : "toggle_off"}
-            </span>
-            <span className="hidden text-text-primary sm:inline">
-              Auto-refresh
-            </span>
-            {autoRefresh && (
-              <span className="text-[10px] text-text-muted tabular-nums">
-                ({countdown}s)
-              </span>
-            )}
-          </button>
-
+          <QuotaAutoRefresh
+            enabled={autoRefresh}
+            ready={hasHydratedAutoRefresh}
+            refreshing={refreshingAll}
+            onToggle={() => setAutoRefresh(prev => !prev)}
+            onRefresh={refreshAll}
+          />
 
           {/* Refresh all button */}
           <button
@@ -1114,7 +1050,11 @@ export default function ProviderLimits() {
         </div>
       </div>
 
-      {!connectionsLoading && !hasVisibleConnections && <Card padding="lg">
+      {connectionsError && <Card padding="sm">
+        <p role="alert" className="text-sm text-red-500">读取账号列表失败，请刷新重试。</p>
+      </Card>}
+
+      {!connectionsLoading && !connectionsError && !hasVisibleConnections && <Card padding="lg">
         <div className="text-center py-12">
           <h3 className="text-lg font-semibold text-text-primary">{quotaScope === "all" ? emptyState.title : `暂无${quotaScope === "dedicated" ? "专用" : "共享"}账号`}</h3>
           <p className="mt-2 text-sm text-text-muted">请调整额度归属、提供商或账号状态筛选。</p>

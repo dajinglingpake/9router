@@ -25,7 +25,8 @@ export async function GET(request, { params }) {
     const connection = await getProviderConnectionById(connectionId);
     if (!connection) return Response.json({ error: "Connection not found" }, { status: 404 });
     const force = new URL(request.url).searchParams.get("force") === "1";
-    const usage = await loadConnectionUsage(connection, { force });
+    const usage = await loadConnectionUsage(connection, { force, signal: request.signal });
+    request.signal.throwIfAborted();
     void notifyAccountUsage(connection, usage).catch(() => console.warn("[Alerts] Unable to evaluate quota response"));
     if (connection.provider === "codex" && connection.authType === "oauth" && getExclusiveApiKeyIds(connection).length && usage?.quotas) {
       const now = Date.now();

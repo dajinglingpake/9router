@@ -1,0 +1,10 @@
+const QUOTA_REQUEST_CONCURRENCY = 4;
+
+export async function runQuotaRequests(accounts, loadQuota, signal) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(QUOTA_REQUEST_CONCURRENCY, accounts.length) }, async () => {
+    while (!signal?.aborted && next < accounts.length) {
+      await loadQuota(accounts[next++]);
+    }
+  }));
+}
