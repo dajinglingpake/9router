@@ -28,6 +28,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { resolveCodebuddyModels } from "@/lib/codebuddyModels";
 import { resolveKimiModels } from "@/lib/kimiModels";
 import { resolveKiloCatalog } from "@/lib/kiloModels";
+import { resolveOpenCodeCatalog, withOpenCodeChatModels } from "@/lib/opencodeModels";
 import { resolveOpenAIModels } from "@/lib/openaiModels";
 import { resolveCodexCatalog } from "@/lib/codexModels";
 import { resolveNvidiaModels } from "@/lib/nvidiaModels";
@@ -89,38 +90,6 @@ const LIVE_MODEL_RESOLVERS = {
   openai: resolveOpenAIModels,
   kimi: resolveKimiModels,
   "codebuddy-cn": resolveCodebuddyModels,
-  opencode: async () => {
-    try {
-      const res = await fetch(FREE_PROVIDERS.opencode.modelsFetcher.url, {
-        headers: { "x-opencode-client": "desktop" },
-        next: { revalidate: 60 },
-        signal: AbortSignal.timeout(2_000),
-      });
-      if (!res.ok) return null;
-      const data = await res.json();
-      const raw = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
-      const KNOWN_FREE = new Set(["big-pickle"]);
-      const DEAD = new Set(["deepseek-v4-flash-free"]);
-      const models = raw
-        .filter((m) => {
-          const id = m?.id || m?.name;
-          if (typeof id !== "string") return false;
-          return (id.endsWith("-free") || KNOWN_FREE.has(id)) && !DEAD.has(id);
-        })
-        .map((m) => {
-          const id = m.id || m.name;
-          const caps = getCapabilitiesForModel("opencode", id);
-          if (m.limit?.context) caps.contextWindow = m.limit.context;
-          if (m.limit?.output) caps.maxOutput = m.limit.output;
-          if (m.capabilities?.reasoning?.supported) caps.reasoning = true;
-          if (m.capabilities?.tools?.supported) caps.tools = true;
-          return { id, name: m.name || id, capabilities: caps };
-        });
-      return models.length ? { models } : null;
-    } catch {
-      return null;
-    }
-  },
   kiro: async (conn) => {
     const result = await resolveKiroModels({
       accessToken: conn.accessToken,
@@ -467,6 +436,7 @@ export async function buildModelsList(kindFilter, options = {}) {
   const codexCatalog = codexConnections.length && providerMatchesKinds("codex", kindFilter)
     ? await resolveCodexCatalog(codexConnections, { respectEnabledModels: true })
     : { models: [] };
+  const openCode = kindFilter.includes(LLM_KIND) ? await resolveOpenCodeCatalog() : { models: [] };
   const codexCapabilities = new Map(codexCatalog.models.map(model => [model.id, model.capabilities]));
   const resolveComboCapabilities = seat => comboSeatCapabilities(seat, codexCapabilities);
 
@@ -516,15 +486,22 @@ export async function buildModelsList(kindFilter, options = {}) {
       const providerId = ALIAS_TO_PROVIDER_ID[alias] || alias;
       if (usesCatalogOnly(providerId)) continue;
       if (!providerMatchesKinds(providerId, kindFilter)) continue;
-      for (const model of providerModels) {
+      const catalog = providerId === "opencode" ? withOpenCodeChatModels(providerModels, openCode.models) : providerModels;
+      for (const model of catalog) {
         if (providerId === "gemini" && modelKind(model) === LLM_KIND) continue;
         if (!kindFilter.includes(modelKind(model))) continue;
         if (isDisabled(alias, model.id) || isDisabled(providerId, model.id)) continue;
+        const liveCaps = providerId === "opencode" ? model.capabilities : undefined;
         models.push({
           id: `${alias}/${model.id}`,
           object: "model",
           owned_by: alias,
-          capabilities: getCapabilitiesForModel(alias, model.id),
+          capabilities: liveCaps ?? getCapabilitiesForModel(alias, model.id),
+          ...(liveCaps && {
+            context_length: liveCaps.contextWindow,
+            max_completion_tokens: liveCaps.maxOutput,
+            thinking_levels: getThinkingLevels(providerId, model.id) || undefined,
+          }),
         });
       }
     }
@@ -557,7 +534,8 @@ export async function buildModelsList(kindFilter, options = {}) {
         || getProviderAlias(providerId)
         || staticAlias
       ).trim();
-      const providerModels = PROVIDER_MODELS[staticAlias] || [];
+      const registryModels = PROVIDER_MODELS[staticAlias] || [];
+      const providerModels = providerId === "opencode" ? withOpenCodeChatModels(registryModels, openCode.models) : registryModels;
       const enabledModels = conn?.providerSpecificData?.enabledModels;
       const hasExplicitEnabledModels =
         Array.isArray(enabledModels) && enabledModels.length > 0;
@@ -569,7 +547,8 @@ export async function buildModelsList(kindFilter, options = {}) {
         providerModels.map((m) => [m.id, modelKind(m)])
       );
       let liveModelKindById = new Map();
-      let liveCapabilitiesById = new Map();
+      let liveCapabilitiesById = providerId === "opencode"
+        ? new Map(openCode.models.map(model => [model.id, model.capabilities])) : new Map();
 
       let rawModelIds = hasExplicitEnabledModels
         ? Array.from(
@@ -606,18 +585,15 @@ export async function buildModelsList(kindFilter, options = {}) {
       // -thinking/-agentic variants per account). On failure, fall back to
       // whatever rawModelIds already holds.
       const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
-      const isChatOnlyCatalog = providerId === "nvidia" || providerId === "opencode";
-      if (liveResolver && !hasExplicitEnabledModels && (!isChatOnlyCatalog || kindFilter.includes(LLM_KIND))) {
+      if (liveResolver && !hasExplicitEnabledModels && (providerId !== "nvidia" || kindFilter.includes(LLM_KIND))) {
         try {
           const live = await liveResolver(conn);
           if (live?.models?.length) {
-            const liveIds = live.models.map((m) => m.id);
-            // OpenCode's public list omits some of the router's curated models.
-            rawModelIds = providerId === "opencode" ? [...rawModelIds, ...liveIds] : liveIds;
+            rawModelIds = live.models.map((m) => m.id);
             liveModelKindById = new Map(
               live.models
                 .filter((m) => m?.id)
-                .map((m) => [m.id, providerId === "opencode" ? staticModelKindById.get(m.id) ?? modelKind(m) : modelKind(m)])
+                .map((m) => [m.id, modelKind(m)])
             );
             liveCapabilitiesById = new Map(
               live.models

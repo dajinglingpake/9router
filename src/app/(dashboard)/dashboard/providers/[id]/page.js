@@ -87,7 +87,7 @@ export default function ProviderDetailPage() {
   const [providerStrategy, setProviderStrategy] = useState(null);
   const [providerStickyLimit, setProviderStickyLimit] = useState("");
   const [thinkingMode, setThinkingMode] = useState("auto");
-  const [geminiStatusFilter, setGeminiStatusFilter] = useState("all");
+  const [modelStatusFilter, setModelStatusFilter] = useState("all");
   const [autoPing, setAutoPing] = useState({ enabled: false, connections: {}, schedules: {} });
   const [scheduleConnection, setScheduleConnection] = useState(null);
   const [suggestedModels, setSuggestedModels] = useState([]);
@@ -183,7 +183,8 @@ export default function ProviderDetailPage() {
   const activeTestAccounts = connections.filter(connection => connection.isActive !== false).map(connection => connection.id).sort();
   const modelTests = useModelTests(hasModelTests && !loading ? providerId : null, JSON.stringify([providerId, ...activeTestAccounts]));
   const freeOnly = modelTests.preferences?.freeOnly === true;
-  const liveCatalogOnly = providerId === "gemini" || providerId === "nvidia";
+  const isOpenCode = providerId === "opencode";
+  const liveCatalogOnly = providerId === "gemini" || providerId === "nvidia" || isOpenCode;
   const catalogModels = providerId === "codex" ? codexCatalog.models
     : providerId === "kilocode" ? kiloCatalog.models
     : liveCatalogOnly ? liveModels
@@ -500,7 +501,7 @@ export default function ProviderDetailPage() {
 
   // Resolve the active accounts' catalog on entry or connection changes.
   useEffect(() => {
-    const isLiveCatalog = LIVE_MODEL_CATALOG_PROVIDERS.has(providerId);
+    const isLiveCatalog = isOpenCode || LIVE_MODEL_CATALOG_PROVIDERS.has(providerId);
     const showWarning = providerId === "zed" || providerId === "codebuddy-cn" || providerId === "kimi" || providerId === "openai" || liveCatalogOnly;
     const catalogName = providerInfo?.name || providerId;
     setLiveModels([]);
@@ -511,7 +512,7 @@ export default function ProviderDetailPage() {
     }
 
     const connection = connections.find((item) => item.isActive !== false);
-    if (!connection?.id) {
+    if (!connection?.id && !isOpenCode) {
       return;
     }
 
@@ -519,12 +520,13 @@ export default function ProviderDetailPage() {
     const controller = new AbortController();
     setLiveModelsLoading(true);
     const refresh = liveCatalogOnly && liveModelsRevision > 0 ? "?refresh=1" : "";
-    const path = providerId === "gemini" ? "/api/providers/gemini/models" : `/api/providers/${connection.id}/models`;
+    const path = providerId === "gemini" || isOpenCode
+      ? `/api/providers/${providerId}/models` : `/api/providers/${connection.id}/models`;
     fetch(path + refresh, { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]) })
       .then(async (res) => ({ ok: res.ok, data: await res.json().catch(() => null) }))
       .then(({ ok, data }) => {
         if (cancelled) return;
-        if (ok && Array.isArray(data?.models) && data.models.length > 0) {
+        if (ok && Array.isArray(data?.models) && (data.models.length > 0 || isOpenCode)) {
           setLiveModels(data.models);
           if (showWarning && data?.warning) setLiveModelsError(data.warning);
           return;
@@ -543,17 +545,17 @@ export default function ProviderDetailPage() {
       .finally(() => { if (!cancelled) setLiveModelsLoading(false); });
 
     return () => { cancelled = true; controller.abort(); };
-  }, [providerId, connections, liveModelsRevision, providerInfo?.name, liveCatalogOnly]);
+  }, [providerId, connections, liveModelsRevision, providerInfo?.name, liveCatalogOnly, isOpenCode]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
     const fetcher = (OAUTH_PROVIDERS[providerId] || APIKEY_PROVIDERS[providerId] || FREE_PROVIDERS[providerId] || FREE_TIER_PROVIDERS[providerId])?.modelsFetcher;
     setSuggestedModels([]);
-    if (!fetcher) return;
+    if (!fetcher || isOpenCode) return;
     let cancelled = false;
     fetchSuggestedModels(fetcher).then(result => { if (!cancelled) setSuggestedModels(result); });
     return () => { cancelled = true; };
-  }, [providerId]);
+  }, [providerId, isOpenCode]);
 
   const handleSetAlias = async (modelId, alias, providerAliasOverride = providerAlias) => {
     const fullModel = `${providerAliasOverride}/${modelId}`;
@@ -1263,9 +1265,10 @@ export default function ProviderDetailPage() {
       for (const model of displayModels) counts[statusOf(model)]++;
     }
     const isGemini = providerId === "gemini";
-    const hideFailuresHere = isGemini && modelTests.preferences?.hideFailedModels;
-    const statusFilter = hideFailuresHere && geminiStatusFilter === "error" ? "all" : geminiStatusFilter;
-    const visibleModels = isGemini ? displayModels.filter(model => {
+    const hasStatusFilter = isGemini || isOpenCode;
+    const hideFailuresHere = hasStatusFilter && modelTests.preferences?.hideFailedModels;
+    const statusFilter = hideFailuresHere && modelStatusFilter === "error" ? "all" : modelStatusFilter;
+    const visibleModels = hasStatusFilter ? displayModels.filter(model => {
       const status = statusOf(model);
       if (hideFailuresHere && status === "error") return false;
       return statusFilter === "all" || statusFilter === status;
@@ -1292,7 +1295,7 @@ export default function ProviderDetailPage() {
           isCustom={!!model.customRow}
           testStatus={hasModelTests ? modelTests.results[model.id]?.status : modelTestResults[model.id]}
           availability={hasModelTests ? modelTests.results[model.id] || {} : undefined}
-          showTestDetails={isGemini}
+          showTestDetails={hasStatusFilter}
           onTest={hasModelTests || connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
           isTesting={hasModelTests ? modelTests.testing.has(model.id) : testingModelIds.has(model.id)}
           testDisabled={hasModelTests && (!modelTests.canTest || modelTests.batch?.running)}
@@ -1328,7 +1331,7 @@ export default function ProviderDetailPage() {
                 {" · "}检测失败 {counts.error}{" · "}未检测 {counts.untested}
               </span>
             </div>
-            <ModelTestFilters provider={providerId} tests={modelTests} statusFilter={statusFilter} onStatusChange={setGeminiStatusFilter} />
+            <ModelTestFilters provider={providerId} tests={modelTests} showStatusFilter={hasStatusFilter} statusFilter={statusFilter} onStatusChange={setModelStatusFilter} />
             {modelTests.preferenceError && <p role="alert" className="text-xs text-red-500">{modelTests.preferenceError}</p>}
             <p className="text-xs text-text-muted">检测结果会保留到下次检测。通过的模型在对外列表中优先显示。检测会发出实际请求，可能消耗额度。</p>
             {modelTests.loading && <p role="status" className="text-xs text-text-muted">正在读取检测结果…</p>}

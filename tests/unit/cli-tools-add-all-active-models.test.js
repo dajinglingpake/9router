@@ -17,13 +17,13 @@ describe("buildModelGroups / collectModelValues for Add All Active Models", () =
         modelAliases: {},
         customModels: [],
         disabledModels: {},
+        liveModels: { opencode: [{ id: "beam-free", name: "Beam" }] },
       })
     );
 
-    // Static registry entries for OpenCode Free must survive with zero connections.
-    // (jev-1.13-free is kind: "systemone", so the LLM view hides it — picker parity.)
-    expect(values).toContain("oc/union-alpha");
-    expect(values).toContain("oc/muse-spark-1.2-contributor-free");
+    expect(values).toContain("oc/beam-free");
+    expect(values).not.toContain("oc/union-alpha");
+    expect(values).not.toContain("oc/muse-spark-1.2-contributor-free");
     expect(values).not.toContain("oc/jev-1.13-free");
   });
 
@@ -63,6 +63,7 @@ describe("buildModelGroups / collectModelValues for Add All Active Models", () =
         modelAliases: {},
         customModels: [{ providerAlias: "oc", id: "big-pickle", type: "llm" }],
         disabledModels: { oc: ["big-pickle", "union-alpha"] },
+        liveModels: { opencode: [{ id: "muse-spark-1.2-contributor-free" }] },
       })
     );
 
@@ -79,13 +80,14 @@ describe("buildModelGroups / collectModelValues for Add All Active Models", () =
         modelAliases: {},
         customModels: [],
         disabledModels: {},
+        liveModels: { opencode: [{ id: "beam-free" }, { id: "big-pickle" }] },
       })
     );
 
     // No-auth providers are always offered, so assert the connection's own models
     // resolve under the routing alias rather than that they are the only entries.
-    expect(values).toContain("oc/muse-spark-1.2-contributor-free");
-    expect(values).toContain("oc/union-alpha");
+    expect(values).toContain("oc/beam-free");
+    expect(values).toContain("oc/big-pickle");
     expect(values.filter((value) => value.startsWith("oc/")).length).toBeGreaterThan(1);
   });
 
@@ -141,7 +143,7 @@ describe("buildModelGroups / collectModelValues for Add All Active Models", () =
     }));
 
     expect(values.some(value => value.startsWith("cx/"))).toBe(false);
-    expect(values).toContain("oc/union-alpha");
+    expect(values).not.toContain("oc/union-alpha");
   });
 });
 

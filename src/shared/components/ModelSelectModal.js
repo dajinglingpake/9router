@@ -60,15 +60,16 @@ function getCircularComboNames(combos, comboContext) {
 // same provider produce the same picker value (`alias/id`), so keeping the first
 // avoids duplicate rows. There is no per-connection metadata to preserve beyond
 // {id,name}. Empty array means "nothing live" so callers keep the static fallback.
-const emptyLiveCatalog = { models: [], freeOnly: null };
+const emptyLiveCatalog = { models: [], freeOnly: null, hiddenModelIds: [] };
 
 function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
   const [catalog, setCatalog] = useState(emptyLiveCatalog);
   const idsKey = (connectionIds ?? []).join("|");
+  const requiresConnection = connectionIds != null;
 
   useEffect(() => {
     const ids = idsKey ? idsKey.split("|") : [];
-    if (!isOpen || ids.length === 0) {
+    if (!isOpen || (requiresConnection && ids.length === 0)) {
       setCatalog(emptyLiveCatalog);
       return undefined;
     }
@@ -88,7 +89,11 @@ function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
           seen.add(model.id);
           return true;
         });
-        setCatalog(available.length ? { models, freeOnly: available.some(data => data.freeOnly === true) } : emptyLiveCatalog);
+        setCatalog(available.length ? {
+          models,
+          freeOnly: available.some(data => data.freeOnly === true),
+          hiddenModelIds: available.flatMap(data => data.hiddenModelIds || []),
+        } : emptyLiveCatalog);
       })
       .catch((error) => {
         // Do not hide the static fallback when the account catalog is unavailable.
@@ -97,7 +102,7 @@ function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
       });
 
     return () => { cancelled = true; };
-  }, [isOpen, idsKey, label, catalogUrl]);
+  }, [isOpen, idsKey, label, catalogUrl, requiresConnection]);
 
   return catalog;
 }
@@ -200,6 +205,8 @@ export default function ModelSelectModal({
   const { models: kiloModels } = useLiveProviderCatalog(isOpen, liveConnectionIdsByProvider.kilocode, "Kilo Code");
   const useChatCatalog = !kindFilter || kindFilter === "llm";
   const geminiCatalog = useLiveProviderCatalog(isOpen && useChatCatalog, liveConnectionIdsByProvider.gemini, "Gemini", "/api/providers/gemini/models?visible=1");
+  const openCodeCatalog = useLiveProviderCatalog(isOpen && useChatCatalog && (!providerFilter || providerFilter === "opencode"),
+    null, "OpenCode", "/api/providers/opencode/models?visible=1");
   const { models: claudeModels } = useLiveProviderCatalog(isOpen, claudeConnectionIds, "Claude");
   const { models: commandcodeModels } = useLiveProviderCatalog(isOpen, commandcodeConnectionIds, "CommandCode");
 
@@ -285,6 +292,7 @@ export default function ModelSelectModal({
       kimi: kimiModels,
       kilocode: kiloModels,
       codex: codexCatalog.models,
+      opencode: openCodeCatalog.models,
     };
 
     // Kinds where the provider IS the model (no per-model selection needed)
@@ -529,6 +537,7 @@ export default function ModelSelectModal({
       const disabledIds = new Set([
         ...(disabledModels[aliasKey] || []),
         ...(disabledModels[providerId] || []),
+        ...(providerId === "opencode" && useChatCatalog ? openCodeCatalog.hiddenModelIds : []),
       ]);
       if (disabledIds.size === 0) return;
       group.models = group.models.filter((m) => !disabledIds.has(m.id));
@@ -560,7 +569,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, openaiModels, kimiModels, kiloModels, geminiCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, openaiModels, kimiModels, kiloModels, geminiCatalog, openCodeCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);

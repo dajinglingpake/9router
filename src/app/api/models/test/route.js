@@ -49,8 +49,10 @@ export async function POST(request) {
 
     const context = await getModelTestContext(target.provider);
     if (!context) return NextResponse.json({ ok: false, error: NO_TEST_CONTEXT }, { status: 409 });
+    const isOpenCode = target.provider === "opencode";
+    const showProbeDetails = target.provider === "gemini" || isOpenCode;
     const probe = await pingModelByKind(model, kind, undefined, { apiKey: context.apiKey }).catch(error => {
-      if (target.provider === "gemini" && (error.name === "TimeoutError" || error.name === "AbortError" || error instanceof TypeError)) {
+      if (showProbeDetails && (error.name === "TimeoutError" || error.name === "AbortError" || error instanceof TypeError)) {
         return { ok: false, error: "检测超时或网络连接中断，请重试。", status: error instanceof TypeError ? 502 : 504, source: "router", testStatus: "retry" };
       }
       if (error.name !== "TimeoutError") throw error;
@@ -58,9 +60,10 @@ export async function POST(request) {
     });
     const error = probe.error ? safeDiagnosticMessage(probe.error) : null;
     const testedAt = Date.now();
-    const testStatus = probe.ok ? "ok" : probe.testStatus || "error";
+    const retry = isOpenCode && (probe.status >= 500 || [408, 429, 499].includes(probe.status));
+    const testStatus = probe.ok ? "ok" : probe.testStatus || (retry ? "retry" : "error");
     const result = { status: testStatus, latencyMs: probe.latencyMs, testedAt };
-    if (target.provider === "gemini") {
+    if (showProbeDetails) {
       result.httpStatus = probe.status;
       result.source = probe.source || "upstream";
       if (error) result.error = error;

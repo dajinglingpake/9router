@@ -46,6 +46,14 @@ export async function getProviderModelPreferences() {
   }));
 }
 
+export async function getHiddenModelIds(provider, connections = []) {
+  const preferences = await getProviderModelPreferences();
+  const scope = testScope(provider, connections);
+  if (!scope || !preferences.get(provider)?.hideFailedModels) return [];
+  const results = (await getModelTests([scope])).get(scope);
+  return [...(results || [])].filter(([, result]) => result.status === "error").map(([id]) => id);
+}
+
 export async function orderModelsByTestResult(models, connections, preferences, getId = model => model.id) {
   const scopes = new Map(MODEL_TEST_PROVIDERS.map(provider => [provider, testScope(provider, connections)]));
   const results = await getModelTests([...scopes.values()].filter(Boolean));

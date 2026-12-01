@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getModelAliases, setModelAlias, getCustomModels, getProviderConnections } from "@/models";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { AI_MODELS } from "@/shared/constants/config";
+import { getModelsByProviderId } from "@/shared/constants/models";
 import { getProviderAlias, ALIAS_TO_ID } from "@/shared/constants/providers";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
@@ -11,6 +12,8 @@ import { resolveKiloCatalog } from "@/lib/kiloModels";
 import { resolveOpenAIModels } from "@/lib/openaiModels";
 import { resolveCodexCatalog } from "@/lib/codexModels";
 import { resolveGeminiChatCatalog, withGeminiMediaModels } from "@/lib/geminiModels";
+import { resolveOpenCodeCatalog, withOpenCodeChatModels } from "@/lib/opencodeModels";
+import { getHiddenModelIds } from "@/lib/modelTests";
 
 // GET /api/models - Get models with aliases
 export async function GET() {
@@ -23,10 +26,20 @@ export async function GET() {
       .filter(connection => connection.provider === "codex" && connection.isActive !== false);
     const codex = await resolveCodexCatalog(codexConnections, { respectEnabledModels: true });
     const gemini = await resolveGeminiChatCatalog(await getProviderConnections({ provider: "gemini", isActive: true }), { visibleOnly: true });
+    const [openCode, hiddenOpenCodeIds] = await Promise.all([
+      resolveOpenCodeCatalog(),
+      getHiddenModelIds("opencode").catch(() => []),
+    ]);
+    const openCodeAlias = getProviderAlias("opencode");
+    const openCodeAliases = [openCodeAlias, "opencode"];
+    const hiddenOpenCode = new Set([...hiddenOpenCodeIds, ...(disabled[openCodeAlias] || []), ...(disabled.opencode || [])]);
     let catalog = [
-      ...AI_MODELS.filter(model => !["codex", codexAlias, "gemini"].includes(model.provider)),
+      ...AI_MODELS.filter(model => !["codex", codexAlias, "gemini", ...openCodeAliases].includes(model.provider)),
       ...withGeminiMediaModels(gemini.models, gemini.freeOnly).map(model => ({ provider: "gemini", model: model.id, name: model.name, capabilities: model.capabilities })),
       ...codex.models.map(model => ({ provider: codexAlias, model: model.id, name: model.name, capabilities: model.capabilities })),
+      ...withOpenCodeChatModels(getModelsByProviderId("opencode"), openCode.models)
+        .filter(model => !hiddenOpenCode.has(model.id))
+        .map(model => ({ provider: openCodeAlias, model: model.id, name: model.name, capabilities: model.capabilities })),
     ];
     for (const [providerId, resolveModels] of Object.entries({
       "codebuddy-cn": ([connection]) => resolveCodebuddyModels(connection),
@@ -97,6 +110,7 @@ export async function GET() {
       if (!m?.id || (m.kind || m.type || "llm") !== "llm") return false;
       if (["codex", codexAlias].includes(m.providerAlias)) return false;
       if (gemini.freeOnly && m.providerAlias === "gemini") return false;
+      if (openCodeAliases.includes(m.providerAlias) && hiddenOpenCode.has(m.id)) return false;
       if (seenRouted.has(`${m.providerAlias}/${m.id}`)) return false;
       return !seenFull.has(`${m.providerAlias}/${m.id}`);
     });

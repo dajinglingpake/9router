@@ -76,6 +76,7 @@ export function useModelTests(provider, scope) {
     if (!context?.canTest || context.scope !== scope || context.testing.has(modelId)) return;
     context.testing.add(modelId);
     setState(previous => ({ ...previous, testing: new Set(context.testing) }));
+    const retryUnavailableProbe = provider === "gemini" || provider === "opencode";
     let result;
     try {
       const response = await fetch("/api/models/test", {
@@ -84,10 +85,10 @@ export function useModelTests(provider, scope) {
         signal: AbortSignal.any([context.controller.signal, AbortSignal.timeout(provider === "gemini" ? GEMINI_PROBE_TIMEOUT_MS + 10000 : 25000)]),
       });
       const data = await response.json();
-      const status = response.ok ? data.testStatus || (data.ok ? "ok" : "error") : provider === "gemini" ? "retry" : "error";
-      result = { status, error: data.error || "", latencyMs: data.latencyMs, testedAt: data.testedAt };
+      const status = response.ok ? data.testStatus || (data.ok ? "ok" : "error") : retryUnavailableProbe ? "retry" : "error";
+      result = { status, error: data.error || "", latencyMs: data.latencyMs, testedAt: data.testedAt, httpStatus: data.status, source: data.source };
     } catch (error) {
-      result = { status: provider === "gemini" ? "retry" : "error", error: error.name === "TimeoutError" ? "检测超时，请重试。" : "模型检测失败，请稍后重试。" };
+      result = { status: retryUnavailableProbe ? "retry" : "error", error: error.name === "TimeoutError" ? "检测超时，请重试。" : "模型检测失败，请稍后重试。" };
     } finally {
       context.testing.delete(modelId);
     }

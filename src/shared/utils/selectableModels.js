@@ -33,11 +33,10 @@ export const PROVIDER_ORDER = [
 export const NO_AUTH_PROVIDER_IDS = Object.keys(AI_PROVIDERS)
   .filter((id) => AI_PROVIDERS[id].noAuth && !AI_PROVIDERS[id].hidden);
 
-// Providers with per-account live catalogs via /api/providers/[id]/models.
-// Static registry stays as fallback when live fetch fails or is empty.
+// Providers with live catalogs via /api/providers/[id]/models.
 // Single source of truth: ModelSelectModal and the CLI-tool cards import this, so a
 // provider supported by that route cannot be missing from just one picker.
-export const LIVE_CATALOG_PROVIDERS = ["cursor", "cline", "clinepass", "zed", "claude", "commandcode", "openai", "kimi", "kilocode", "gemini"];
+export const LIVE_CATALOG_PROVIDERS = ["cursor", "cline", "clinepass", "zed", "claude", "commandcode", "openai", "kimi", "kilocode", "gemini", "opencode"];
 
 /**
  * Capabilities carried by a live catalog row, when the provider reports any.
@@ -76,7 +75,7 @@ const asArray = (value) => (Array.isArray(value) ? value : []);
 
 export function getPassthroughChatModels(providerId, customModels, aliasModels, liveModels) {
   const alias = getProviderAlias(providerId);
-  const catalog = liveModels ?? getModelsByProviderId(providerId);
+  const catalog = liveModels ?? (providerId === "opencode" ? [] : getModelsByProviderId(providerId));
   const candidates = [
     ...customModels.filter(model => getModelKind(model, "llm") === "llm"),
     ...aliasModels,

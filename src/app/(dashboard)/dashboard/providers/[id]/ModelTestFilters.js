@@ -3,14 +3,13 @@
 import { Toggle } from "@/shared/components";
 import { FREE_MODEL_FILTER_PROVIDERS } from "@/shared/utils/modelTests";
 
-export default function ModelTestFilters({ provider, tests, statusFilter, onStatusChange }) {
+export default function ModelTestFilters({ provider, tests, showStatusFilter, statusFilter, onStatusChange }) {
   const { preferences, savingPreferences, savePreferences, batch } = tests;
   const disabled = !preferences || savingPreferences;
-  const isGemini = provider === "gemini";
   return (
     <div className="flex flex-wrap items-center gap-x-6 gap-y-3 py-1">
       <Toggle
-        label={isGemini ? "隐藏检测失败的模型（含对外 API）" : "对外隐藏检测失败的模型"}
+        label={showStatusFilter ? "隐藏检测失败的模型（含对外 API）" : "对外隐藏检测失败的模型"}
         checked={preferences?.hideFailedModels === true}
         onChange={checked => savePreferences({ hideFailedModels: checked })}
         disabled={disabled}
@@ -22,7 +21,7 @@ export default function ModelTestFilters({ provider, tests, statusFilter, onStat
         onChange={checked => savePreferences({ freeOnly: checked })}
         disabled={disabled || batch?.running}
       />}
-      {isGemini && <select aria-label="按检测状态筛选模型" value={statusFilter} onChange={e => onStatusChange(e.target.value)}
+      {showStatusFilter && <select aria-label="按检测状态筛选模型" value={statusFilter} onChange={e => onStatusChange(e.target.value)}
         className="rounded-md border border-border bg-background px-2 py-1 text-xs focus:border-primary focus:outline-none">
         <option value="all">全部状态</option>
         <option value="ok">可用</option>

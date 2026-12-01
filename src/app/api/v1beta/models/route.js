@@ -4,6 +4,7 @@ import { resolveCodexCatalog } from "@/lib/codexModels";
 import { resolveGeminiChatCatalog, withGeminiMediaModels } from "@/lib/geminiModels";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { resolveKiloCatalog } from "@/lib/kiloModels";
+import { resolveOpenCodeCatalog, withOpenCodeChatModels } from "@/lib/opencodeModels";
 import { getProviderModelPreferences, orderModelsByTestResult } from "@/lib/modelTests";
 import { MODEL_TEST_PROVIDERS } from "@/shared/utils/modelTests";
 import { filterAccountPoolForRequest } from "@/sse/services/accountApiKeyAccess.js";
@@ -50,13 +51,16 @@ export async function GET(request) {
       filterAccountPoolForRequest(connections.filter(connection => connection.provider === provider), request)
     ))).flat().filter(connection => connection.isActive !== false);
     const preferences = await getProviderModelPreferences().catch(() => new Map());
-    const [codex, gemini, disabled] = await Promise.all([
+    const [codex, gemini, openCode, disabled] = await Promise.all([
       resolveCodexCatalog(available.filter(connection => connection.provider === "codex"), { respectEnabledModels: true }),
       resolveGeminiChatCatalog(available, { freeOnly: preferences.get("gemini")?.freeOnly }),
+      resolveOpenCodeCatalog(),
       getDisabledModels(),
     ]);
     const catalog = { ...PROVIDER_MODELS, cx: codex.models,
       gemini: withGeminiMediaModels(gemini.models, gemini.freeOnly).filter(model => !disabled.gemini?.includes(model.id)),
+      oc: withOpenCodeChatModels(PROVIDER_MODELS.oc, openCode.models)
+        .filter(model => !disabled.oc?.includes(model.id) && !disabled.opencode?.includes(model.id)),
     };
     delete catalog.codex;
     if (preferences.get("kilocode")?.freeOnly) {
@@ -71,7 +75,7 @@ export async function GET(request) {
           name: `models/${provider}/${model.id}`,
           displayName: model.name || model.id,
           description: `${provider} model: ${model.name || model.id}`,
-          capabilities: provider === "gemini" ? model.capabilities : undefined,
+          capabilities: provider === "gemini" || provider === "oc" ? model.capabilities : undefined,
         });
 
         if (provider === "gemini") {

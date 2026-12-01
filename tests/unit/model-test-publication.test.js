@@ -45,6 +45,7 @@ import { GET as testResults, PATCH as updatePreferences, POST as runTest } from 
 import { GET as listModels } from "@/app/api/v1/models/route.js";
 import { GET as geminiModels } from "@/app/api/v1beta/models/route.js";
 import { GET as providerCatalog } from "@/app/api/providers/gemini/models/route.js";
+import { GET as openCodeCatalog } from "@/app/api/providers/opencode/models/route.js";
 import { GET as dashboardCatalog } from "@/app/api/models/route.js";
 import { buildModelGroups } from "@/shared/utils/selectableModels.js";
 import { getModelTestContext } from "@/lib/modelTests";
@@ -52,7 +53,7 @@ import { saveModelTest } from "@/lib/db/repos/modelTestsRepo.js";
 
 const local = "http://127.0.0.1:20128";
 const geminiAccount = { id: "gemini-account", provider: "gemini", isActive: true, apiKey: "fixture" };
-const failed = ["oc/union-alpha", "nvidia/deepseek-ai/catalog-model", "kc/anthropic/catalog-model"];
+const failed = ["oc/beam-free", "nvidia/deepseek-ai/catalog-model", "kc/anthropic/catalog-model"];
 const passed = ["oc/muse-spark-1.2-contributor-free", "nvidia/nvidia/catalog-model", "kc/openai/catalog-model"];
 
 let db;
@@ -61,6 +62,7 @@ beforeEach(() => {
     data: [
       { id: "muse-spark-1.2-contributor-free", limit: { context: 280000, output: 12000 } },
       { id: "big-pickle", limit: { context: 240000 } },
+      { id: "beam-free" },
     ],
   })));
   db = new DatabaseSync(":memory:");
@@ -85,8 +87,10 @@ beforeEach(() => {
   ];
   fixture.keys = [{ id: "shared", key: "shared-key", isActive: true }];
   fixture.settings = { requireApiKey: true, hideFailedModels: false };
-  fixture.ping.mockReset().mockImplementation(async model =>
-    passed.includes(model) ? { ok: true, status: 200, latencyMs: 5 } : { ok: false, status: 429, error: "Quota exceeded" });
+  fixture.ping.mockReset().mockImplementation(async model => passed.includes(model)
+    ? { ok: true, status: 200, latencyMs: 5 }
+    : model.startsWith("oc/") ? { ok: false, status: 404, error: "Model unavailable" }
+    : { ok: false, status: 429, error: "Quota exceeded" });
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -147,13 +151,13 @@ describe("model tests and public catalog visibility", () => {
     expect(available.results["nvidia/catalog-model"].status).toBe("ok");
     expect(available.results["deepseek-ai/catalog-model"].status).toBe("error");
 
-    const untested = "oc/muse-spark-1.3-contributor-free";
+    const untested = "oc/big-pickle";
     const entries = (await (await listModels(request("/v1/models"))).json()).data;
     const ids = entries.map(model => model.id);
     expect(entries.filter(model => model.id === passed[0])).toEqual([
       expect.objectContaining({ context_length: 280000, max_completion_tokens: 12000 }),
     ]);
-    expect(ids).toContain("oc/big-pickle");
+    expect(ids).not.toContain("oc/muse-spark-1.3-contributor-free");
     for (const model of passed) expect(ids.indexOf(model)).toBeLessThan(ids.indexOf(untested));
     for (const model of failed) expect(ids.indexOf(model)).toBeGreaterThan(ids.indexOf(untested));
 
@@ -165,10 +169,36 @@ describe("model tests and public catalog visibility", () => {
     const filtered = await externalIds();
     expect(filtered).toEqual(expect.arrayContaining([...passed, untested]));
     for (const model of failed) expect(filtered).not.toContain(model);
-    expect(await geminiIds()).not.toContain("models/oc/union-alpha");
+    expect(await geminiIds()).not.toContain(`models/${failed[0]}`);
     expect((await update("nvidia", { hideFailedModels: false })).status).toBe(200);
     expect(await externalIds()).toContain(failed[1]);
     expect(await externalIds()).not.toContain(failed[0]);
+  });
+
+  it("shares the refreshed OpenCode catalog without an account and hides confirmed failures only from visible lists", async () => {
+    fixture.connections = [];
+    const catalog = async (query = "") => (await (await openCodeCatalog(request(`/api/providers/opencode/models${query}`))).json());
+    const openCodeIds = async () => (await externalIds()).filter(id => id.startsWith("oc/") && id !== "oc/jev-1.13-free");
+    expect(await openCodeIds()).toEqual([passed[0], "oc/big-pickle", failed[0]]);
+    expect(await externalIds()).toContain("oc/jev-1.13-free");
+    expect((await (await testResults(request("/api/models/test?provider=opencode"))).json()).canTest).toBe(true);
+    await test(failed[0]);
+    fixture.ping.mockResolvedValueOnce({ ok: false, status: 429, error: "Rate limited" });
+    expect((await (await test("oc/big-pickle")).json()).testStatus).toBe("retry");
+    await update("opencode", { hideFailedModels: true });
+    expect(await openCodeIds()).toEqual([passed[0], "oc/big-pickle"]);
+    expect((await catalog("?visible=1")).hiddenModelIds).toEqual(["beam-free"]);
+    expect((await catalog()).models.map(model => model.id)).toContain("beam-free");
+    expect(await geminiIds()).not.toContain("models/oc/beam-free");
+    const dashboard = (await (await dashboardCatalog()).json()).models;
+    expect(dashboard.filter(model => model.provider === "oc").map(model => model.model)).not.toContain("beam-free");
+
+    fetch.mockResolvedValueOnce(Response.json({ data: [{ id: "new-model-free" }] }));
+    expect((await catalog("?refresh=1")).models.map(model => model.id)).toEqual(["new-model-free"]);
+    expect(await openCodeIds()).toEqual(["oc/new-model-free"]);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await catalog("?refresh=1")).toMatchObject({ models: [{ id: "new-model-free" }], warning: expect.any(String) });
+    await catalog("?refresh=1");
   });
 
   it("shows only verified free Kilo models without probes and keeps the two switches independent", async () => {
