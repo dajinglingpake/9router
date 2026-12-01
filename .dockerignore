@@ -15,6 +15,9 @@ build
 dist
 coverage
 
+# Host npm lockfiles are untracked and may describe a different checkout.
+package-lock.json
+
 # Runtime data and logs
 data
 logs

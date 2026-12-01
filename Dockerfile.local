@@ -12,9 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   python3 make g++ ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
-COPY package.json package-lock.json* ./
+COPY package.json ./
 RUN --mount=type=cache,target=/root/.npm \
-  if [ -f package-lock.json ]; then npm ci --include=optional; else npm install --include=optional; fi \
+  npm install --include=optional \
   && npm install --no-save --build-from-source better-sqlite3
 
 COPY . ./
