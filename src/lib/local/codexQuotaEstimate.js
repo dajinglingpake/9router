@@ -1,7 +1,7 @@
-import { CODEX_QUOTA_WINDOW_SECONDS } from "open-sse/config/local/codexQuotaWindows.js";
-import { getModelMeta } from "open-sse/config/providerModels.js";
-import { CODEX_REVIEW_SUFFIX } from "open-sse/providers/models/helpers.js";
-import { normalizeCodexPlan } from "./codexQuotaSummary.js";
+import { CODEX_QUOTA_WINDOW_SECONDS } from "../../../open-sse/config/local/codexQuotaWindows.js";
+import codexProvider from "../../../open-sse/providers/registry/codex.js";
+import { CODEX_REVIEW_SUFFIX } from "../../../open-sse/providers/models/helpers.js";
+import { normalizeCodexPlan } from "../../shared/utils/accountPlan.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const CODEX_ESTIMATE_LOOKBACK_DAYS = 14;
@@ -10,7 +10,8 @@ export const CODEX_ESTIMATE_MIN_DROP = 5;
 
 function usesNormalQuota(model) {
   const id = String(model || "");
-  const metadata = getModelMeta("cx", id);
+  const baseId = id.replace(/\([^()]+\)\s*$/, "").trim();
+  const metadata = codexProvider.models.find(model => model.id === id || model.id === baseId);
   return (!metadata?.kind || metadata.kind === "llm")
     && (!metadata?.quotaFamily || metadata.quotaFamily === "normal")
     && !id.endsWith(CODEX_REVIEW_SUFFIX) && !id.includes("codex-spark");

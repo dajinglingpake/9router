@@ -1,7 +1,8 @@
 import { CODEX_QUOTA_WINDOW_SECONDS } from "open-sse/config/local/codexQuotaWindows.js";
 import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
+import { normalizeCodexPlan } from "../../shared/utils/accountPlan.js";
 
-export const normalizeCodexPlan = plan => typeof plan === "string" ? plan.trim().toLowerCase() || "unknown" : "unknown";
+export { normalizeCodexPlan };
 
 export function remainingFraction(quota, now) {
   if (!quota || quota.unlimited || !Number.isFinite(quota.used) || quota.used < 0 || !Number.isFinite(quota.total) || quota.total <= 0) return null;

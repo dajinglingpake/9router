@@ -37,7 +37,18 @@ const nextConfig = {
   outputFileTracingIncludes: {
     // serverExternalPackages keeps undici external; dynamic import("undici")
     // alone doesn't pull it into the trace, so force-ship the real package.
-    "*": ["./node_modules/undici/**/*"]
+    "*": [
+      "./node_modules/undici/**/*",
+      // The estimate worker runs native ESM outside the Next server bundles.
+      "./src/lib/local/codexQuotaEstimate*.js",
+      "./src/lib/db/repos/codexQuotaUsageRows.js",
+      "./src/lib/db/helpers/jsonCol.js",
+      "./src/shared/utils/accountPlan.js",
+      "./open-sse/config/local/codexQuotaWindows.js",
+      "./open-sse/providers/registry/codex.js",
+      "./open-sse/providers/models/helpers.js",
+      "./open-sse/translator/formats.js",
+    ],
   },
   outputFileTracingExcludes: {
     "*": ["./gitbook/**/*"]

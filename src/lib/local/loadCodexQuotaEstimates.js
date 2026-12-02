@@ -1,4 +1,9 @@
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { getAdapter } from "../db/driver.js";
+import { DATA_FILE } from "../db/paths.js";
 import { getMetaSync, setMetaSync } from "../db/helpers/metaStore.js";
 import { parseJson } from "../db/helpers/jsonCol.js";
 import { getProviderConnections } from "../db/repos/connectionsRepo.js";
@@ -8,7 +13,44 @@ import { CODEX_ESTIMATE_LOOKBACK_MS, createCodexQuotaEstimator } from "./codexQu
 const STORE_KEY = "codexQuotaEstimates";
 const HOUR_MS = 60 * 60 * 1000;
 const SCHEDULE_CHECK_MS = 60 * 1000;
+const WORKER_TIMEOUT_MS = 5 * 60 * 1000;
 const runtime = globalThis.__ninerouterCodexQuotaEstimateRuntime ||= { job: null, timer: null };
+
+async function estimateAccounts(connectionIds, startDate) {
+  if (!connectionIds.length) return {};
+  const { driver } = await getAdapter();
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const supportsModuleDetection = major > 22 || (major === 22 && minor >= 7);
+  if (supportsModuleDetection && (driver === "node:sqlite" || driver === "better-sqlite3")) {
+    const name = "codexQuotaEstimateWorker.js";
+    const appEntry = join(process.cwd(), "src", "lib", "local", name);
+    const entry = existsSync(appEntry) ? appEntry : join(dirname(fileURLToPath(import.meta.url)), name);
+    const worker = new Worker(entry, {
+      execArgv: [],
+      workerData: { driver, filename: DATA_FILE, connectionIds, startDate },
+    });
+    let timer;
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.once("message", ({ accounts, error }) => error ? reject(new Error(error)) : resolve(accounts));
+        worker.once("error", reject);
+        worker.once("exit", code => reject(new Error(`Codex estimate worker exited before returning results (${code})`)));
+        timer = setTimeout(() => {
+          reject(new Error("Codex estimate worker timed out"));
+          void worker.terminate();
+        }, WORKER_TIMEOUT_MS);
+        timer.unref?.();
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Fall back to the active adapter for runtimes without a native SQLite worker.
+  const estimator = createCodexQuotaEstimator();
+  for await (const rows of getCodexQuotaUsageBatches(connectionIds, startDate)) estimator.addRows(rows);
+  return Object.fromEntries(estimator.finish());
+}
 
 function readRecord(db) {
   return parseJson(getMetaSync(db, STORE_KEY), {}) || {};
@@ -62,11 +104,7 @@ async function runEstimateUpdate(scheduled, now) {
     const ids = connections.filter(connection =>
       connection.provider === "codex" && connection.authType === "oauth" && connection.isActive !== false,
     ).map(connection => connection.id);
-    const estimator = createCodexQuotaEstimator();
-    for await (const rows of getCodexQuotaUsageBatches(ids, now - CODEX_ESTIMATE_LOOKBACK_MS)) {
-      estimator.addRows(rows);
-    }
-    const accounts = Object.fromEntries(estimator.finish());
+    const accounts = await estimateAccounts(ids, now - CODEX_ESTIMATE_LOOKBACK_MS);
     await updateRecord(record => ({
       ...record,
       lastAttempt: "success",

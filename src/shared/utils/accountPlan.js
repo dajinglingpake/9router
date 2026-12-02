@@ -3,6 +3,8 @@ export const ACCOUNT_PLAN_LABELS = {
   team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu",
 };
 
+export const normalizeCodexPlan = plan => typeof plan === "string" ? plan.trim().toLowerCase() || "unknown" : "unknown";
+
 export function normalizeAccountPlanType(value) {
   if (typeof value !== "string") return null;
   const type = value.trim().toLowerCase();
