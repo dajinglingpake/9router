@@ -17,7 +17,7 @@ vi.mock("@/sse/local/quotaRouting.js", () => ({ loadCodexQuotaSnapshot: mocks.sn
 vi.mock("@/lib/providerUsage.js", () => ({ loadConnectionUsage: mocks.usage, supportsConnectionUsage: () => true }));
 vi.mock("@/lib/db/repos/usageRepo.js", () => ({
   getActiveRequests: async () => ({ activeRequests: [] }),
-  getCodexQuotaUsageRows: mocks.usageRows,
+  getCodexQuotaUsageBatches: mocks.usageRows,
 }));
 
 import { buildCodexQuotaSummary } from "@/lib/local/codexQuotaSummary.js";
@@ -63,7 +63,7 @@ beforeEach(async () => {
   ]);
   mocks.snapshot.mockResolvedValue(usage());
   mocks.usage.mockResolvedValue(usage());
-  mocks.usageRows.mockResolvedValue([]);
+  mocks.usageRows.mockReturnValue([]);
   mocks.fetch.mockImplementation(async () => {
     // Keep the sender's rate limiter out of these mocked transport tests.
     vi.setSystemTime(Date.now() + 5000);
@@ -118,6 +118,31 @@ describe("quota ownership summaries", () => {
     expect((await result.json()).groups).toMatchObject([{ scope: "shared", accountCount: 1 }]);
     expect(mocks.snapshot).toHaveBeenCalledExactlyOnceWith(shared, { force: false });
     expect(mocks.usageRows).toHaveBeenCalledExactlyOnceWith([shared.id], expect.any(Number));
+  });
+
+  it("returns percentages while history is still loading and coalesces repeated dashboard requests", async () => {
+    const connection = account("cold-estimate-fixture");
+    mocks.connections.mockResolvedValue([connection]);
+    const gate = Promise.withResolvers();
+    mocks.usageRows.mockReturnValueOnce((async function* () {
+      await gate.promise;
+      yield [];
+    })());
+
+    const request = () => getDashboardSummary(new Request("http://localhost/api/usage/codex-summary"));
+    try {
+      expect(await (await request()).json()).toMatchObject({
+        estimatesPending: true,
+        groups: [{ session: { remainingPercent: 100 } }],
+      });
+      expect(await (await request()).json()).toMatchObject({ estimatesPending: true });
+      expect(mocks.usageRows).toHaveBeenCalledTimes(1);
+    } finally {
+      const done = loadCodexQuotaEstimates([[connection.id, usage()]]);
+      gate.resolve();
+      await done;
+    }
+    expect(await (await request()).json()).not.toHaveProperty("estimatesPending");
   });
 
   it("reuses estimates until expiry and reloads immediately when the plan changes", async () => {

@@ -5,6 +5,7 @@ import Card from "@/shared/components/Card";
 import Button from "@/shared/components/Button";
 import CodexSharedQuotaGroups from "@/shared/components/CodexSharedQuotaGroups";
 import { AUTO_REFRESH_STORAGE_KEY, REFRESH_INTERVAL_MS } from "../../usage/components/ProviderLimits/utils";
+import { QUOTA_REQUEST_TIMEOUT_MS } from "@/shared/utils/quotaRequests.js";
 
 export default function CodexQuotaSummary() {
   const [summary, setSummary] = useState(null);
@@ -16,14 +17,17 @@ export default function CodexQuotaSummary() {
     if (controllerRef.current) return;
     const controller = new AbortController();
     controllerRef.current = controller;
+    const timeout = AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS);
     setLoading(true); setError("");
     try {
-      const response = await fetch(`/api/usage/codex-summary${force ? "?force=1" : ""}`, { cache: "no-store", signal: controller.signal });
+      const response = await fetch(`/api/usage/codex-summary${force ? "?force=1" : ""}`, {
+        cache: "no-store", signal: AbortSignal.any([controller.signal, timeout]),
+      });
       if (!response.ok) throw new Error("读取 Codex 额度汇总失败，请重试");
       const data = await response.json();
       if (!controller.signal.aborted) setSummary(data);
     } catch (failure) {
-      if (!controller.signal.aborted) setError(failure.message);
+      if (!controller.signal.aborted) setError(timeout.aborted ? "Codex 额度汇总超时，请重试" : failure.message);
     } finally {
       if (!controller.signal.aborted) { setLoading(false); controllerRef.current = null; }
     }
@@ -61,6 +65,7 @@ export default function CodexQuotaSummary() {
       </div>
       {!summary.sharedAccountCount && <p className="mt-3 text-sm text-text-muted">暂无启用的共享 Codex 账号。</p>}
       <CodexSharedQuotaGroups summary={summary} />
+      {summary.estimatesPending && <p role="status" className="mt-3 text-xs text-text-muted">美元等值正在后台计算，刷新后可查看结果。</p>}
       {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">美元等值使用近 14 天 9Router 记录的 API 费用，在同一重置周期内观察到至少 5 个百分点的额度降幅后计算。其他客户端的用量也可能影响估算。</p>}
       {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">5 小时与每周分别判断告警，同时触发合并通知。</p>}
     </>}

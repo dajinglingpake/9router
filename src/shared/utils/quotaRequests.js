@@ -1,4 +1,5 @@
 const QUOTA_REQUEST_CONCURRENCY = 4;
+export const QUOTA_REQUEST_TIMEOUT_MS = 20_000;
 
 export async function runQuotaRequests(accounts, loadQuota, signal) {
   let next = 0;

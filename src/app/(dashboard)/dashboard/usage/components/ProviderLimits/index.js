@@ -57,9 +57,8 @@ import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers";
 import GeminiQuota from "./GeminiQuota";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
-import { runQuotaRequests } from "@/shared/utils/quotaRequests.js";
+import { QUOTA_REQUEST_TIMEOUT_MS, runQuotaRequests } from "@/shared/utils/quotaRequests.js";
 
-const REQUEST_TIMEOUT_MS = 20_000;
 const REFRESH_SECONDS = REFRESH_INTERVAL_MS / 1000;
 
 // Maps the stored providerSpecificData.authMethod to a human label for Kiro.
@@ -283,7 +282,7 @@ export default function ProviderLimits() {
 
   const fetchConnections = useCallback(
     async (targetPage = page, signal) => {
-      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      const timeout = AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS);
       try {
         const params = new URLSearchParams({
           page: String(targetPage),
@@ -337,7 +336,7 @@ export default function ProviderLimits() {
 
     try {
       const url = `/api/usage/${connectionId}${force ? "?force=1" : ""}`;
-      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      const timeout = AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS);
       const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       if (signal?.aborted) return;
 
@@ -1348,7 +1347,7 @@ export default function ProviderLimits() {
                 {conn.provider === "gemini" && quota?.raw?.geminiUsage && !error ? (
                   <GeminiQuota connectionId={conn.id} usage={quota.raw.geminiUsage} detailUrl={quota.raw.detailUrl}
                     onSaved={() => fetchQuota(conn.id, conn.provider, { force: true })} />
-                ) : isLoading ? (
+                ) : isLoading && !quota ? (
                   <div className="text-center py-5 text-text-muted">
                     <span className="material-symbols-outlined text-[28px] animate-spin">
                       progress_activity
@@ -1384,6 +1383,9 @@ export default function ProviderLimits() {
                     }
                     onHideQuota={(quotaRow) => handleHideQuota(conn.provider, quotaRow)}
                   />
+                )}
+                {quota?.raw?.codexQuotaEstimatePending && (
+                  <p className="mt-2 text-xs text-text-muted">美元等值正在后台计算。</p>
                 )}
                 {!isLoading && !error && quota?.raw?.kiloUsage && <KiloUsageDetails usage={quota.raw.kiloUsage} />}
                 {conn.provider === "kimi" && Number.isFinite(quota?.raw?.usageBreakdown?.monthlyCodeUsedPercentage) && (
@@ -1484,9 +1486,7 @@ export default function ProviderLimits() {
               <button
                 type="button"
                 onClick={() => setPage(1)}
-                disabled={
-                  pagination.page <= 1 || connectionsLoading || refreshingAll
-                }
+                disabled={pagination.page <= 1 || connectionsLoading}
                 className="flex h-8 items-center rounded-lg border border-black/10 px-3 text-xs text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
               >
                 First Page
@@ -1496,9 +1496,7 @@ export default function ProviderLimits() {
                 onClick={() =>
                   setPage((currentPage) => Math.max(1, currentPage - 1))
                 }
-                disabled={
-                  pagination.page <= 1 || connectionsLoading || refreshingAll
-                }
+                disabled={pagination.page <= 1 || connectionsLoading}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-black/10 text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
                 aria-label="Previous accounts page"
               >
@@ -1513,11 +1511,7 @@ export default function ProviderLimits() {
                     Math.min(pagination.totalPages, currentPage + 1),
                   )
                 }
-                disabled={
-                  pagination.page >= pagination.totalPages ||
-                  connectionsLoading ||
-                  refreshingAll
-                }
+                disabled={pagination.page >= pagination.totalPages || connectionsLoading}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-black/10 text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
                 aria-label="Next accounts page"
               >
@@ -1528,11 +1522,7 @@ export default function ProviderLimits() {
               <button
                 type="button"
                 onClick={() => setPage(pagination.totalPages)}
-                disabled={
-                  pagination.page >= pagination.totalPages ||
-                  connectionsLoading ||
-                  refreshingAll
-                }
+                disabled={pagination.page >= pagination.totalPages || connectionsLoading}
                 className="flex h-8 items-center rounded-lg border border-black/10 px-3 text-xs text-text-primary transition-colors hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:hover:bg-white/5"
               >
                 Last Page

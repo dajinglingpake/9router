@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_QUOTA_WINDOW_SECONDS as periods } from "open-sse/config/local/codexQuotaWindows.js";
-import { estimateCodexQuota } from "@/lib/local/codexQuotaEstimate.js";
+import { createCodexQuotaEstimator, estimateCodexQuota } from "@/lib/local/codexQuotaEstimate.js";
 import { buildCodexQuotaSummary } from "@/lib/local/codexQuotaSummary.js";
 import { parseQuotaData } from "@/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.js";
 
@@ -39,6 +39,10 @@ describe("Codex quota estimate", () => {
       log(30, 85, 6),
     ];
     expect(estimateCodexQuota(rows, plans).get("a")).toEqual({ session: null, weekly: 10 / 0.15 });
+    const estimator = createCodexQuotaEstimator(plans);
+    estimator.addRows(rows.slice(0, 4));
+    estimator.addRows(rows.slice(4));
+    expect(estimator.finish().get("a")).toEqual({ session: null, weekly: 10 / 0.15 });
   });
 
   it("breaks intervals at resets, plan changes, missing samples, and unpriced usage", () => {
@@ -111,8 +115,9 @@ describe("Codex quota usage logging", () => {
     vi.setSystemTime(start + 60_000);
     await db.saveRequestUsage({ ...request });
 
-    const { getCodexQuotaUsageRows } = await import("@/lib/db/repos/usageRepo.js");
-    const rows = await getCodexQuotaUsageRows([connection.id], start);
+    const { getCodexQuotaUsageBatches } = await import("@/lib/db/repos/usageRepo.js");
+    const rows = [];
+    for await (const batch of getCodexQuotaUsageBatches([connection.id], start)) rows.push(...batch);
     expect(rows).toHaveLength(2);
     expect(rows[1].codexQuota.windows).toMatchObject({
       session: { remainingPercent: 88, windowSeconds: periods.session },
@@ -152,6 +157,19 @@ describe("Codex quota usage logging", () => {
       plan: "plus", quotas: { session: { ...weeklyQuota, sharedWith: "weekly" }, weekly: weeklyQuota },
     });
     expect((await requestUsage()).codexQuotaDollars).not.toHaveProperty("session");
+  });
+
+  it("reads backdated history in ID order across separate SQLite batches", async () => {
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { getCodexQuotaUsageBatches } = await import("@/lib/db/repos/usageRepo.js");
+    const adapter = await getAdapter();
+    const insert = "INSERT INTO usageHistory(id, timestamp, provider, connectionId, status, cost, meta) VALUES (?, ?, 'codex', ?, 'ok', ?, ?)";
+    adapter.run(insert, [1, iso(60_000), connection.id, 1, "{}"]);
+    adapter.run(insert, [513, iso(0), connection.id, 2, "{}"]);
+    adapter.run(insert, [514, iso(-120_000), connection.id, 3, "{}"]);
+    const batches = [];
+    for await (const rows of getCodexQuotaUsageBatches([connection.id], start)) batches.push(rows.map(row => row.cost));
+    expect(batches).toEqual([[1], [2]]);
   });
 
   it("gives completions during an in-flight read a fresh, shared sample", async () => {
