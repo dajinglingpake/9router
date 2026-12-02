@@ -4,9 +4,8 @@ import { notifyAccountUsage } from "@/lib/alerts/monitor";
 import { parseGeminiQuota } from "@/lib/geminiUsage";
 import { setGeminiModelQuota } from "@/lib/db/repos/connectionsRepo";
 import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
-import { readCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates.js";
-import { remainingFraction } from "@/lib/local/codexQuotaSummary.js";
-import { CODEX_QUOTA_WINDOW_SECONDS } from "open-sse/config/local/codexQuotaWindows.js";
+import { getSavedCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates.js";
+import { getCodexQuotaDollars } from "@/lib/local/codexQuotaSummary.js";
 
 export { refreshAndUpdateCredentials } from "@/lib/providerUsage";
 
@@ -29,20 +28,8 @@ export async function GET(request, { params }) {
     request.signal.throwIfAborted();
     void notifyAccountUsage(connection, usage).catch(() => console.warn("[Alerts] Unable to evaluate quota response"));
     if (connection.provider === "codex" && connection.authType === "oauth" && getExclusiveApiKeyIds(connection).length && usage?.quotas) {
-      const now = Date.now();
-      const { estimates, pending } = readCodexQuotaEstimates([[connectionId, usage]], now);
-      const amounts = estimates.get(connectionId);
-      const codexQuotaDollars = Object.fromEntries(Object.entries(CODEX_QUOTA_WINDOW_SECONDS).flatMap(([name, seconds]) => {
-        const quota = usage.quotas[name];
-        if (quota?.windowSeconds !== seconds || quota.sharedWith) return [];
-        const fullUsd = amounts?.[name] ?? null;
-        const remaining = remainingFraction(quota, now);
-        return [[name, {
-          fullUsd,
-          remainingUsd: fullUsd === null || remaining === null ? null : fullUsd * remaining,
-        }]];
-      }));
-      return Response.json({ ...usage, codexQuotaDollars, ...(pending && { codexQuotaEstimatePending: true }) });
+      const saved = await getSavedCodexQuotaEstimates();
+      if (saved) return Response.json({ ...usage, codexQuotaDollars: getCodexQuotaDollars(usage, saved.accounts[connectionId]) });
     }
     return Response.json(usage);
   } catch (error) {

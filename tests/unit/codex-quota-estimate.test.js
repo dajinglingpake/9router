@@ -39,10 +39,10 @@ describe("Codex quota estimate", () => {
       log(30, 85, 6),
     ];
     expect(estimateCodexQuota(rows, plans).get("a")).toEqual({ session: null, weekly: 10 / 0.15 });
-    const estimator = createCodexQuotaEstimator(plans);
+    const estimator = createCodexQuotaEstimator();
     estimator.addRows(rows.slice(0, 4));
     estimator.addRows(rows.slice(4));
-    expect(estimator.finish().get("a")).toEqual({ session: null, weekly: 10 / 0.15 });
+    expect(estimator.finish(plans).get("a").amounts).toEqual({ session: null, weekly: 10 / 0.15 });
   });
 
   it("breaks intervals at resets, plan changes, missing samples, and unpriced usage", () => {
@@ -60,6 +60,18 @@ describe("Codex quota estimate", () => {
       log(90, 0, 100, { resetAt }),
     ];
     expect(estimateCodexQuota(rows, plans).get("a")).toEqual({ session: null, weekly: 40 });
+  });
+
+  it("uses the latest observed plan without counting the previous plan's spend", () => {
+    const estimator = createCodexQuotaEstimator();
+    estimator.addRows([
+      log(0, 100, 1),
+      log(10, 90, 10),
+      log(20, 95, 100, { plan: "pro" }),
+      log(30, 85, 4, { plan: "pro" }),
+      { ...log(40, 80, 1, { plan: "pro" }), codexQuota: null },
+    ]);
+    expect(estimator.finish().get("a")).toEqual({ plan: "pro", amounts: { session: null, weekly: 40 } });
   });
 
   it("reports partial dollar coverage and excludes weekly aliases from the 5h calculation", () => {
@@ -128,6 +140,13 @@ describe("Codex quota usage logging", () => {
     expect((await db.getUsageHistory())[1].latency).toEqual({ total: 123 });
 
     const { loadCodexQuotaSummary } = await import("@/lib/local/loadCodexQuotaSummary.js");
+    const { startCodexQuotaEstimateUpdate, getSavedCodexQuotaEstimates } = await import("@/lib/local/loadCodexQuotaEstimates.js");
+    const beforeEstimate = await loadCodexQuotaSummary({ includeEstimates: true });
+    expect(beforeEstimate.groups[0].session.dollars).toBeUndefined();
+    expect(await getSavedCodexQuotaEstimates()).toBeNull();
+    expect(await startCodexQuotaEstimateUpdate()).toBe(true);
+    const saved = await getSavedCodexQuotaEstimates();
+    expect(saved).toMatchObject({ revision: 1, completedAt: Date.now() });
     const { groups: [group] } = await loadCodexQuotaSummary({ force: true, includeEstimates: true });
     expect(group.session.dollars.fullUsd).toBeCloseTo(rows[1].cost / 0.10);
     expect(group.session.dollars.remainingUsd).toBeCloseTo(rows[1].cost / 0.10 * 0.88);
@@ -157,6 +176,12 @@ describe("Codex quota usage logging", () => {
       plan: "plus", quotas: { session: { ...weeklyQuota, sharedWith: "weekly" }, weekly: weeklyQuota },
     });
     expect((await requestUsage()).codexQuotaDollars).not.toHaveProperty("session");
+
+    global._dbAdapter.instance.close();
+    delete global._dbAdapter;
+    vi.resetModules();
+    const reopened = await import("@/lib/local/loadCodexQuotaEstimates.js");
+    expect(await reopened.getSavedCodexQuotaEstimates()).toEqual(saved);
   });
 
   it("reads backdated history in ID order across separate SQLite batches", async () => {

@@ -6,15 +6,17 @@ import Button from "@/shared/components/Button";
 import CodexSharedQuotaGroups from "@/shared/components/CodexSharedQuotaGroups";
 import { AUTO_REFRESH_STORAGE_KEY, REFRESH_INTERVAL_MS } from "../../usage/components/ProviderLimits/utils";
 import { QUOTA_REQUEST_TIMEOUT_MS } from "@/shared/utils/quotaRequests.js";
+import CodexQuotaEstimateControls from "./CodexQuotaEstimateControls";
 
-export default function CodexQuotaSummary() {
+export default function CodexQuotaSummary({ estimateSnapshot, setEstimateSnapshot }) {
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const controllerRef = useRef(null);
 
-  const refresh = useCallback(async (force = false) => {
-    if (controllerRef.current) return;
+  const refresh = useCallback(async (force = false, replace = false) => {
+    if (controllerRef.current && !replace) return;
+    controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
     const timeout = AbortSignal.timeout(QUOTA_REQUEST_TIMEOUT_MS);
@@ -48,6 +50,12 @@ export default function CodexQuotaSummary() {
     };
   }, [refresh]);
 
+  const displayedRevision = summary?.estimateRevision ?? (summary ? 0 : null);
+  const savedRevision = estimateSnapshot?.revision;
+  useEffect(() => {
+    if (displayedRevision !== null && savedRevision > displayedRevision) void refresh(false, true);
+  }, [displayedRevision, savedRevision, refresh]);
+
   return <Card className="mb-4" padding="sm" aria-label="Codex 共享额度汇总">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div>
@@ -61,13 +69,13 @@ export default function CodexQuotaSummary() {
     {summary && <>
       <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-text-muted">
         <span>共享账号：{summary.sharedAccountCount} 个</span>
-        <span>更新时间：{new Date(summary.generatedAt).toLocaleTimeString("zh-CN", { hour12: false })}</span>
+        <span>额度更新时间：{new Date(summary.generatedAt).toLocaleTimeString("zh-CN", { hour12: false })}</span>
       </div>
       {!summary.sharedAccountCount && <p className="mt-3 text-sm text-text-muted">暂无启用的共享 Codex 账号。</p>}
       <CodexSharedQuotaGroups summary={summary} />
-      {summary.estimatesPending && <p role="status" className="mt-3 text-xs text-text-muted">美元等值正在后台计算，刷新后可查看结果。</p>}
       {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">美元等值使用近 14 天 9Router 记录的 API 费用，在同一重置周期内观察到至少 5 个百分点的额度降幅后计算。其他客户端的用量也可能影响估算。</p>}
       {summary.sharedAccountCount > 0 && <p className="mt-3 text-xs text-text-muted">5 小时与每周分别判断告警，同时触发合并通知。</p>}
     </>}
+    <CodexQuotaEstimateControls setEstimateSnapshot={setEstimateSnapshot} />
   </Card>;
 }

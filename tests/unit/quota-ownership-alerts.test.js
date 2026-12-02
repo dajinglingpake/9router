@@ -22,7 +22,8 @@ vi.mock("@/lib/db/repos/usageRepo.js", () => ({
 
 import { buildCodexQuotaSummary } from "@/lib/local/codexQuotaSummary.js";
 import { loadCodexQuotaSummary } from "@/lib/local/loadCodexQuotaSummary.js";
-import { loadCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates.js";
+import { getCodexQuotaEstimateStatus, runScheduledCodexQuotaEstimate, startCodexQuotaEstimateUpdate } from "@/lib/local/loadCodexQuotaEstimates.js";
+import { GET as getEstimateStatus, PATCH as saveEstimateSchedule, POST as triggerEstimate } from "@/app/api/usage/codex-estimates/route.js";
 import { GET as getDashboardSummary } from "@/app/api/usage/codex-summary/route.js";
 import { getCodexTotalQuotaAlerts, notifyCodexQuotaSummary } from "@/lib/alerts/codexQuota.js";
 import { getAccountAlerts, notifyAccountUsage, checkAccountAlerts } from "@/lib/alerts/monitor.js";
@@ -113,49 +114,69 @@ describe("quota ownership summaries", () => {
     expect(mocks.keys).not.toHaveBeenCalled();
   });
 
-  it("queries only shared accounts when dashboard results include estimates", async () => {
-    const result = await getDashboardSummary(new Request("http://localhost/api/usage/codex-summary"));
-    expect((await result.json()).groups).toMatchObject([{ scope: "shared", accountCount: 1 }]);
-    expect(mocks.snapshot).toHaveBeenCalledExactlyOnceWith(shared, { force: false });
-    expect(mocks.usageRows).toHaveBeenCalledExactlyOnceWith([shared.id], expect.any(Number));
+  it("reads saved estimates without scanning history when the dashboard refreshes", async () => {
+    const request = () => getDashboardSummary(new Request("http://localhost/api/usage/codex-summary?force=1"));
+    expect((await (await request()).json()).groups).toMatchObject([{ scope: "shared", accountCount: 1 }]);
+    expect(mocks.snapshot).toHaveBeenCalledExactlyOnceWith(shared, { force: true });
+    expect(mocks.usageRows).not.toHaveBeenCalled();
+    expect(await (await getEstimateStatus()).json()).toMatchObject({ running: false, snapshot: null, intervalHours: 0 });
+    expect(mocks.usageRows).not.toHaveBeenCalled();
   });
 
-  it("returns percentages while history is still loading and coalesces repeated dashboard requests", async () => {
-    const connection = account("cold-estimate-fixture");
-    mocks.connections.mockResolvedValue([connection]);
+  it("keeps the previous result until a single manual job finishes", async () => {
+    await startCodexQuotaEstimateUpdate();
+    const previous = (await getCodexQuotaEstimateStatus()).snapshot;
     const gate = Promise.withResolvers();
-    mocks.usageRows.mockReturnValueOnce((async function* () {
-      await gate.promise;
-      yield [];
-    })());
-
-    const request = () => getDashboardSummary(new Request("http://localhost/api/usage/codex-summary"));
+    mocks.usageRows.mockReturnValueOnce((async function* () { await gate.promise; yield []; })());
+    const post = () => triggerEstimate(new Request("http://localhost/api/usage/codex-estimates", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+    }));
     try {
-      expect(await (await request()).json()).toMatchObject({
-        estimatesPending: true,
-        groups: [{ session: { remainingPercent: 100 } }],
-      });
-      expect(await (await request()).json()).toMatchObject({ estimatesPending: true });
-      expect(mocks.usageRows).toHaveBeenCalledTimes(1);
+      const response = await post();
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({ running: true, snapshot: previous });
+      expect((await (await post()).json()).snapshot).toEqual(previous);
+      expect(mocks.usageRows).toHaveBeenCalledTimes(2);
+      expect(mocks.usageRows).toHaveBeenLastCalledWith([shared.id, alice.id, bob.id], expect.any(Number));
+      expect(mocks.snapshot).not.toHaveBeenCalled();
     } finally {
-      const done = loadCodexQuotaEstimates([[connection.id, usage()]]);
+      const done = startCodexQuotaEstimateUpdate();
       gate.resolve();
       await done;
     }
-    expect(await (await request()).json()).not.toHaveProperty("estimatesPending");
+    expect(await getCodexQuotaEstimateStatus()).toMatchObject({
+      running: false, snapshot: { revision: previous.revision + 1 },
+    });
   });
 
-  it("reuses estimates until expiry and reloads immediately when the plan changes", async () => {
-    const id = "estimate-cache-fixture";
+  it("runs the saved schedule only when due and keeps it independent of page requests", async () => {
+    const patch = intervalHours => saveEstimateSchedule(new Request("http://localhost/api/usage/codex-estimates", {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ intervalHours }),
+    }));
+    const hour = 60 * 60 * 1000;
     const now = Date.now();
-    await loadCodexQuotaEstimates([[id, usage()]], now);
-    await loadCodexQuotaEstimates([[id, usage(80)]], now + 60_000);
+    expect((await patch(5)).status).toBe(400);
+    expect(await (await patch(6)).json()).toMatchObject({ intervalHours: 6, nextRunAt: now + 6 * hour });
+    expect(await runScheduledCodexQuotaEstimate(now + 6 * hour - 1)).toBe(false);
+    expect(mocks.usageRows).not.toHaveBeenCalled();
+    expect(await runScheduledCodexQuotaEstimate(now + 6 * hour)).toBe(true);
     expect(mocks.usageRows).toHaveBeenCalledTimes(1);
+    expect(await (await getEstimateStatus()).json()).toMatchObject({
+      snapshot: { revision: 1 }, intervalHours: 6, nextRunAt: now + 12 * hour,
+    });
+    expect(await (await patch(0)).json()).toMatchObject({ intervalHours: 0, nextRunAt: null });
+    expect(await runScheduledCodexQuotaEstimate(now + 24 * hour)).toBe(false);
+    expect(mocks.usageRows).toHaveBeenCalledTimes(1);
+  });
 
-    await loadCodexQuotaEstimates([[id, { ...usage(), plan: "pro" }]], now + 120_000);
-    expect(mocks.usageRows).toHaveBeenCalledTimes(2);
-    await loadCodexQuotaEstimates([[id, { ...usage(), plan: "pro" }]], now + 420_000);
-    expect(mocks.usageRows).toHaveBeenCalledTimes(3);
+  it("persists the failure and retains the last complete snapshot", async () => {
+    await startCodexQuotaEstimateUpdate();
+    const previous = (await getCodexQuotaEstimateStatus()).snapshot;
+    mocks.usageRows.mockImplementationOnce(() => { throw new Error("read failed"); });
+    expect(await startCodexQuotaEstimateUpdate()).toBe(false);
+    expect(await (await getEstimateStatus()).json()).toMatchObject({
+      running: false, lastError: expect.stringContaining("估算失败"), snapshot: previous,
+    });
   });
 
   it("preserves model-switch calculations for the selected shared or dedicated pool", () => {

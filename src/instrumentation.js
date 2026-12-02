@@ -12,5 +12,7 @@ export async function register() {
     startModelCatalogSync();
     const { startAlertMonitor } = await import("@/lib/alerts/monitor.js");
     startAlertMonitor();
+    const { startCodexQuotaEstimateScheduler } = await import("@/lib/local/loadCodexQuotaEstimates.js");
+    startCodexQuotaEstimateScheduler();
   }
 }

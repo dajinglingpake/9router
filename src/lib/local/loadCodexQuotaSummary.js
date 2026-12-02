@@ -1,12 +1,12 @@
 import { getProviderConnections } from "../db/repos/connectionsRepo.js";
 import { loadCodexQuotaSnapshot } from "../../sse/local/quotaRouting.js";
-import { buildCodexQuotaSummary } from "./codexQuotaSummary.js";
-import { loadCodexQuotaEstimates, readCodexQuotaEstimates } from "./loadCodexQuotaEstimates.js";
+import { buildCodexQuotaSummary, getCodexQuotaEstimateAmounts } from "./codexQuotaSummary.js";
+import { getSavedCodexQuotaEstimates } from "./loadCodexQuotaEstimates.js";
 import { getExclusiveApiKeyNames } from "../accountApiKeyBindings.js";
 import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
 import { runQuotaRequests } from "@/shared/utils/quotaRequests.js";
 
-export async function loadCodexQuotaSummary({ force = false, includeEstimates = false, deferEstimates = false, sharedOnly = false, signal } = {}) {
+export async function loadCodexQuotaSummary({ force = false, includeEstimates = false, sharedOnly = false, signal } = {}) {
   const connections = (await getProviderConnections({ provider: "codex", isActive: true }))
     .filter(connection => connection.authType === "oauth" && (!sharedOnly || !getExclusiveApiKeyIds(connection).length));
   const snapshots = new Map();
@@ -16,16 +16,12 @@ export async function loadCodexQuotaSummary({ force = false, includeEstimates = 
   signal?.throwIfAborted();
   const names = await getExclusiveApiKeyNames(connections);
   const now = Date.now();
-  let estimates = null;
-  let estimatesPending = false;
-  if (includeEstimates) {
-    const shared = connections.filter(connection => !getExclusiveApiKeyIds(connection).length);
-    const samples = shared.map(({ id }) => [id, snapshots.get(id)]);
-    if (deferEstimates) ({ estimates, pending: estimatesPending } = readCodexQuotaEstimates(samples, now));
-    else estimates = await loadCodexQuotaEstimates(samples, now);
-  }
+  const saved = includeEstimates ? await getSavedCodexQuotaEstimates() : null;
+  const estimates = saved ? new Map(connections.map(({ id }) => [
+    id, getCodexQuotaEstimateAmounts(snapshots.get(id), saved.accounts[id]),
+  ])) : null;
   const summary = buildCodexQuotaSummary(connections.map(connection => ({
     ...connection, exclusiveApiKeyNames: names.get(connection.id),
   })), snapshots, now, estimates);
-  return estimatesPending ? { ...summary, estimatesPending } : summary;
+  return saved ? { ...summary, estimateRevision: saved.revision } : summary;
 }

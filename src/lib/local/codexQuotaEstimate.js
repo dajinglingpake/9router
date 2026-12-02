@@ -1,6 +1,7 @@
 import { CODEX_QUOTA_WINDOW_SECONDS } from "open-sse/config/local/codexQuotaWindows.js";
 import { getModelMeta } from "open-sse/config/providerModels.js";
 import { CODEX_REVIEW_SUFFIX } from "open-sse/providers/models/helpers.js";
+import { normalizeCodexPlan } from "./codexQuotaSummary.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const CODEX_ESTIMATE_LOOKBACK_DAYS = 14;
@@ -49,14 +50,37 @@ function addWindowSample(state, { sample, cost }, name, plan) {
   state.previous = { percent, resetAt, sampledAt };
 }
 
-export function createCodexQuotaEstimator(plans) {
+export function createCodexQuotaEstimator() {
   const accounts = new Map();
   const normalModels = new Map();
 
   function finishBatch(account) {
     if (!account.batch) return;
+    const { sample } = account.batch;
+    const plan = normalizeCodexPlan(sample?.plan);
+    if (account.activePlan && account.activePlan !== plan) {
+      for (const window of Object.values(account.plans.get(account.activePlan))) {
+        window.baseline = window.previous = null;
+      }
+      account.activePlan = null;
+    }
+    if (plan === "unknown") {
+      account.batch = null;
+      return;
+    }
+    if (!account.plans.has(plan)) {
+      account.plans.set(plan, Object.fromEntries(periods.map(name => [name, {
+        baseline: null, previous: null, intervalCost: 0, totalCost: 0, totalDrop: 0,
+      }])));
+    }
+    const sampledAt = Date.parse(sample?.sampledAt);
+    if (Number.isFinite(sampledAt) && sampledAt >= account.latestAt) {
+      account.latestAt = sampledAt;
+      account.latestPlan = plan;
+    }
+    account.activePlan = plan;
     for (const name of periods) {
-      addWindowSample(account.windows[name], account.batch, name, account.plan);
+      addWindowSample(account.plans.get(plan)[name], account.batch, name, plan);
     }
     account.batch = null;
   }
@@ -64,17 +88,12 @@ export function createCodexQuotaEstimator(plans) {
   return {
     addRows(rows) {
       for (const row of rows) {
-        const plan = plans.get(row.connectionId);
-        if (!plan || plan === "unknown") continue;
         if (!normalModels.has(row.model)) normalModels.set(row.model, usesNormalQuota(row.model));
         if (!normalModels.get(row.model)) continue;
 
         let account = accounts.get(row.connectionId);
         if (!account) {
-          const windows = Object.fromEntries(periods.map(name => [name, {
-            baseline: null, previous: null, intervalCost: 0, totalCost: 0, totalDrop: 0,
-          }]));
-          account = { plan, windows, batch: null };
+          account = { plans: new Map(), activePlan: null, latestPlan: null, latestAt: -Infinity, batch: null };
           accounts.set(row.connectionId, account);
         }
         const sample = row.codexQuota;
@@ -90,14 +109,18 @@ export function createCodexQuotaEstimator(plans) {
         }
       }
     },
-    finish() {
+    finish(plans) {
       const estimates = new Map();
       for (const [id, account] of accounts) {
         finishBatch(account);
-        estimates.set(id, Object.fromEntries(periods.map(name => {
-          const { totalCost, totalDrop } = account.windows[name];
-          return [name, totalDrop > 0 ? totalCost / (totalDrop / 100) : null];
-        })));
+        const plan = plans ? plans.get(id) : account.latestPlan;
+        if (!plan || plan === "unknown") continue;
+        const windows = account.plans.get(plan);
+        const amounts = Object.fromEntries(periods.map(name => {
+          const window = windows?.[name];
+          return [name, window?.totalDrop > 0 ? window.totalCost / (window.totalDrop / 100) : null];
+        }));
+        estimates.set(id, { plan, amounts });
       }
       return estimates;
     },
@@ -105,7 +128,7 @@ export function createCodexQuotaEstimator(plans) {
 }
 
 export function estimateCodexQuota(rows, plans) {
-  const estimator = createCodexQuotaEstimator(plans);
+  const estimator = createCodexQuotaEstimator();
   estimator.addRows(rows);
-  return estimator.finish();
+  return new Map([...estimator.finish(plans)].map(([id, { amounts }]) => [id, amounts]));
 }

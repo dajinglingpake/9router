@@ -58,6 +58,7 @@ import { USAGE_SUPPORTED_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/prov
 import GeminiQuota from "./GeminiQuota";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { QUOTA_REQUEST_TIMEOUT_MS, runQuotaRequests } from "@/shared/utils/quotaRequests.js";
+import { getCodexQuotaDollars } from "@/lib/local/codexQuotaSummary.js";
 
 const REFRESH_SECONDS = REFRESH_INTERVAL_MS / 1000;
 
@@ -209,7 +210,7 @@ function QuotaAutoRefresh({ enabled, ready, refreshing, onToggle, onRefresh }) {
   );
 }
 
-export default function ProviderLimits() {
+export default function ProviderLimits({ codexEstimateSnapshot }) {
   const { copied, copy } = useCopyToClipboard();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -1082,7 +1083,11 @@ export default function ProviderLimits() {
           const resetCreditCount = getCodexResetCreditCount(quota);
           const isResettingLimit = resettingLimitId === conn.id;
           const rowBusy = deletingId === conn.id || togglingId === conn.id || isResettingLimit;
-          const rawQuotas = quota?.quotas || [];
+          const dollars = isCodex && codexEstimateSnapshot && quota?.raw && getExclusiveApiKeyIds(conn).length
+            ? getCodexQuotaDollars(quota.raw, codexEstimateSnapshot.accounts[conn.id]) : null;
+          const rawQuotas = dollars
+            ? quota.quotas.map(row => ({ ...row, codexQuotaDollars: dollars[row.quotaType] }))
+            : quota?.quotas || [];
           const visibleQuotas = filterQuotasByVisibility(conn.provider, rawQuotas, quotaVisibility);
           const hiddenQuotaRows = getHiddenQuotaRows(conn.provider, rawQuotas, quotaVisibility);
           const isGemini = conn.provider === "gemini";
@@ -1383,9 +1388,6 @@ export default function ProviderLimits() {
                     }
                     onHideQuota={(quotaRow) => handleHideQuota(conn.provider, quotaRow)}
                   />
-                )}
-                {quota?.raw?.codexQuotaEstimatePending && (
-                  <p className="mt-2 text-xs text-text-muted">美元等值正在后台计算。</p>
                 )}
                 {!isLoading && !error && quota?.raw?.kiloUsage && <KiloUsageDetails usage={quota.raw.kiloUsage} />}
                 {conn.provider === "kimi" && Number.isFinite(quota?.raw?.usageBreakdown?.monthlyCodeUsedPercentage) && (

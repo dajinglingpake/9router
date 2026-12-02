@@ -7,7 +7,7 @@ function QuotaDollars({ dollars }) {
   if (!dollars?.accountCount) return null;
   return <div className="mt-3 border-t border-border-subtle pt-3">
     <p className="text-xs font-medium text-text-muted">API 美元等值</p>
-    {dollars.estimatedAccounts === 0 ? <p className="mt-1 text-xs text-text-muted">正在积累用量与额度样本</p> : <>
+    {dollars.estimatedAccounts === 0 ? <p className="mt-1 text-xs text-text-muted">样本不足，暂无估算结果。</p> : <>
       <dl className="mt-1 grid grid-cols-2 gap-2 text-sm tabular-nums text-text-main">
         <div>
           <dt className="text-xs text-text-muted">满额</dt>

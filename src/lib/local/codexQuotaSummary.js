@@ -9,6 +9,21 @@ export function remainingFraction(quota, now) {
   return Math.max(0, Math.min(1, (quota.total - quota.used) / quota.total));
 }
 
+export function getCodexQuotaEstimateAmounts(usage, estimate) {
+  return estimate?.plan === normalizeCodexPlan(usage?.plan) ? estimate.amounts : null;
+}
+
+export function getCodexQuotaDollars(usage, estimate, now = Date.now()) {
+  const amounts = getCodexQuotaEstimateAmounts(usage, estimate);
+  return Object.fromEntries(Object.entries(CODEX_QUOTA_WINDOW_SECONDS).flatMap(([name, seconds]) => {
+    const quota = usage?.quotas?.[name];
+    if (quota?.windowSeconds !== seconds || quota.sharedWith) return [];
+    const fullUsd = amounts?.[name] ?? null;
+    const remaining = remainingFraction(quota, now);
+    return [[name, { fullUsd, remainingUsd: fullUsd === null || remaining === null ? null : fullUsd * remaining }]];
+  }));
+}
+
 function metric(values, includeDollars) {
   const known = values.map(value => value.remaining).filter(Number.isFinite);
   const resets = values.map(value => value.resetAt).filter(Boolean).sort();
