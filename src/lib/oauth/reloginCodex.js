@@ -39,6 +39,7 @@ export async function reloginCodexConnection(connectionId, data) {
     if (data[field] !== undefined) patch[field] = data[field];
   }
   Object.assign(patch, {
+    codexSubscription: null,
     refreshToken: data.refreshToken ?? null,
     idToken: data.idToken ?? null,
     expiresAt: data.expiresAt ?? null,

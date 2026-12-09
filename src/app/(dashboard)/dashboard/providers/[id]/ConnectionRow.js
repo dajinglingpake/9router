@@ -13,8 +13,9 @@ import CodexReloginButton from "@/shared/components/CodexReloginButton";
 import CodexLogoutAllButton from "@/shared/components/CodexLogoutAllButton";
 import CodexSessionsButton from "@/shared/components/CodexSessionsButton";
 import CodexSessionDownloadButton from "@/shared/components/CodexSessionDownloadButton";
+import CodexSubscriptionSyncButton from "@/shared/components/CodexSubscriptionSyncButton";
 
-export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, onRelogin, oneByOneStatus = null, autoPing = null }) {
+export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, onRelogin, onSubscriptionSynced, oneByOneStatus = null, autoPing = null }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const proxyDropdownRef = useRef(null);
@@ -215,7 +216,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
         <div className="flex-1 min-w-0">
           <p className="text-sm font-medium truncate">{displayName}</p>
           <AccountPlanBadge connection={connection} />
-          <AccountExpiry connection={connection} />
+          <AccountExpiry connection={connection} syncAction={<CodexSubscriptionSyncButton connection={connection} onSynced={onSubscriptionSynced} />} />
           {secondaryDisplayName && (
             <p className="text-xs text-text-muted truncate">{secondaryDisplayName}</p>
           )}
@@ -377,6 +378,7 @@ ConnectionRow.propTypes = {
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
   onRelogin: PropTypes.func,
+  onSubscriptionSynced: PropTypes.func,
   oneByOneStatus: PropTypes.shape({
     state: PropTypes.string,
     error: PropTypes.string,

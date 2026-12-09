@@ -145,6 +145,19 @@ describe("Codex Refresh Token", () => {
       expect(second.accessToken).toBe("new-access");
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
+
+    it("keeps a relogin grant separate from an in-flight refresh of the old grant", async () => {
+      const fetchMock = mockFetchWithJson({ access_token: "old-login-access" });
+      fetchMock.mockImplementationOnce(async () => Response.json({ access_token: "old-login-access" }))
+        .mockImplementationOnce(async () => Response.json({ access_token: "new-login-access" }));
+      const { refreshProviderCredentials } = await import("../../open-sse/services/oauthCredentialManager.js");
+      const [oldGrant, newGrant] = await Promise.all(["old-grant", "new-grant"].map(refreshToken =>
+        refreshProviderCredentials("codex", { connectionId: "same-account", refreshToken }, null)
+      ));
+      expect(oldGrant.accessToken).toBe("old-login-access");
+      expect(newGrant.accessToken).toBe("new-login-access");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe("getRefreshLeadMs (early refresh config)", () => {

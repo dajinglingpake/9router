@@ -23,10 +23,12 @@ function isAuthExpiredMessage(usage) {
 /**
  * Refresh credentials using executor and update database
  * @param {boolean} force - Skip needsRefresh check and always attempt refresh
+ * @param {Function} [matches] - Check the login before refreshing and inside the write transaction
  * @returns Promise<{ connection, refreshed: boolean }>
  */
-export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null) {
+export async function refreshAndUpdateCredentials(connection, force = false, proxyOptions = null, matches = null) {
   const latest = connection.id ? await getProviderConnectionById(connection.id) : null;
+  if (matches && (!latest || !matches(latest))) return { connection: null, refreshed: false };
   if (latest) connection = latest;
   const executor = getExecutor(connection.provider);
 
@@ -111,6 +113,10 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
   }
 
   // Update database
+  if (matches) {
+    const saved = await updateProviderConnection(connection.id, updateData, { matches });
+    return { connection: saved, refreshed: Boolean(saved) };
+  }
   await updateProviderConnection(connection.id, updateData);
 
   // Return updated connection

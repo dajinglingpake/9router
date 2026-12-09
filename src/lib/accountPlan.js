@@ -1,9 +1,12 @@
 import { decodeJwtPayload } from "./oauth/providerHelpers.js";
 import { normalizeAccountPlanType, getAccountPlanLabel } from "@/shared/utils/accountPlan.js";
+import { getCodexSubscriptionSnapshot } from "./codexSubscriptionSnapshot.js";
 
 // Token claims describe the last issued credential, not live billing status.
 export function getAccountPlan(connection) {
   if (connection?.provider !== "codex") return null;
+  const synced = getCodexSubscriptionSnapshot(connection);
+  if (synced) return { type: synced.planType || "unknown", label: getAccountPlanLabel(synced.planType), source: "subscription", checkedAt: synced.checkedAt };
   const claims = [connection.idToken, connection.accessToken].map(token => {
     const payload = decodeJwtPayload(token);
     const type = normalizeAccountPlanType(payload?.["https://api.openai.com/auth"]?.chatgpt_plan_type) || normalizeAccountPlanType(payload?.plan_type);

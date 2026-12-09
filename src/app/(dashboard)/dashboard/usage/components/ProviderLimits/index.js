@@ -14,6 +14,7 @@ import CodexSessionDownloadButton from "@/shared/components/CodexSessionDownload
 import AccountOverloadWarning from "@/shared/components/AccountOverloadWarning";
 import AccountDegradedMarker from "@/shared/components/AccountDegradedMarker";
 import AccountPlanBadge from "@/shared/components/AccountPlanBadge";
+import CodexSubscriptionSyncButton from "@/shared/components/CodexSubscriptionSyncButton";
 import QuotaTable from "./QuotaTable";
 import OpenAIUsageSummary from "./OpenAIUsageSummary";
 import OpenAIBalance from "./OpenAIBalance";
@@ -1142,7 +1143,8 @@ export default function ProviderLimits({ codexEstimateSnapshot }) {
                         {getExclusiveApiKeyIds(conn).length ? "专用额度" : "共享额度"}
                       </span>
                       <AccountPlanBadge connection={conn} usage={quota} />
-                      <AccountExpiry connection={conn} />
+                      <AccountExpiry connection={conn} syncAction={<CodexSubscriptionSyncButton connection={conn} disabled={rowBusy}
+                        onSynced={(id, fields) => setConnections(prev => prev.map(c => c.id === id ? { ...c, ...fields } : c))} />} />
                       <AccountApiKeyBindings connection={conn} showShared />
                       <AccountOverloadWarning connection={conn} onUpdated={(overloadWarning) => setConnections(prev => prev.map(c =>
                         c.id === conn.id ? { ...c, overloadWarning } : c

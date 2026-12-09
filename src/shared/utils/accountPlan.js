@@ -24,6 +24,9 @@ export function getDisplayAccountPlan(connection, usage = null) {
   if (connection?.provider !== "codex" && !connection?.accountPlan) return null;
   const saved = connection?.accountPlan;
   const type = normalizeAccountPlanType(saved?.type);
+  if (saved?.source === "subscription") {
+    return { type: type || "unknown", label: getAccountPlanLabel(type), source: "subscription", checkedAt: checkedAt(saved.checkedAt) };
+  }
   const plan = type ? { type, label: getAccountPlanLabel(type),
     source: ["credentials", "account", "usage"].includes(saved.source) ? saved.source : null,
     checkedAt: checkedAt(saved.checkedAt) } : { type: "unknown", label: "套餐未知", source: null, checkedAt: null };

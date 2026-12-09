@@ -1146,6 +1146,7 @@ export default function ProviderDetailPage() {
                 }}
                 onDelete={() => handleDelete(conn.id)}
                 onRelogin={fetchConnections}
+                onSubscriptionSynced={(id, fields) => setConnections(prev => prev.map(c => c.id === id ? { ...c, ...fields } : c))}
                 oneByOneStatus={oneByOneResults[conn.id] || null}
               />
             </div>

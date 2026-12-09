@@ -64,7 +64,7 @@ export function getAccountAlerts(connection, usage, config, now = Date.now()) {
       type: "expiry",
       key: `${connection.id}:expiry-${expired ? "expired" : "soon"}`,
       cooldownMs: ALERT_DAILY_MS,
-      content: `9router 告警｜${expired ? "账号已到期" : "账号即将到期"}\n${account}\n到期：${dateText(expiry.at)}\n${expiry.source === "subscription" ? `来自订阅记录${expiry.checkedAt ? `，同步于 ${dateText(expiry.checkedAt)}` : ""}；如已续费，请在编辑账号中手动更新到期时间。` : "来自手动设置的账号到期时间。"}`,
+      content: `9router 告警｜${expired ? "账号已到期" : "账号即将到期"}\n${account}\n到期：${dateText(expiry.at)}\n${expiry.source === "subscription" ? `来自订阅记录${expiry.checkedAt ? `，同步于 ${dateText(expiry.checkedAt)}` : ""}；如已续费，请同步订阅或手动更新账号到期时间。` : "来自手动设置的账号到期时间。"}`,
     });
   }
   return alerts;

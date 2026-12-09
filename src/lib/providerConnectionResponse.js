@@ -16,7 +16,7 @@ export function getCodexSessionStatusFields(connection) {
 }
 
 export function toProviderConnectionResponse(connection) {
-  const { apiKey, openaiAdminKey, accessToken, refreshToken, idToken, chatgptSession, ...safe } = connection;
+  const { apiKey, openaiAdminKey, accessToken, refreshToken, idToken, chatgptSession, codexSubscription, ...safe } = connection;
   Object.assign(safe, getCodexSessionStatusFields(connection));
   if (connection.provider === "openai") safe.hasOpenaiAdminKey = !!openaiAdminKey;
   const accountPlan = getAccountPlan(connection);

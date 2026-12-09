@@ -176,7 +176,7 @@ describe("AccountExpiry component display", () => {
       },
     }));
     expect(text).toContain("订阅到期：");
-    expect(text).toContain("10/15 同步，快照已过时，如已续费请编辑手填");
+    expect(text).toContain("10/15 同步，如已续费请重新同步");
   });
 
   it("shows sync date without stale warning for active subscription snapshots", () => {
@@ -190,7 +190,7 @@ describe("AccountExpiry component display", () => {
       },
     }));
     expect(text).toContain("11/9 同步");
-    expect(text).not.toContain("快照已过时");
+    expect(text).not.toContain("如已续费");
   });
 
   it("keeps manual expiry and empty state concise", () => {
@@ -202,5 +202,8 @@ describe("AccountExpiry component display", () => {
 
     const emptyText = collectText(AccountExpiry({ connection: { accountExpiry: null } }));
     expect(emptyText).toContain("账号到期：未提供");
+
+    const inactiveText = collectText(AccountExpiry({ connection: { accountExpiry: null, accountPlan: { source: "subscription" } } }));
+    expect(inactiveText).toContain("订阅到期：无有效订阅");
   });
 });

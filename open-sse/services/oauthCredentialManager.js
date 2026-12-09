@@ -128,6 +128,8 @@ function getRefreshLockKey(provider, credentials) {
     credentials?.name ||
     credentials?.refreshToken?.slice?.(-16) ||
     "default";
+  // A new Codex login can replace the grant while the previous refresh is in flight.
+  if (provider === "codex") return `codex:${JSON.stringify([stableId, credentials?.refreshToken])}`;
   return `${provider}:${stableId}`;
 }
 
@@ -146,11 +148,11 @@ export async function withCredentialRefreshLock(provider, credentials, refreshFn
   return pending;
 }
 
-export async function refreshProviderCredentials(provider, credentials, log) {
+export async function refreshProviderCredentials(provider, credentials, log, proxyOptions = null) {
   if (!credentials) return null;
 
   return withCredentialRefreshLock(provider, credentials, async () => {
-    const refreshed = await refreshTokenByProvider(provider, credentials, log);
+    const refreshed = await refreshTokenByProvider(provider, credentials, log, proxyOptions);
     return mergeRefreshedCredentials(provider, credentials, refreshed);
   });
 }

@@ -4,6 +4,7 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { recordAccountOverloadWarning } from "./accountOverloadWarningsRepo.js";
 import { assertExclusiveApiKeyBindings } from "@/lib/accountApiKeyBindings.js";
 import { geminiQuotaOverrides } from "../../geminiQuotaLimits.js";
+import { getCodexSubscriptionSnapshot } from "../../codexSubscriptionSnapshot.js";
 
 const OPTIONAL_FIELDS = [
   "displayName", "email", "globalPriority", "defaultModel",
@@ -232,6 +233,7 @@ export async function createProviderConnection(data) {
       }
       const normalized = resetHealthStateOnActivation(existing, data);
       const merged = { ...existing, ...normalized, updatedAt: now };
+      if (merged.provider === "codex") delete merged.codexSubscription;
       if (data.exclusiveApiKeyIds !== undefined || data.exclusiveApiKeyId !== undefined) assertExclusiveApiKeyBindings(db, merged);
       upsert(db, merged);
       result = merged;
@@ -283,13 +285,14 @@ export async function createProviderConnection(data) {
 }
 
 // Critical: OAuth refresh token race — atomic merge inside transaction
-export async function updateProviderConnection(id, data, { resetHealthState = true, expectedModelLocks = {} } = {}) {
+export async function updateProviderConnection(id, data, { resetHealthState = true, expectedModelLocks = {}, matches } = {}) {
   const db = await getAdapter();
   let result;
   db.transaction(() => {
     const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [id]);
     if (!row) { result = null; return; }
     const existing = rowToConn(row);
+    if (matches && !matches(existing)) { result = null; return; }
     const patch = { ...data };
     if (patch.errorCode === 503) {
       recordAccountOverloadWarning(db, id, patch.lastErrorAt || new Date().toISOString());
@@ -302,6 +305,7 @@ export async function updateProviderConnection(id, data, { resetHealthState = tr
     }
     const normalized = resetHealthStateOnActivation(existing, patch, resetHealthState);
     const merged = { ...existing, ...normalized, updatedAt: new Date().toISOString() };
+    if (merged.codexSubscription && !getCodexSubscriptionSnapshot(merged)) delete merged.codexSubscription;
     if (data.exclusiveApiKeyIds !== undefined || data.exclusiveApiKeyId !== undefined) assertExclusiveApiKeyBindings(db, merged);
     upsert(db, merged);
     if (data.priority !== undefined) reorderInTx(db, existing.provider);
