@@ -91,6 +91,22 @@ function expectPreserved(connection) {
 }
 
 describe("Codex account relogin", () => {
+  it("exchanges a pasted callback from the dashboard and reuses the same OAuth identity", async () => {
+    tokens.email = "new@example.com";
+    tokens.providerSpecificData.chatgptAccountId = "new-workspace";
+    const response = await exchangeCode({ connectionId: undefined });
+    expect(response.status).toBe(200);
+    const { connection } = await response.json();
+    expect(connection).toMatchObject({ id: expect.any(String), email: tokens.email });
+    expect(connection.id).not.toBe(account.id);
+    expect(await db.getProviderConnectionById(connection.id)).toMatchObject({
+      authType: "oauth", accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, idToken: tokens.idToken,
+    });
+    const repeated = await exchangeCode({ connectionId: undefined });
+    expect((await repeated.json()).connection.id).toBe(connection.id);
+    expect(await db.getProviderConnections({ provider: "codex" })).toHaveLength(2);
+  });
+
   it("creates a new OAuth account only when it matches the browser login identity", async () => {
     tokens.email = "new@example.com";
     tokens.providerSpecificData.chatgptAccountId = "new-workspace";
@@ -322,5 +338,85 @@ describe("Codex account relogin", () => {
     await db.deleteProviderConnection(account.id);
     expect(await finishProxy()).toMatchObject({ status: "error" });
     expect(await db.getProviderConnections({ provider: "codex" })).toHaveLength(0);
+  });
+});
+
+describe("dashboard Codex web Session capture", () => {
+  const url = () => `http://192.168.3.28:20128/api/providers/${account.id}/session-export`;
+  const context = () => ({ params: Promise.resolve({ id: account.id }) });
+  const body = overrides => ` ${JSON.stringify({
+    user: { email: "OWNER@example.com" }, account: { id: "workspace-1" },
+    expires: "2040-01-01T00:00:00Z", accessToken: "web-access", sessionToken: "web-session", ...overrides,
+  }, null, 2)}\n`;
+  async function save(raw, contentType = "application/json") {
+    const { POST } = await import("@/app/api/providers/[id]/session-export/route.js");
+    return POST(new Request(url(), { method: "POST", headers: { "Content-Type": contentType }, body: raw }), context());
+  }
+
+  it.each(["oauth", "access_token"])("preserves every saved credential and setting on a %s account", async authType => {
+    await db.updateProviderConnection(account.id, {
+      authType, expiresAt: "2038-01-01T00:00:00Z",
+      codexSubscription: { accountId: "workspace-1", planType: "pro" },
+    });
+    const before = await db.getProviderConnectionById(account.id);
+    const raw = body();
+    const response = await save(raw);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const exported = await response.json();
+    expect(exported).toEqual({
+      source: "recorded", raw, email: "OWNER@example.com", filename: "session-OWNER@example.com.txt",
+      capturedAt: expect.any(String), expiresAt: "2040-01-01T00:00:00Z", isExpired: false,
+    });
+    const { GET } = await import("@/app/api/providers/[id]/session-export/route.js");
+    expect(await (await GET(new Request(`${url()}?format=json`), context())).json()).toEqual(exported);
+    expect(await db.getProviderConnectionById(account.id)).toEqual({
+      ...before, updatedAt: exported.capturedAt, chatgptSession: { raw, capturedAt: exported.capturedAt },
+    });
+    const replacement = body({ sessionToken: "updated-web-session" });
+    expect((await save(replacement)).status).toBe(200);
+    expect((await db.getProviderConnectionById(account.id)).chatgptSession.raw).toBe(replacement);
+  });
+
+  it.each([
+    [{ user: { email: "other@example.com" } }, 409, "邮箱"],
+    [{ account: { id: "other-workspace" } }, 409, "工作空间"],
+    [{ account: undefined }, 409, "工作空间"],
+    [{ accessToken: undefined }, 409, "尚未就绪"],
+    [{ sessionToken: undefined }, 400, "完整"],
+  ])("rejects invalid identity or incomplete Session %j", async (overrides, status, message) => {
+    const before = await db.getProviderConnectionById(account.id);
+    const response = await save(body(overrides));
+    expect(response.status).toBe(status);
+    expect((await response.json()).error).toContain(message);
+    expect(await db.getProviderConnectionById(account.id)).toEqual(before);
+  });
+
+  it("accepts a web Session without account.id when its JWT carries top-level account_id", async () => {
+    const token = `header.${Buffer.from(JSON.stringify({ account_id: "workspace-1" })).toString("base64url")}.signature`;
+    const raw = body({ account: { planType: "free" }, accessToken: token });
+    expect((await save(raw)).status).toBe(200);
+    expect((await db.getProviderConnectionById(account.id)).chatgptSession.raw).toBe(raw);
+  });
+
+  it("validates workspace from legacy OAuth token claims when account metadata is missing", async () => {
+    const token = `header.${Buffer.from(JSON.stringify({ account_id: "workspace-1" })).toString("base64url")}.signature`;
+    await db.updateProviderConnection(account.id, { accessToken: token, providerSpecificData: {} });
+    expect((await save(body({ account: { id: "other-workspace" } }))).status).toBe(409);
+    expect((await save(body())).status).toBe(200);
+  });
+
+  it("rejects invalid JSON, unsupported content type and oversized UTF-8 bodies", async () => {
+    expect((await save("{broken")).status).toBe(409);
+    expect((await save(body(), "text/plain")).status).toBe(415);
+    expect((await save(body({ note: "中".repeat(700000) }))).status).toBe(413);
+    expect((await db.getProviderConnectionById(account.id)).chatgptSession).toBeUndefined();
+  });
+
+  it("rejects unsupported and missing target accounts", async () => {
+    await db.updateProviderConnection(account.id, { authType: "apikey" });
+    expect((await save(body())).status).toBe(400);
+    await db.deleteProviderConnection(account.id);
+    expect((await save(body())).status).toBe(404);
   });
 });

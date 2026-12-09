@@ -63,6 +63,7 @@ export default function ProviderDetailPage() {
   const [providerNode, setProviderNode] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
   const [showOAuthModal, setShowOAuthModal] = useState(false);
+  const [showCodexLocalOAuth, setShowCodexLocalOAuth] = useState(false);
   const [showXiaomiMimoModal, setShowXiaomiMimoModal] = useState(false);
   const [showIFlowCookieModal, setShowIFlowCookieModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
@@ -890,6 +891,11 @@ export default function ProviderDetailPage() {
   const handleOAuthSuccess = () => {
     fetchConnections();
     setShowOAuthModal(false);
+  };
+
+  const openCodexLocalOAuth = () => {
+    setShowOAuthModal(false);
+    setShowCodexLocalOAuth(true);
   };
 
   const handleIFlowCookieSuccess = () => {
@@ -1745,7 +1751,7 @@ export default function ProviderDetailPage() {
                   )}
                 </div>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {hasDualAuthModes ? (
                   <>
                     <Button size="sm" icon="lock" variant="secondary" onClick={triggerOAuthConnection}>
@@ -1769,9 +1775,12 @@ export default function ProviderDetailPage() {
                       </Button>
                     )}
                     {providerId === "codex" && (
-                      <Button size="sm" icon="playlist_add" variant="secondary" onClick={() => setShowBulkImportCodex(true)}>
-                        导入 Session / 账号
-                      </Button>
+                      <>
+                        <Button size="sm" icon="lock" variant="secondary" onClick={openCodexLocalOAuth}>本机浏览器 OAuth</Button>
+                        <Button size="sm" icon="playlist_add" variant="secondary" onClick={() => setShowBulkImportCodex(true)}>
+                          导入 Session / 账号
+                        </Button>
+                      </>
                     )}
                     {providerId === "grok-cli" && (
                       <Button size="sm" icon="playlist_add" variant="secondary" onClick={() => setShowBulkImportGrokCli(true)}>
@@ -1783,7 +1792,7 @@ export default function ProviderDetailPage() {
                       icon="add"
                       onClick={triggerAddConnection}
                     >
-                      {isCompatible ? "Add API Key" : (providerId === "iflow" ? "OAuth" : "Add Connection")}
+                      {providerId === "codex" ? "容器浏览器登录" : isCompatible ? "Add API Key" : (providerId === "iflow" ? "OAuth" : "Add Connection")}
                     </Button>
                   </>
                 )}
@@ -1822,7 +1831,7 @@ export default function ProviderDetailPage() {
               )}
               {connectionsList}
               {!isCompatible && (
-                <div className="mt-4 grid grid-cols-1 gap-2 sm:flex">
+                <div className="mt-4 grid grid-cols-1 gap-2 sm:flex sm:flex-wrap">
                   {WEB_LOGIN_PROVIDERS.has(providerId) && (
                     <WebLoginButton providerId={providerId} onConnected={fetchConnections} />
                   )}
@@ -1842,16 +1851,13 @@ export default function ProviderDetailPage() {
                     </Button>
                   )}
                   {providerId === "codex" && (
-                    <Button
-                      size="sm"
-                      icon="playlist_add"
-                      variant="secondary"
-                      onClick={() => setShowBulkImportCodex(true)}
-                      title="导入 Session、账号 JSON 或 Access Token"
-                      className="w-full sm:w-auto"
-                    >
-                      导入 Session / 账号
-                    </Button>
+                    <>
+                      <Button size="sm" icon="lock" variant="secondary" onClick={openCodexLocalOAuth}>本机浏览器 OAuth</Button>
+                      <Button size="sm" icon="playlist_add" variant="secondary" onClick={() => setShowBulkImportCodex(true)}
+                        title="导入 Session、账号 JSON 或 Access Token">
+                        导入 Session / 账号
+                      </Button>
+                    </>
                   )}
                   {providerId === "grok-cli" && (
                     <Button
@@ -1892,7 +1898,7 @@ export default function ProviderDetailPage() {
                       onClick={triggerAddConnection}
                       className="w-full sm:w-auto"
                     >
-                      Add
+                      {providerId === "codex" ? "容器浏览器登录" : "Add"}
                     </Button>
                   )}
                 </div>
@@ -1998,7 +2004,12 @@ export default function ProviderDetailPage() {
 
       {/* Modals */}
       {providerId === "codex" ? (
-        showOAuthModal && <CodexBrowserLoginModal onSuccess={handleOAuthSuccess} onClose={() => setShowOAuthModal(false)} />
+        showCodexLocalOAuth ? (
+          <OAuthModal isOpen provider="codex" providerInfo={providerInfo}
+            onSuccess={fetchConnections} onSessionSaved={fetchConnections} onClose={() => setShowCodexLocalOAuth(false)} />
+        ) : (
+          showOAuthModal && <CodexBrowserLoginModal onSuccess={handleOAuthSuccess} onClose={() => setShowOAuthModal(false)} onLocalOAuth={openCodexLocalOAuth} />
+        )
       ) : providerId === "kiro" ? (
         <KiroOAuthWrapper
           isOpen={showOAuthModal}

@@ -5,7 +5,8 @@ export const chatgptSessionError = (message, status = 409) => Object.assign(new 
 export function getChatgptSessionAccountId(session) {
   const id = session.account?.id;
   if (typeof id === "string" && id.trim()) return id;
-  const claim = decodeJwtPayload(session.accessToken)?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+  const payload = decodeJwtPayload(session.accessToken);
+  const claim = payload?.["https://api.openai.com/auth"]?.chatgpt_account_id || payload?.account_id;
   return typeof claim === "string" && claim.trim() ? claim : undefined;
 }
 

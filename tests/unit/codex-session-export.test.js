@@ -202,7 +202,7 @@ describe("Codex Session JSON view", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       source: "none", raw: null, filename: "session-user@example.com.txt", email: connection.email, capturedAt: null, expiresAt: null,
-      isExpired: false, message: "当前账号未保留完整网页 Session，请重新登录后自动记录。",
+      isExpired: false, message: "当前账号未保留完整网页 Session，可在下方补录。",
     });
     expect(refreshAndUpdateCredentials).toHaveBeenCalledTimes(Number(refreshFails));
   });

@@ -1271,10 +1271,11 @@ export default function ProviderLimits({ codexEstimateSnapshot }) {
                       );
                     })()}
                     <CodexReloginButton connection={conn} iconOnly disabled={rowBusy}
-                      onSuccess={async () => { await fetchConnections(); await refreshProvider(conn.id, conn.provider); }} />
+                      onSuccess={async () => { await fetchConnections(); await refreshProvider(conn.id, conn.provider); }}
+                      onSessionSaved={() => fetchConnections()} />
                     <CodexLogoutAllButton connection={conn} iconOnly disabled={rowBusy} onSuccess={fetchConnections} />
                     <CodexSessionsButton connection={conn} iconOnly disabled={rowBusy} />
-                    <CodexSessionDownloadButton connection={conn} iconOnly disabled={rowBusy} />
+                    <CodexSessionDownloadButton connection={conn} iconOnly disabled={rowBusy} onSaved={() => fetchConnections()} />
                     <Tooltip text="Refresh quota">
                       <button
                         type="button"

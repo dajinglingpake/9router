@@ -5,6 +5,7 @@ import PropTypes from "prop-types";
 import { Button, Modal } from "@/shared/components";
 import { translate } from "@/i18n/runtime";
 import { parseCodexImportText } from "@/shared/utils/codexImport";
+import { useSessionClipboard } from "@/shared/hooks/useSessionClipboard";
 
 const PLACEHOLDER = `{
   "accessToken": "第一个账号的 Token",
@@ -23,6 +24,13 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
   const [result, setResult] = useState(null);
   const [reading, setReading] = useState(false);
   const [fileNotice, setFileNotice] = useState("");
+  const updateText = text => {
+    setJsonText(text);
+    setFileNotice("");
+    setParseError("");
+    setResult(null);
+  };
+  const { inputRef, hint, readingClipboard, readClipboard, clearHint } = useSessionClipboard(updateText);
 
   const readFiles = async (event) => {
     const files = Array.from(event.target.files || []);
@@ -55,6 +63,7 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
     setParseError("");
     setResult(null);
     setFileNotice("");
+    clearHint();
     onClose();
   };
 
@@ -113,23 +122,29 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
             /api/auth/session
           </a>
           ，复制完整 JSON 并粘贴到下方即可导入。原有账号 JSON、JSON 数组和 Access Token 仍可导入。
-          完整网页 Session 会一并保存，之后可通过「下载 Session」导出。
+          完整网页 Session 会一并保存，之后可通过「查看 Session」导出。
           网页 session 不含 refresh token，令牌过期后需要重新复制导入。
         </p>
 
         <label className="flex flex-col gap-2 text-xs text-text-muted">
           选择 JSON / TXT 文件（支持多选，内容会追加到下方）
-          <input type="file" multiple accept=".json,.txt,application/json,text/plain" onChange={readFiles} disabled={submitting || reading}
+          <input type="file" multiple accept=".json,.txt,application/json,text/plain" onChange={readFiles} disabled={submitting || reading || readingClipboard}
             className="block w-full text-sm file:mr-3 file:rounded file:border-0 file:bg-sidebar file:px-3 file:py-2 file:text-text-main" />
           {reading && <span role="status">正在读取文件…</span>}
           {fileNotice && <span role="status">{fileNotice}</span>}
         </label>
 
+        <Button size="sm" variant="secondary" className="self-start" onClick={readClipboard} disabled={submitting || reading} loading={readingClipboard}>
+          读取剪贴板
+        </Button>
+        {hint && <p role="status" className="text-xs text-text-muted">{hint}</p>}
         <textarea
+          ref={inputRef}
+          aria-label="导入账号或网页 Session"
           className="w-full rounded border border-accent/30 bg-sidebar p-2 text-sm font-mono resize-y min-h-[240px] focus:outline-none focus:ring-1 focus:ring-primary"
           placeholder={PLACEHOLDER}
           value={jsonText}
-          onChange={(e) => { setJsonText(e.target.value); setFileNotice(""); }}
+          onChange={event => { clearHint(); updateText(event.target.value); }}
           disabled={submitting || reading}
         />
 
@@ -163,7 +178,7 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
           <Button
             onClick={handleSubmit}
             fullWidth
-            disabled={submitting || reading || !jsonText.trim()}
+            disabled={submitting || reading || readingClipboard || !jsonText.trim()}
           >
             {submitting ? translate("Importing...") : translate("Import All")}
           </Button>

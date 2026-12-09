@@ -14,7 +14,7 @@ async function request(url, options = {}) {
   return data;
 }
 
-export default function CodexBrowserLoginModal({ connection, onClose, onSuccess }) {
+export default function CodexBrowserLoginModal({ connection, onClose, onSuccess, onLocalOAuth }) {
   const [frame, setFrame] = useState(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -94,7 +94,8 @@ export default function CodexBrowserLoginModal({ connection, onClose, onSuccess 
     session.current = null; startup.current = null; setFrame(null); setError(""); setAttempt(value => value + 1);
   };
   return <Modal isOpen onClose={onClose} title={connection ? "重新登录 OpenAI Codex" : "添加 OpenAI Codex 账号"} size="full" closeOnOverlay={false}
-    footer={<>{frame?.status === "error" && <Button variant="secondary" onClick={retry}>重新打开</Button>}
+    footer={<>{onLocalOAuth && frame?.status !== "done" && <Button variant="ghost" onClick={onLocalOAuth}>改用本机浏览器 OAuth</Button>}
+      {frame?.status === "error" && <Button variant="secondary" onClick={retry}>重新打开</Button>}
       <Button variant={frame?.status === "done" ? "primary" : "ghost"} onClick={onClose}>{frame?.status === "done" ? "完成" : "取消"}</Button></>}>
     <div className="space-y-3">
       <p className="break-all text-sm font-medium">{connection ? `请使用原账号 ${connection.email || connection.name} 登录。` : "请登录要添加的 ChatGPT 账号。"}</p>

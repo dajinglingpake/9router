@@ -4,6 +4,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { Modal, Button, Input } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import CodexSessionCapture from "./CodexSessionCapture";
+import { CODEX_OAUTH_REDIRECT_URI, parseCodexOAuthCallback } from "@/shared/utils/codexOAuthCallback";
 
 // Providers using the dynamic-port local callback proxy.
 // Browser OAuth: popup → auto callback → auto exchange → poll-status.
@@ -35,8 +37,11 @@ const PASTE_TOKEN_PROVIDERS = {
  * - Localhost: Auto callback via popup message
  * - Remote: Manual paste callback URL
  */
-export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig, reloginConnection }) {
+export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig, reloginConnection, onSessionSaved }) {
   const reloginConnectionId = provider === "codex" ? reloginConnection?.id : undefined;
+  const [codexConnection, setCodexConnection] = useState(null);
+  const [exchanging, setExchanging] = useState(false);
+  const exchangingRef = useRef(false);
   const [step, setStep] = useState("waiting"); // waiting | input | success | error
   const [authData, setAuthData] = useState(null);
   const [callbackUrl, setCallbackUrl] = useState("");
@@ -104,13 +109,19 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      if (!res.ok) throw new Error(data.error || "授权失败，请重试。");
+
+      if (provider === "codex") {
+        if (!data.connection?.id) throw new Error("授权完成，但未收到账号信息，请刷新账号列表。");
+        setCodexConnection(data.connection);
+      }
 
       setStep("success");
-      onSuccessRef.current?.();
+      if (provider === "codex") onSuccessRef.current?.(data.connection);
+      else onSuccessRef.current?.();
     } catch (err) {
       setError(err.message);
-      setStep("error");
+      setStep(provider === "codex" ? "input" : "error");
     }
   }, [authData, provider, oauthMeta, reloginConnectionId]);
 
@@ -365,14 +376,13 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       const appPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
       let redirectUri;
       if (provider === "codex") {
-        redirectUri = "http://localhost:1455/auth/callback";
+        redirectUri = CODEX_OAUTH_REDIRECT_URI;
       } else if (provider === "xai") {
         redirectUri = "http://127.0.0.1:56121/callback";
       } else {
         redirectUri = `http://localhost:${appPort}/callback`;
       }
 
-      // Build authorize URL first to get codeVerifier/state for codex server-side mode
       const authorizeUrl = new URL(`/api/oauth/${provider}/authorize`, window.location.origin);
       authorizeUrl.searchParams.set("redirect_uri", redirectUri);
       if (reloginConnectionId) authorizeUrl.searchParams.set("connection_id", reloginConnectionId);
@@ -383,27 +393,14 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
 
-      // Codex: start proxy with server-side session (auto-exchange) + fallback to channels
-      let codexProxyActive = false;
-      let codexServerSide = false;
       if (provider === "codex") {
-        try {
-          const proxyUrl = new URL(`/api/oauth/codex/start-proxy`, window.location.origin);
-          proxyUrl.searchParams.set("app_port", appPort);
-          proxyUrl.searchParams.set("state", data.state);
-          proxyUrl.searchParams.set("code_verifier", data.codeVerifier);
-          proxyUrl.searchParams.set("redirect_uri", redirectUri);
-          if (reloginConnectionId) proxyUrl.searchParams.set("connection_id", reloginConnectionId);
-          const proxyRes = await fetch(proxyUrl.toString());
-          const proxyData = await proxyRes.json();
-          codexProxyActive = proxyData.success;
-          codexServerSide = !!proxyData.serverSide;
-        } catch {
-          codexProxyActive = false;
-        }
+        if (!data.authUrl || !data.state || !data.codeVerifier) throw new Error("获取 Codex 授权链接失败。");
+        setAuthData({ ...data, redirectUri });
+        setStep("input");
+        return;
       }
 
-      // xAI: same fixed-port server-side proxy pattern as codex (port 56121)
+      // xAI uses a fixed-port server-side proxy (port 56121).
       let xaiProxyActive = false;
       let xaiServerSide = false;
       if (provider === "xai") {
@@ -426,11 +423,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         }
       }
 
-      setAuthData({ ...data, redirectUri, codexServerSide, xaiServerSide });
+      setAuthData({ ...data, redirectUri, xaiServerSide });
 
       // Take ownership of server-side proxies so close stops them exactly once
       // (replaces the per-provider stop branches; same behavior, one ledger).
-      if ((provider === "codex" && codexProxyActive) || (provider === "xai" && xaiProxyActive)) {
+      if (xaiProxyActive) {
         flowRef.current.proxyStarted = true;
         flowRef.current.proxyProvider = provider;
         flowRef.current.stopSent = false;
@@ -447,20 +444,13 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         throw new Error("No authorization URL returned from OAuth provider");
       }
 
-      if (provider === "codex" && codexProxyActive) {
-        // Proxy active: callback will be handled server-side (auto-exchange) or via channels (fallback)
+      if (xaiProxyActive) {
         setStep("waiting");
         popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
         if (!popupRef.current) {
           setStep("input");
         }
-      } else if (provider === "xai" && xaiProxyActive) {
-        setStep("waiting");
-        popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
-        if (!popupRef.current) {
-          setStep("input");
-        }
-      } else if (!isLocalhost || provider === "codex" || provider === "xai") {
+      } else if (!isLocalhost || provider === "xai") {
         // Non-localhost or proxy failed: manual input mode
         setStep("input");
         window.open(data.authUrl, "_blank");
@@ -493,6 +483,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     if (!isOpen || !provider) return;
     if (openedRef.current) return;
     openedRef.current = true;
+    setCodexConnection(null);
     setAuthData(null);
     setCallbackUrl("");
     setError(null);
@@ -526,16 +517,10 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
   }, [isOpen, provider, stopOwnedProxy]);
 
-  // Server-side proxy mode (codex/xai fixed-port + trae/windsurf dynamic-port):
+  // Server-side proxy mode (xAI fixed-port + Trae/Windsurf/Zed dynamic-port):
   // poll status until the proxy auto-exchanges and saves the connection.
   useEffect(() => {
-    const pollProvider = authData?.codexServerSide
-      ? "codex"
-      : authData?.xaiServerSide
-        ? "xai"
-        : authData?.proxyProvider
-          ? authData.proxyProvider
-          : null;
+    const pollProvider = authData?.xaiServerSide ? "xai" : authData?.proxyProvider;
     if (!pollProvider || !authData?.state) return;
     if (callbackProcessedRef.current) return;
     let cancelled = false;
@@ -579,7 +564,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
 
   // Listen for OAuth callback via multiple methods
   useEffect(() => {
-    if (!authData) return;
+    if (!authData || provider === "codex") return;
     callbackProcessedRef.current = false; // Reset when authData changes
 
     // Handler for callback data - only process once
@@ -656,7 +641,24 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       window.removeEventListener("storage", handleStorage);
       if (channel) channel.close();
     };
-  }, [authData, exchangeTokens]);
+  }, [authData, exchangeTokens, provider]);
+
+  const submitCodexCallback = async event => {
+    event.preventDefault();
+    if (!authData || exchangingRef.current) return;
+    setError(null);
+    exchangingRef.current = true;
+    setExchanging(true);
+    try {
+      const { code, state } = parseCodexOAuthCallback(callbackUrl, authData.state);
+      await exchangeTokens(code, state);
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      exchangingRef.current = false;
+      setExchanging(false);
+    }
+  };
 
   // Handle manual URL input
   const handleManualSubmit = async () => {
@@ -750,6 +752,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   // proxy is stopped at most once across effect-close, button-close, and
   // Escape/backdrop-close — all funnel through here or the close effect).
   const handleClose = useCallback(() => {
+    if (exchangingRef.current) return;
     stopOwnedProxy();
     onCloseRef.current();
   }, [stopOwnedProxy]);
@@ -758,7 +761,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   const isXaiProvider = provider === "xai";
   const isKimchiProvider = provider === "kimchi";
   const deviceLoginUrl = deviceData?.verification_uri_complete || deviceData?.verification_uri || "";
-  const modalTitle = reloginConnectionId ? "重新登录 OpenAI Codex"
+  const modalTitle = provider === "codex" ? (reloginConnectionId ? "本机浏览器 OAuth 重登" : "本机浏览器 OAuth 登录")
     : isXaiProvider ? "Connect Grok Build OAuth" : `Connect ${providerInfo.name}`;
   const manualPlaceholder = isXaiProvider
     ? "http://127.0.0.1:56121/callback?code=... or copied code"
@@ -769,10 +772,31 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   return (
     <Modal isOpen={isOpen} title={modalTitle} onClose={handleClose} size="lg">
       <div className="flex flex-col gap-4">
-        {reloginConnectionId && <div className="rounded-lg border border-primary/20 bg-primary/5 p-3 text-sm">
+        {reloginConnectionId && step !== "success" && <div className="rounded-lg border border-primary/20 bg-primary/5 p-3 text-sm">
           <p className="break-all">请使用原账号 {reloginConnection.email || reloginConnection.name || ""} 登录。</p>
           <p className="mt-1 text-xs text-text-muted">只更新此账号的登录凭证，保留专用 API Key 绑定及其他配置。禁用账号登录后仍保持禁用。</p>
         </div>}
+        {provider === "codex" && step === "waiting" && <p role="status" className="text-sm text-text-muted">正在获取 Codex 授权链接…</p>}
+        {provider === "codex" && step === "input" && (
+          <form onSubmit={submitCodexCallback} className="space-y-3">
+            <a href={authData.authUrl} target="_blank" rel="noopener noreferrer"
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-500 px-4 text-sm font-semibold text-white hover:bg-brand-600">
+              在本机浏览器打开授权链接<span className="material-symbols-outlined text-base" aria-hidden="true">open_in_new</span>
+            </a>
+            <p className="text-sm text-text-muted">
+              完成 OpenAI 授权后，复制浏览器地址栏中的完整回调链接。即使回调页显示无法访问，也可以复制地址栏链接。
+            </p>
+            <Input id="codex-oauth-callback" label="授权回调链接" value={callbackUrl}
+              onChange={event => setCallbackUrl(event.target.value)} inputClassName="font-mono text-xs"
+              placeholder={`${CODEX_OAUTH_REDIRECT_URI}?code=...&state=...`}
+              autoComplete="off" spellCheck={false} disabled={exchanging} />
+            {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+            <div className="flex gap-2">
+              <Button type="submit" loading={exchanging} disabled={!callbackUrl.trim()}>完成授权</Button>
+              <Button type="button" onClick={handleClose} variant="ghost" disabled={exchanging}>取消</Button>
+            </div>
+          </form>
+        )}
         {/* Proxy OAuth (trae/windsurf/zed): browser flow; paste-token only when configured */}
         {PROXY_OAUTH_PROVIDERS.has(provider) && (step === "waiting" || step === "input" || step === "error") && (
           <>
@@ -850,7 +874,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         )}
 
         {/* Waiting + Manual Input combined (non-device-code, non-proxy) */}
-        {(step === "waiting" || step === "input") && !isDeviceCode && !PROXY_OAUTH_PROVIDERS.has(provider) && (
+        {provider !== "codex" && (step === "waiting" || step === "input") && !isDeviceCode && !PROXY_OAUTH_PROVIDERS.has(provider) && (
           <>
             {/* Option A: Auto via popup */}
             <div className="flex items-center gap-2 px-3 py-2 border border-border rounded-lg bg-sidebar/50">
@@ -968,7 +992,16 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         )}
 
         {/* Success Step */}
-        {step === "success" && (
+        {step === "success" && codexConnection && (
+          <>
+            <p role="status" className="break-all text-sm font-medium text-green-700 dark:text-green-300">
+              授权成功 · {codexConnection.email || codexConnection.displayName || codexConnection.id}
+            </p>
+            <CodexSessionCapture connectionId={codexConnection.id} recorded={Boolean(reloginConnection?.hasRecordedChatgptSession)} onSaved={() => onSessionSaved?.()} />
+            <Button onClick={handleClose} fullWidth>完成</Button>
+          </>
+        )}
+        {step === "success" && !codexConnection && (
           <div className="text-center py-6">
             <div className="size-16 mx-auto mb-4 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
               <span className="material-symbols-outlined text-3xl text-green-600">check_circle</span>
@@ -989,14 +1022,14 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             <div className="size-16 mx-auto mb-4 rounded-full bg-red-100 dark:bg-red-900/30 flex items-center justify-center">
               <span className="material-symbols-outlined text-3xl text-red-600">error</span>
             </div>
-            <h3 className="text-lg font-semibold mb-2">Connection Failed</h3>
+            <h3 className="text-lg font-semibold mb-2">{provider === "codex" ? "无法开始授权" : "Connection Failed"}</h3>
             <p className="text-sm text-red-600 mb-4">{error}</p>
             <div className="flex gap-2">
-              <Button onClick={startOAuthFlow} variant="secondary" fullWidth>
-                Try Again
+              <Button onClick={() => { setStep("waiting"); startOAuthFlow(); }} variant="secondary" fullWidth>
+                {provider === "codex" ? "重试" : "Try Again"}
               </Button>
               <Button onClick={handleClose} variant="ghost" fullWidth>
-                Cancel
+                {provider === "codex" ? "取消" : "Cancel"}
               </Button>
             </div>
           </div>
@@ -1011,6 +1044,7 @@ OAuthModal.propTypes = {
   provider: PropTypes.string,
   providerInfo: PropTypes.shape({ name: PropTypes.string }),
   onSuccess: PropTypes.func,
+  onSessionSaved: PropTypes.func,
   onClose: PropTypes.func.isRequired,
   reloginConnection: PropTypes.shape({ id: PropTypes.string.isRequired, name: PropTypes.string, email: PropTypes.string }),
   /** Extra metadata passed to /authorize and /exchange (e.g. gitlab clientId/baseUrl) */

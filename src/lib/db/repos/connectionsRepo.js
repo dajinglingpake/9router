@@ -314,6 +314,17 @@ export async function updateProviderConnection(id, data, { resetHealthState = tr
   return result;
 }
 
+export async function saveProviderChatgptSession(id, record, validate) {
+  const db = await getAdapter();
+  let session;
+  db.transaction(() => {
+    const connection = rowToConn(db.get("SELECT * FROM providerConnections WHERE id = ?", [id]));
+    session = validate(connection);
+    upsert(db, { ...connection, chatgptSession: record, updatedAt: record.capturedAt });
+  });
+  return session;
+}
+
 export async function setGeminiModelQuota(id, model, limits, partial = false) {
   const db = await getAdapter();
   let saved = false;

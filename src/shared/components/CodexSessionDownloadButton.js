@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Button from "./Button";
 import Modal from "./Modal";
+import CodexSessionCapture from "./CodexSessionCapture";
 
 const time = value => {
   const date = value ? new Date(value) : null;
@@ -39,7 +40,7 @@ async function copySession(text) {
   }
 }
 
-function SessionModal({ connection, onClose }) {
+function SessionModal({ connection, onClose, onSaved }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [copyError, setCopyError] = useState("");
@@ -53,7 +54,7 @@ function SessionModal({ connection, onClose }) {
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Session 读取失败，请稍后重试。");
-        if (!controller.signal.aborted) setData(result);
+        if (!controller.signal.aborted) setData(previous => previous || result);
       } catch (error) {
         if (!controller.signal.aborted) setError(error.name === "TimeoutError" ? "读取超时，请稍后重试。" : error.message || "Session 读取失败，请稍后重试。");
       }
@@ -94,7 +95,7 @@ function SessionModal({ connection, onClose }) {
     <div className="space-y-3 text-sm">
       <p className="break-all font-medium">{data?.email || connection.email || "未记录邮箱"}</p>
       {!data && !error && <p role="status" className="text-text-muted">正在读取 Session…</p>}
-      {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
+      {!data && error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
       {data?.source === "recorded" && <>
         <div className="space-y-1 rounded-lg border border-green-500/30 bg-green-500/10 p-3 text-green-800 dark:text-green-200">
           <p className="font-medium">已保留完整网页 Session</p>
@@ -103,8 +104,14 @@ function SessionModal({ connection, onClose }) {
         </div>
         {data.isExpired && <p className={warning}>该网页 Session 已过期，充值前建议重新登录刷新</p>}
       </>}
-      {data?.source === "fallback" && <p className={warning}>当前账号未保留完整网页 Session，以下仅为由 OAuth 凭证生成的精简信息（充值可能不可用）。请点击「重新登录」通过内置浏览器登录后自动保留完整 Session。</p>}
+      {data?.source === "fallback" && <p className={warning}>当前账号未保留完整网页 Session，以下为 OAuth 凭证生成的精简信息（充值可能不可用），可在下方补录完整 Session。</p>}
       {data?.source === "none" && <p className={warning}>{data.message}</p>}
+      <CodexSessionCapture connectionId={connection.id} recorded={data?.source === "recorded"} onSaved={result => {
+        setData(result);
+        setCopiedAt(0);
+        setCopyError("");
+        onSaved?.();
+      }} />
       {data?.raw && <textarea readOnly rows={12} value={data.raw} onClick={event => event.currentTarget.select()} aria-label="Session 原文"
         className="block w-full resize-y rounded-lg border border-border bg-surface-2 p-3 font-mono text-xs text-text-main" />}
       {copyError && <p role="alert" className="text-red-600 dark:text-red-400">{copyError}</p>}
@@ -112,7 +119,7 @@ function SessionModal({ connection, onClose }) {
   </Modal>;
 }
 
-export default function CodexSessionDownloadButton({ connection, iconOnly = false, disabled = false }) {
+export default function CodexSessionDownloadButton({ connection, iconOnly = false, disabled = false, onSaved }) {
   const [open, setOpen] = useState(false);
   if (connection.provider !== "codex" || !["oauth", "access_token"].includes(connection.authType)) return null;
 
@@ -123,6 +130,6 @@ export default function CodexSessionDownloadButton({ connection, iconOnly = fals
       <span className="material-symbols-outlined text-[18px]">key</span>
       {!iconOnly && <span className="text-[10px] leading-tight">查看 Session</span>}
     </button>
-    {open && <SessionModal key={connection.id} connection={connection} onClose={() => setOpen(false)} />}
+    {open && <SessionModal key={connection.id} connection={connection} onClose={() => setOpen(false)} onSaved={onSaved} />}
   </>;
 }
