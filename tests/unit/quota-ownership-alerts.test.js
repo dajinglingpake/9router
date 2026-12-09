@@ -542,6 +542,32 @@ describe("independent alert types", () => {
     expect(payloads()).toHaveLength(0);
   });
 
+  it("skips already-expired or free-plan subscription snapshots while keeping upcoming and manual expiry alerts", () => {
+    const jwt = payload => `header.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.signature`;
+    const subToken = (plan, until, checked = "2026-10-10T00:00:00Z") => jwt({
+      iat: Math.floor(Date.parse("2026-10-19T00:00:00Z") / 1000),
+      "https://api.openai.com/auth": {
+        chatgpt_plan_type: plan,
+        chatgpt_subscription_active_until: until,
+        chatgpt_subscription_last_checked: checked,
+      },
+    });
+    const expiryOnly = onlyType("expiry");
+    const staleSub = account("stale-sub", { idToken: subToken("plus", "2026-10-19T00:00:00Z") });
+    const upcomingSub = account("upcoming-sub", { idToken: subToken("plus", "2026-10-21T00:00:00Z") });
+    const freeSub = account("free-sub", { idToken: subToken("free", "2026-10-21T00:00:00Z") });
+    const expiredManual = account("expired-manual", { accountExpiresAt: "2026-10-19T00:00:00Z" });
+    const upcomingManual = account("upcoming-manual", { accountExpiresAt: "2026-10-21T00:00:00Z" });
+
+    expect(getAccountAlerts(staleSub, usage(), expiryOnly)).toEqual([]);
+    expect(getAccountAlerts(freeSub, usage(), expiryOnly)).toEqual([]);
+    expect(getAccountAlerts(upcomingSub, usage(), expiryOnly)).toMatchObject([{ type: "expiry", key: "upcoming-sub:expiry-soon" }]);
+    expect(getAccountAlerts(upcomingSub, usage(), expiryOnly)[0].content).toContain("账号即将到期");
+    expect(getAccountAlerts(expiredManual, usage(), expiryOnly)).toMatchObject([{ type: "expiry", key: "expired-manual:expiry-expired" }]);
+    expect(getAccountAlerts(expiredManual, usage(), expiryOnly)[0].content).toContain("账号已到期");
+    expect(getAccountAlerts(upcomingManual, usage(), expiryOnly)).toMatchObject([{ type: "expiry", key: "upcoming-manual:expiry-soon" }]);
+  });
+
   it("allows an explicit test message even when all alerts are disabled", async () => {
     mocks.settings.mockResolvedValue({ wecomAlerts: { ...onlyType("none"), enabled: false } });
     expect(await queueAlert({ key: "test-types", test: true, content: "test" })).toBe(true);

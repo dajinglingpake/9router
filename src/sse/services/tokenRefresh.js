@@ -245,6 +245,7 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
         ...creds,
         refreshToken: latest.refreshToken,
         accessToken: latest.accessToken || creds.accessToken,
+        idToken: latest.idToken || undefined,
         expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
         lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
       };

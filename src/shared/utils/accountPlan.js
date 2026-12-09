@@ -1,5 +1,5 @@
 export const ACCOUNT_PLAN_LABELS = {
-  free: "免费版", plus: "Plus", pro: "Pro", go: "Go",
+  free: "免费版", plus: "Plus", pro: "Pro", prolite: "Pro Lite", go: "Go",
   team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu",
 };
 

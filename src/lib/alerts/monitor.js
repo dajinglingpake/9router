@@ -57,13 +57,14 @@ export function getAccountAlerts(connection, usage, config, now = Date.now()) {
     content: `9router 告警｜${quotaType === "balance" ? "余额不足" : empty.length ? "额度已用尽" : "额度即将用尽"}\n${account}\n${[...empty, ...low].join("\n")}`,
   });
   const expiry = isAlertTypeEnabled(config, "expiry") && getAccountExpiry(connection);
-  if (expiry && new Date(expiry.at).getTime() - now <= config.expiryDays * ALERT_DAILY_MS) {
-    const expired = new Date(expiry.at).getTime() <= now;
+  const remainingMs = expiry ? Date.parse(expiry.at) - now : null;
+  if (expiry && remainingMs <= config.expiryDays * ALERT_DAILY_MS && (expiry.source === "manual" || remainingMs > 0)) {
+    const expired = remainingMs <= 0;
     alerts.push({
       type: "expiry",
       key: `${connection.id}:expiry-${expired ? "expired" : "soon"}`,
       cooldownMs: ALERT_DAILY_MS,
-      content: `9router 告警｜${expiry.source === "subscription" && expired ? "订阅到期记录需核实" : expired ? "账号已到期" : "账号即将到期"}\n${account}\n到期：${dateText(expiry.at)}\n${expiry.source === "subscription" ? `来自订阅记录${expiry.checkedAt ? `，上次同步：${dateText(expiry.checkedAt)}` : ""}；如已续费，请刷新授权后核实。` : "来自手动设置的账号到期时间。"}`,
+      content: `9router 告警｜${expired ? "账号已到期" : "账号即将到期"}\n${account}\n到期：${dateText(expiry.at)}\n${expiry.source === "subscription" ? `来自订阅记录${expiry.checkedAt ? `，同步于 ${dateText(expiry.checkedAt)}` : ""}；如已续费，请在编辑账号中手动更新到期时间。` : "来自手动设置的账号到期时间。"}`,
     });
   }
   return alerts;

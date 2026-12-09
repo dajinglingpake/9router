@@ -12,7 +12,7 @@ const jwt = payload => `header.${Buffer.from(JSON.stringify(payload)).toString("
 const token = (plan, iat = 1791943200) => jwt({ iat, "https://api.openai.com/auth": { chatgpt_plan_type: plan }, privateField: "private-claim-data" });
 
 describe("Codex plan identification", () => {
-  it.each([["pro", "Pro"], ["PLUS", "Plus"], ["free", "免费版"], ["go", "Go"], ["team", "Team"], ["business", "Business"], ["enterprise", "Enterprise"], ["edu", "Edu"]])("reads the explicit %s plan from credentials", (type, label) => {
+  it.each([["pro", "Pro"], ["prolite", "Pro Lite"], ["PLUS", "Plus"], ["free", "免费版"], ["go", "Go"], ["team", "Team"], ["business", "Business"], ["enterprise", "Enterprise"], ["edu", "Edu"]])("reads the explicit %s plan from credentials", (type, label) => {
     const plan = getAccountPlan({ provider: "codex", idToken: token(type) });
     expect(plan).toEqual({ type: type.toLowerCase(), label, source: "credentials", checkedAt: new Date(1791943200000).toISOString() });
   });

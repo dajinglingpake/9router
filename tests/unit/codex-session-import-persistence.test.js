@@ -91,6 +91,29 @@ describe("Session imports survive database persistence and TXT export", () => {
     expect(await exported(existing.id)).toEqual(source);
   });
 
+  it("clears stale idToken when bulk-importing a website Session onto an existing OAuth account", async () => {
+    const staleIdToken = jwt({
+      iat: 1760000000,
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "workspace-1",
+        chatgpt_plan_type: "plus",
+        chatgpt_subscription_active_until: "2026-11-09T06:01:42.000Z",
+        chatgpt_subscription_last_checked: "2026-10-15T01:23:03.450Z",
+      },
+    });
+    const existing = await db.createProviderConnection({
+      provider: "codex", authType: "oauth", name: "Existing OAuth", email: source.user.email,
+      accessToken: "old-access", refreshToken: "keep-refresh", idToken: staleIdToken,
+      providerSpecificData: { chatgptAccountId: "workspace-1", chatgptPlanType: "plus" },
+    });
+    const result = await (await bulk.POST(post(source))).json();
+    expect(result).toMatchObject({ success: 1, failed: 0 });
+    const saved = await db.getProviderConnectionById(existing.id);
+    expect(saved.idToken).toBeNull();
+    expect(saved.refreshToken).toBe("keep-refresh");
+    expect(saved.accessToken).toBe(source.accessToken);
+  });
+
   it("rejects a malformed full Session without inserting a partial account", async () => {
     const invalid = { ...source, user: null };
     const response = await single.POST(post(invalid));

@@ -22,7 +22,7 @@ export function normalizeCodexSession(raw) {
     }
     return raw;
   }
-  const item = { accessToken: raw.accessToken };
+  const item = { accessToken: raw.accessToken, idToken: null };
   if (recorded) item.chatgptSession = recorded;
   if (typeof raw.user.email === "string") item.email = raw.user.email;
   const account = raw.account || {};
