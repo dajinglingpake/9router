@@ -37,7 +37,7 @@ const PASTE_TOKEN_PROVIDERS = {
  * - Localhost: Auto callback via popup message
  * - Remote: Manual paste callback URL
  */
-export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig, reloginConnection, onSessionSaved }) {
+export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig, reconnectConnectionId, reloginConnection, onSessionSaved }) {
   const reloginConnectionId = provider === "codex" ? reloginConnection?.id : undefined;
   const [codexConnection, setCodexConnection] = useState(null);
   const [exchanging, setExchanging] = useState(false);
@@ -105,6 +105,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
           // connection keeps the id sent to zed.dev (see register-session).
           ...(authData.systemId ? { systemId: authData.systemId } : {}),
           ...(oauthMeta ? { meta: oauthMeta } : {}),
+          ...(reconnectConnectionId ? { reconnectConnectionId } : {}),
         }),
       });
 
@@ -123,7 +124,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       setError(err.message);
       setStep(provider === "codex" ? "input" : "error");
     }
-  }, [authData, provider, oauthMeta, reloginConnectionId]);
+  }, [authData, provider, oauthMeta, reconnectConnectionId, reloginConnectionId]);
 
   const completeXaiManualCode = useCallback(async (code) => {
     if (!authData?.state) return;
@@ -175,7 +176,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         const res = await fetch(`/api/oauth/${provider}/poll`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceCode, codeVerifier, extraData }),
+          body: JSON.stringify({ deviceCode, codeVerifier, extraData, ...(reconnectConnectionId ? { reconnectConnectionId } : {}) }),
         });
 
         const data = await res.json();
@@ -206,7 +207,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     setError("Authorization timeout");
     setStep("error");
     setPolling(false);
-  }, [provider]);
+  }, [provider, reconnectConnectionId]);
 
   // Stop the proxy owned by THIS modal session, at most once. Re-renders,
   // repeated closes, and post-completion calls are all no-ops by construction.
@@ -762,6 +763,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   const isKimchiProvider = provider === "kimchi";
   const deviceLoginUrl = deviceData?.verification_uri_complete || deviceData?.verification_uri || "";
   const modalTitle = provider === "codex" ? (reloginConnectionId ? "本机浏览器 OAuth 重登" : "本机浏览器 OAuth 登录")
+    : reconnectConnectionId ? `Reconnect ${providerInfo.name}`
     : isXaiProvider ? "Connect Grok Build OAuth" : `Connect ${providerInfo.name}`;
   const manualPlaceholder = isXaiProvider
     ? "http://127.0.0.1:56121/callback?code=... or copied code"
@@ -779,12 +781,19 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         {provider === "codex" && step === "waiting" && <p role="status" className="text-sm text-text-muted">正在获取 Codex 授权链接…</p>}
         {provider === "codex" && step === "input" && (
           <form onSubmit={submitCodexCallback} className="space-y-3">
-            <a href={authData.authUrl} target="_blank" rel="noopener noreferrer"
-              className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-500 px-4 text-sm font-semibold text-white hover:bg-brand-600">
-              在本机浏览器打开授权链接<span className="material-symbols-outlined text-base" aria-hidden="true">open_in_new</span>
-            </a>
+            <div className="flex flex-wrap items-center gap-2">
+              <a href={authData.authUrl} target="_blank" rel="noopener noreferrer"
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-brand-500 px-4 text-sm font-semibold text-white hover:bg-brand-600">
+                在本机浏览器打开授权链接<span className="material-symbols-outlined text-base" aria-hidden="true">open_in_new</span>
+              </a>
+              <Button type="button" variant="secondary" size="sm"
+                icon={copied === "codex_auth_url" ? "check" : "content_copy"}
+                onClick={() => copy(authData.authUrl, "codex_auth_url")}>
+                {copied === "codex_auth_url" ? "已复制授权链接" : "复制授权链接"}
+              </Button>
+            </div>
             <p className="text-sm text-text-muted">
-              完成 OpenAI 授权后，复制浏览器地址栏中的完整回调链接。即使回调页显示无法访问，也可以复制地址栏链接。
+              如需切换其他 OpenAI 账号，可右键按钮选「在无痕窗口中打开」或复制链接到无痕窗口打开；授权后跳到打不开的 localhost 页面属正常现象，直接复制地址栏链接贴到下方即可。
             </p>
             <Input id="codex-oauth-callback" label="授权回调链接" value={callbackUrl}
               onChange={event => setCallbackUrl(event.target.value)} inputClassName="font-mono text-xs"
@@ -1054,4 +1063,6 @@ OAuthModal.propTypes = {
     startUrl: PropTypes.string,
     region: PropTypes.string,
   }),
+  /** When set, the OAuth result refreshes this existing connection instead of adding one */
+  reconnectConnectionId: PropTypes.string,
 };

@@ -1,6 +1,7 @@
 import { getProviderConnections, getProviderConnectionById, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, isModelLockActive, getModelLockUntil, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
+import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { DEFAULT_ACCOUNT_COOLDOWN_MIN_MS, DEFAULT_ACCOUNT_COOLDOWN_MAX_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "../services/antigravityQuota.js";
@@ -14,6 +15,7 @@ import { isCodexPoolQuotaLow } from "./quotaModelSwitch.js";
 import { getAccountOverloadWarnings } from "@/lib/db/repos/accountOverloadWarningsRepo.js";
 import { getApiKeyBinding, bindApiKey, getApiKeyBindingCounts } from "./apiKeyRouting.js";
 import { filterAccountPoolForRequest } from "../services/accountApiKeyAccess.js";
+import { recoverCodexRateLimitLocks } from "../services/codexQuotaRecovery.js";
 
 // Share selection state across route bundles and development reloads.
 const selectionState = globalThis.__ninerouterAccountSelection ||= {
@@ -38,6 +40,14 @@ function pickNextConnection(connections, providerId) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const selection = await selectProviderCredentials(provider, excludeConnectionIds, model, options, true);
+  if (!selection?.recoverQuotaLocks) return selection;
+  const { recoverQuotaLocks, ...unavailable } = selection;
+  if (!await recoverQuotaLocks()) return unavailable;
+  return selectProviderCredentials(provider, excludeConnectionIds, model, options, false);
+}
+
+async function selectProviderCredentials(provider, excludeConnectionIds, model, options, allowRecovery) {
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
@@ -145,6 +155,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Antigravity quota cache is lazy: only populated after that account returns 409/429.
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+    const isAzureDeployment = providerId === "azure" && model;
+    const azurePoolOwnsModel = isAzureDeployment && connections.some(connection =>
+      getAzureDeploymentPool(connection.providerSpecificData).includes(model));
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
@@ -152,6 +165,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       if (coolingAccounts.has(c.id)) return false;
       if (quotaStates.get(c.id)?.exhausted) return false;
       if (isModelLockActive(c, modelFor(c))) return false;
+      if (isAzureDeployment) {
+        const data = c.providerSpecificData;
+        if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+        if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+      }
       const enabled = c.providerSpecificData?.enabledModels;
       const requestedModel = options.requestedModel || (options.contextMarker
         ? `${modelFor(c)}[${options.contextMarker}]` : modelFor(c));
@@ -183,14 +201,22 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const leastLoaded = preferLeastLoadedAccounts(allocationConnections, getConcurrencySnapshot(), selectionReservations);
     const withoutOverloads = leastLoaded.filter(connection => !overloadWarnings[connection.id]);
     const capacityConnections = withoutOverloads.length ? withoutOverloads : leastLoaded;
+    const recovery = providerId === "codex" && allowRecovery ? {
+      recoverQuotaLocks: () => recoverCodexRateLimitLocks(providerId, modelFor, connections.filter(connection =>
+        !excludeSet.has(connection.id) && (!binding || binding.connectionId === connection.id))),
+    } : {};
     if (binding && !availableConnections.some((item) => item.id === binding.connectionId)) {
       const bound = connections.find((item) => item.id === binding.connectionId);
       const quota = quotaStates.get(binding.connectionId);
       if (quota?.exhausted) return {
         sessionUnavailable: true, lastErrorCode: 429, lastError: `${bindingSubject}绑定的账号额度已用尽，已保留原账号。`,
-        quotaDetails: formatCodexQuotaDetails(modelFor(bound), routingQuotas.get(bound.id), quota.retryAt), retryAfter: quota.retryAt,
+        quotaDetails: formatCodexQuotaDetails(modelFor(bound), routingQuotas.get(bound.id), quota.retryAt), retryAfter: quota.retryAt, ...recovery,
       };
-      return { sessionUnavailable: true, lastErrorCode: Number(bound?.errorCode) || 503, lastError: bound?.lastError || `${bindingSubject}绑定的账号暂不可用。`, retryAfter: coolingAccounts.get(binding.connectionId) || getModelLockUntil(bound, modelFor(bound)) };
+      return {
+        sessionUnavailable: true, lastErrorCode: Number(bound?.errorCode) || 503,
+        lastError: bound?.lastError || `${bindingSubject}绑定的账号暂不可用。`,
+        retryAfter: coolingAccounts.get(binding.connectionId) || getModelLockUntil(bound, modelFor(bound)), ...recovery,
+      };
     }
 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length} | capacity-ready: ${capacityConnections.length}`);
@@ -209,6 +235,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         allRateLimited: true, lastErrorCode: 429, lastError: "可用账号额度已用尽。",
         ...(connections.length === 1 && { quotaDetails: formatCodexQuotaDetails(modelFor(connections[0]), routingQuotas.get(connections[0].id)) }),
         retryAfter: exhausted.map(quota => quota.retryAt).filter(Boolean).sort()[0] || null,
+        ...recovery,
       };
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
       const lockedConns = connections.filter(c => isModelLockActive(c, modelFor(c)));
@@ -230,7 +257,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           retryAfter: earliest,
           retryAfterHuman: formatRetryAfter(earliest),
           lastError: earliestConn?.lastError || null,
-          lastErrorCode: earliestConn?.errorCode || null
+          lastErrorCode: earliestConn?.errorCode || null,
+          ...recovery,
         };
       }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);
@@ -354,6 +382,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
+      availableAccountCount: binding || sessionKey || apiKeyKey ? 1 : availableConnections.length,
       routingModel: modelFor(connection),
       releaseSelection,
       maxConcurrency: connection.maxConcurrency || 0,

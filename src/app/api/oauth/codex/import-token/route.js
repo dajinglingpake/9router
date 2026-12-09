@@ -1,13 +1,12 @@
 import { NextResponse } from "next/server";
 import { createProviderConnection } from "@/models";
-import { extractCodexAccountInfo } from "@/lib/oauth/providers";
-import { normalizeCodexSession } from "@/lib/oauth/codexSessionImport";
-import { getCodexReloginTarget, reloginCodexConnection } from "@/lib/oauth/reloginCodex";
+import { decodeJwtPayload, extractCodexAccountInfo } from "@/lib/oauth/providerHelpers";
+import { codexSessionSavedMessage, importCodexWebSession, normalizeCodexSession } from "@/lib/oauth/codexSessionImport";
+import { reloginCodexConnection } from "@/lib/oauth/reloginCodex";
 
 /**
  * POST /api/oauth/codex/import-token
- * Import a ChatGPT access token (created from chatgpt.com settings)
- * as a provider connection, bypassing OAuth refresh flow.
+ * Import Codex credentials or attach a ChatGPT web session to an existing OAuth connection.
  *
  * Body: { accessToken: string, name?: string }, a Session object, or { session, name?, connectionId? }.
  */
@@ -15,10 +14,13 @@ export async function POST(request) {
   try {
     let body;
     try { body = await request.json(); } catch { return NextResponse.json({ error: "Invalid JSON" }, { status: 400 }); }
-    if (body?.connectionId !== undefined) await getCodexReloginTarget(body.connectionId);
     let input = body?.session ?? body;
     if (typeof input?.accessToken === "string" && input.accessToken.trim().startsWith("{")) input = input.accessToken;
-    const normalized = normalizeCodexSession(input);
+    const { account: normalized, oauth, webSession, expiresAt } = normalizeCodexSession(input);
+    if (webSession) {
+      const connection = await importCodexWebSession(webSession, body?.connectionId);
+      return NextResponse.json({ success: true, connection, message: codexSessionSavedMessage });
+    }
     const accessToken = normalized?.accessToken;
     const name = typeof body?.name === "string" ? body.name.trim() : "";
 
@@ -31,65 +33,29 @@ export async function POST(request) {
 
     const token = accessToken.trim();
 
-    // Extract account info from the JWT (email, workspace, plan)
-    let email = null;
-    let providerSpecificData = { authMethod: "access_token" };
-
-    // Try decoding as JWT to extract email + workspace
-    try {
-      const parts = token.split(".");
-      if (parts.length === 3) {
-        const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-        const missingPadding = (4 - (base64.length % 4)) % 4;
-        const padded = base64 + "=".repeat(missingPadding);
-        const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
-
-        // Extract from OpenAI JWT structure
-        const auth = payload["https://api.openai.com/auth"] || {};
-        const profile = payload["https://api.openai.com/profile"] || {};
-        email = profile.email || payload.email || payload.preferred_username || null;
-
-        if (auth.chatgpt_account_id) {
-          providerSpecificData.chatgptAccountId = auth.chatgpt_account_id;
-        }
-        if (auth.chatgpt_plan_type) {
-          providerSpecificData.chatgptPlanType = auth.chatgpt_plan_type;
-        }
-
-        // Store expiry info from JWT if available
-        if (payload.exp) {
-          providerSpecificData.jwtExp = payload.exp;
-        }
-      }
-    } catch {
-      // Not a JWT or malformed — still allow import as raw token
-    }
-
-    // Also try extractCodexAccountInfo via id_token-style extraction
-    // (the access token itself may contain the same claims)
-    if (!email) {
-      const info = extractCodexAccountInfo(token);
-      if (info.email) email = info.email;
-      if (info.chatgptAccountId) providerSpecificData.chatgptAccountId = info.chatgptAccountId;
-      if (info.chatgptPlanType) providerSpecificData.chatgptPlanType = info.chatgptPlanType;
-    }
-
-    email = normalized.email || email;
+    const claims = decodeJwtPayload(token);
+    const info = extractCodexAccountInfo(token);
+    const identity = extractCodexAccountInfo(normalized.idToken);
+    const email = normalized.email || claims?.["https://api.openai.com/profile"]?.email
+      || info.email || claims?.preferred_username || identity.email || null;
+    const providerSpecificData = { authMethod: oauth ? "oauth" : "access_token" };
+    if (claims?.exp) providerSpecificData.jwtExp = claims.exp;
     for (const key of ["chatgptAccountId", "chatgptPlanType"]) {
-      if (typeof normalized.providerSpecificData?.[key] === "string") providerSpecificData[key] = normalized.providerSpecificData[key];
+      const value = normalized.providerSpecificData?.[key] || info[key] || identity[key];
+      if (typeof value === "string") providerSpecificData[key] = value;
     }
     const connectionName = name || email || "ChatGPT Access Token";
+    const credentialExpiry = normalized.expiresAt || (oauth ? expiresAt : undefined);
 
-    // Save to database as access_token authType (no refresh token)
     const connectionData = {
       provider: "codex",
-      authType: "access_token",
+      authType: oauth ? "oauth" : "access_token",
       accessToken: token,
       name: connectionName,
       email: email,
       providerSpecificData,
-      ...(normalized.chatgptSession ? { chatgptSession: normalized.chatgptSession } : {}),
-      ...(normalized.expiresAt ? { expiresAt: normalized.expiresAt } : {}),
+      ...(oauth ? { refreshToken: normalized.refreshToken, idToken: normalized.idToken } : {}),
+      ...(credentialExpiry ? { expiresAt: credentialExpiry } : {}),
       testStatus: "active",
     };
     const connection = body?.connectionId !== undefined

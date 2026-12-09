@@ -22,6 +22,12 @@ import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
 // SSE errors inside 200-OK bodies are returned to the account cooldown queue.
 const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = ["selected model is at capacity", "model_at_capacity"];
+// Handshake events carry no generated output. Holding them keeps the downstream response
+// uncommitted so an overload rejection inside the 200 stream can fail over to another account.
+const CODEX_SSE_HANDSHAKE_EVENT_TYPES = new Set([
+  "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata",
+]);
+const CODEX_SSE_BOOTSTRAP_MAX_EVENTS = 16;
 const CODEX_SSE_USER_OUTPUT_PATTERNS = [
   "event: response.output_text.delta",
   "event: response.function_call_arguments.delta",
@@ -213,6 +219,65 @@ function extractSseErrorMessage(text, fallback) {
   return fallback || CODEX_MODEL_CAPACITY_MESSAGE;
 }
 
+// Split decoded SSE text into complete frames, carrying the unfinished tail into `state.pending`.
+// A trailing CR is held back so a CRLF pair split across chunks is not mistaken for a boundary.
+function splitSseFrames(state, decoded) {
+  state.pending += decoded;
+  const tailCr = state.pending.endsWith("\r") ? "\r" : "";
+  const body = tailCr ? state.pending.slice(0, -1) : state.pending;
+  const parts = body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n\n");
+  state.pending = parts.pop() + tailCr;
+  return parts;
+}
+
+function extractCodexBootstrapErrorBody(payload, eventType) {
+  if (!payload || typeof payload !== "object") return null;
+  if (eventType === "response.failed") return payload.response?.error || payload.error || null;
+  return payload.error || (payload.type === "error" ? payload : null);
+}
+
+// Returns the matched overload pattern, or null when the error is request-scoped.
+function codexOverloadPattern(errorBody) {
+  const values = typeof errorBody === "string"
+    ? [errorBody]
+    : [errorBody?.type, errorBody?.code, errorBody?.message];
+  const text = values.filter(Boolean).join(" ").toLowerCase();
+  if (!text) return null;
+  const type = String(errorBody?.type || "").toLowerCase();
+  const code = String(errorBody?.code || "").toLowerCase();
+  if (type === "service_unavailable_error" || code === "server_is_overloaded") return code || type;
+  if (type === "rate_limit_error" || code === "rate_limit_exceeded") return code || type;
+  return CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find((pattern) => text.includes(pattern))
+    || CODEX_SSE_RETRY_PATTERNS.find((pattern) => text.includes(pattern))
+    || null;
+}
+
+// Classify a buffered frame: comment (no data yet), handshake (no generated output),
+// overload (rotate account), terminal (non-overload failure, forwarded in-stream),
+// or output (commit the stream).
+function classifyCodexBootstrapFrame(frame) {
+  const lines = frame.split("\n");
+  const dataLines = lines.filter((line) => line.startsWith("data:"));
+  if (dataLines.length === 0) return { kind: "comment" }; // comments/keepalives carry no output
+  const data = dataLines.map((line) => line.slice(5).trimStart()).join("\n");
+  if (!data.trim()) return { kind: "comment" };
+  let payload;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    return { kind: "output" }; // Forward non-JSON data to the normal stream handler.
+  }
+  const eventType = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() || payload?.type || "";
+  const errorBody = extractCodexBootstrapErrorBody(payload, eventType);
+  if (errorBody || eventType === "error" || eventType === "response.failed") {
+    const matched = codexOverloadPattern(errorBody);
+    if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
+    return { kind: "terminal" };
+  }
+  if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
+  return { kind: "output" };
+}
+
 function codexSseErrorResponse(status, message) {
   return new Response(JSON.stringify({
     error: {
@@ -311,9 +376,12 @@ export class CodexExecutor extends BaseExecutor {
       await this.prefetchImages(args.body);
     }
 
+    // Buffer the upstream handshake while another eligible account can take over.
+    const accountCount = args.credentials?.availableAccountCount;
+    const peekMode = accountCount != null && Number(accountCount) <= 1 ? "eager" : "bootstrap";
     // The account queue owns overload retries; never retry inside its permit.
     const result = await super.execute({ ...args, diagnosticContext: { ...args.diagnosticContext, sseAttempt: 1 } });
-    const peek = await this._peekSseTransientError(result.response);
+    const peek = await this._peekSseTransientError(result.response, peekMode);
     if (!peek.matched) {
       if (peek.replacementBody) {
         result.response = new Response(peek.replacementBody, {
@@ -337,27 +405,82 @@ export class CodexExecutor extends BaseExecutor {
       willRetry: false,
     });
     result.response = codexSseErrorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE,
-      peek.message || (peek.accountFallback ? CODEX_MODEL_CAPACITY_MESSAGE : peek.matched));
+      peek.message || (peek.accountFallback || peek.startupOverload ? CODEX_MODEL_CAPACITY_MESSAGE : peek.matched));
+    result.codexStartupOverload = peek.startupOverload;
     return result;
   }
 
   // Peek first N bytes of SSE body to detect upstream transient errors.
-  // Returns { matched: string|null, message: string|null, accountFallback: boolean, replacementBody: ReadableStream|null }.
   // Caller must use replacementBody when no error matched (original body has been read).
-  async _peekSseTransientError(response) {
-    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, replacementBody: null };
+  async _peekSseTransientError(response, mode = "bootstrap") {
+    if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody: null };
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const chunks = [];
+    const contentType = response.headers?.get?.("content-type") || "";
+    // Codex always streams Responses SSE; only a JSON body (e.g. /responses/compact) skips bootstrap.
+    const isSse = !contentType || contentType.includes("text/event-stream");
+    const bootstrap = mode !== "eager";
+    const bootstrapState = { pending: "" };
     let text = "";
+    let bufferedHandshakes = 0;
     let matched = null;
+    let message = null;
     let accountFallback = false;
+    let startupOverload = false;
     try {
       while (text.length < CODEX_SSE_PEEK_BYTES) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          if (isSse) {
+            const tail = bootstrapState.pending + decoder.decode();
+            const classified = tail.trim() ? classifyCodexBootstrapFrame(tail) : null;
+            if (classified?.kind === "overload") {
+              matched = classified.matched;
+              message = classified.message;
+              startupOverload = true;
+              accountFallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.includes(matched);
+            }
+          }
+          break;
+        }
         chunks.push(value);
-        text += decoder.decode(value, { stream: true });
+        const decoded = decoder.decode(value, { stream: true });
+        text += decoded;
+        if (isSse) {
+          let release = false;
+          for (const frame of splitSseFrames(bootstrapState, decoded)) {
+            if (!frame.trim()) continue;
+            const classified = classifyCodexBootstrapFrame(frame);
+            if (classified.kind === "overload") {
+              matched = classified.matched;
+              message = classified.message;
+              startupOverload = true;
+              accountFallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.includes(matched);
+              release = true;
+              break;
+            }
+            if (!bootstrap) {
+              // Eager: commit at the first data-bearing event. Comments carry no data and
+              // keep the peek open, matching a client reading the stream directly.
+              if (classified.kind === "comment") continue;
+              release = true;
+              break;
+            }
+            if (classified.kind === "comment" || classified.kind === "handshake") {
+              // Bound the uncommitted window; past the limit the stream is released untouched.
+              if (++bufferedHandshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS) {
+                release = true;
+                break;
+              }
+              continue;
+            }
+            release = true; // first output or a non-overload terminal failure
+            break;
+          }
+          if (release) break;
+          continue;
+        }
         const lowerText = text.toLowerCase();
         const accountHit = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.find(p => lowerText.includes(p));
         if (accountHit) { matched = accountHit; accountFallback = true; break; }
@@ -372,7 +495,7 @@ export class CodexExecutor extends BaseExecutor {
     if (matched) {
       try { await reader.cancel(); } catch { /* noop */ }
       try { reader.releaseLock(); } catch { /* noop */ }
-      return { matched, message: extractSseErrorMessage(text, matched), errorDetails: sseErrorDiagnostics(text), accountFallback, replacementBody: null };
+      return { matched, message: message || extractSseErrorMessage(text, matched), errorDetails: sseErrorDiagnostics(text), accountFallback, startupOverload, replacementBody: null };
     }
 
     reader.releaseLock();
@@ -400,7 +523,7 @@ export class CodexExecutor extends BaseExecutor {
         finally { try { upstreamReader?.releaseLock(); } catch { /* already released */ } }
       },
     });
-    return { matched: null, message: null, accountFallback: false, replacementBody };
+    return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody };
   }
 
   // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise

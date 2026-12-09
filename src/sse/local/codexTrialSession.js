@@ -46,6 +46,7 @@ export async function getTrialCredentials(session) {
     ...modelConnection,
     copilotToken: connection.providerSpecificData?.copilotToken,
     connectionId: connection.id,
+    availableAccountCount: 1,
     connectionName: connection.displayName || connection.name || connection.email || connection.id,
     routingModel: session.model,
     providerSpecificData: {

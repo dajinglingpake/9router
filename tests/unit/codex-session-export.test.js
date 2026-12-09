@@ -92,6 +92,25 @@ describe("Codex Session TXT download", () => {
     expect(await response.json()).toMatchObject({ accessToken: connection.accessToken });
   });
 
+  it("uses the synchronized subscription plan ahead of JWT and stored account metadata", async () => {
+    connection.providerSpecificData.chatgptPlanType = "pro";
+    connection.codexSubscription = { accountId: "jwt-account", planType: "free", checkedAt: "2026-12-08T00:00:00Z" };
+    expect(await (await invoke()).json()).toMatchObject({ account: { planType: "free" } });
+  });
+
+  it("uses the newest credential plan ahead of stored account metadata", async () => {
+    connection.providerSpecificData.chatgptPlanType = "pro";
+    connection.idToken = jwt({ iat: 1800000000, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" } });
+    connection.accessToken = jwt({ iat: 1800000100, exp: 2000000000,
+      "https://api.openai.com/auth": { chatgpt_account_id: "jwt-account", chatgpt_plan_type: "prolite" } });
+    expect(await (await invoke()).json()).toMatchObject({ account: { planType: "prolite" } });
+  });
+
+  it("omits an unknown plan from the fallback export", async () => {
+    connection.codexSubscription = { accountId: "jwt-account", planType: "unknown", checkedAt: "2026-12-08T00:00:00Z" };
+    expect((await (await invoke()).json()).account).not.toHaveProperty("planType");
+  });
+
   it("returns 404 for deleted accounts", async () => {
     connection = null;
     expect((await invoke()).status).toBe(404);

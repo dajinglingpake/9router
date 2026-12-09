@@ -1,4 +1,5 @@
 import { getProviderConnectionById } from "@/models";
+import { getAccountPlan } from "@/lib/accountPlan";
 import { decodeJwtPayload } from "@/lib/oauth/providerHelpers";
 import { refreshAndUpdateCredentials } from "@/lib/providerUsage";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
@@ -65,7 +66,7 @@ export async function POST(request, { params }) {
     const { id } = await params;
     const raw = await readSessionBody(request);
     const record = { raw, capturedAt: new Date().toISOString() };
-    const session = await saveProviderChatgptSession(id, record, connection => {
+    const session = await saveProviderChatgptSession({ id }, record, connection => {
       if (!connection) throw chatgptSessionError("账号不存在，请刷新页面。", 404);
       if (!isCodexAccount(connection)) throw chatgptSessionError("仅支持补录 Codex 账号的 Session。", 400);
       const session = parseChatgptSession(raw, connection);
@@ -143,9 +144,9 @@ export async function GET(request, { params }) {
     }
     const account = {};
     const accountId = text(data.workspaceId || data.accountId || data.chatgptAccountId || auth.chatgpt_account_id);
-    const planType = text(data.chatgptPlanType || auth.chatgpt_plan_type);
+    const planType = getAccountPlan(connection)?.type;
     if (accountId) account.id = accountId;
-    if (planType) account.planType = planType;
+    if (planType && planType !== "unknown") account.planType = planType;
     const session = { user, account, accessToken };
     if (Number.isFinite(expires) && expires <= 8640000000000000) session.expires = new Date(expires).toISOString();
     const raw = `${JSON.stringify(session, null, 2)}\n`;

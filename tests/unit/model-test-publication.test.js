@@ -42,7 +42,7 @@ vi.mock("@/lib/kiloModels", () => ({
 }));
 
 import { GET as testResults, PATCH as updatePreferences, POST as runTest } from "@/app/api/models/test/route.js";
-import { GET as listModels } from "@/app/api/v1/models/route.js";
+import { buildModelsList, GET as listModels } from "@/app/api/v1/models/route.js";
 import { GET as geminiModels } from "@/app/api/v1beta/models/route.js";
 import { GET as providerCatalog } from "@/app/api/providers/gemini/models/route.js";
 import { GET as openCodeCatalog } from "@/app/api/providers/opencode/models/route.js";
@@ -178,9 +178,9 @@ describe("model tests and public catalog visibility", () => {
   it("shares the refreshed OpenCode catalog without an account and hides confirmed failures only from visible lists", async () => {
     fixture.connections = [];
     const catalog = async (query = "") => (await (await openCodeCatalog(request(`/api/providers/opencode/models${query}`))).json());
-    const openCodeIds = async () => (await externalIds()).filter(id => id.startsWith("oc/") && id !== "oc/jev-1.13-free");
+    const openCodeIds = async () => (await externalIds()).filter(id => id.startsWith("oc/"));
     expect(await openCodeIds()).toEqual([passed[0], "oc/big-pickle", failed[0]]);
-    expect(await externalIds()).toContain("oc/jev-1.13-free");
+    expect((await buildModelsList(["systemone"])).map(model => model.id)).toContain("oc/jev-1.13-free");
     expect((await (await testResults(request("/api/models/test?provider=opencode"))).json()).canTest).toBe(true);
     await test(failed[0]);
     fixture.ping.mockResolvedValueOnce({ ok: false, status: 429, error: "Rate limited" });

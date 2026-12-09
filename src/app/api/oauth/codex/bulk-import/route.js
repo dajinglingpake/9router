@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { createProviderConnection } from "@/models";
 import { extractCodexAccountInfo } from "@/lib/oauth/providers";
-import { normalizeCodexSession } from "@/lib/oauth/codexSessionImport";
+import { codexSessionSavedMessage, importCodexWebSession, normalizeCodexSession } from "@/lib/oauth/codexSessionImport";
 
 /**
  * POST /api/oauth/codex/bulk-import
@@ -50,16 +50,22 @@ export async function POST(request) {
   const results = [];
   let success = 0;
   let failed = 0;
+  let webSessionError;
 
   // SERIAL loop — createProviderConnection reads max(priority) and reorders
   // inside a transaction. Parallel calls would race on priority assignment.
   for (let i = 0; i < accounts.length; i++) {
-    const raw = accounts[i];
+    let webSession;
     try {
-      const normalized = normalizeCodexSession(raw);
-      if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) {
-        throw new Error("Item is not an object");
+      const normalized = normalizeCodexSession(accounts[i]);
+      webSession = normalized.webSession;
+      if (webSession) {
+        const connection = await importCodexWebSession(webSession);
+        results.push({ index: i, ok: true, id: connection.id, message: codexSessionSavedMessage });
+        success++;
+        continue;
       }
+      if (!normalized.account) throw new Error("Item is not an object");
 
       // Strip server-controlled fields
       const {
@@ -69,7 +75,7 @@ export async function POST(request) {
         createdAt: _createdAt,
         updatedAt: _updatedAt,
         ...item
-      } = normalized;
+      } = normalized.account;
 
       if (!item.accessToken || typeof item.accessToken !== "string") {
         throw new Error("Missing accessToken");
@@ -114,10 +120,13 @@ export async function POST(request) {
       results.push({ index: i, ok: true, id: created.id });
       success++;
     } catch (e) {
-      results.push({ index: i, ok: false, error: e.message || "Unknown error" });
+      const error = webSession && !e.status ? "网页 Session 保存失败，请稍后重试。" : e.message || "Unknown error";
+      if (e.status === 400) webSessionError ??= error;
+      results.push({ index: i, ok: false, error });
       failed++;
     }
   }
 
-  return NextResponse.json({ success, failed, results });
+  const error = success === 0 ? webSessionError : undefined;
+  return NextResponse.json({ success, failed, results, ...(error ? { error } : {}) }, { status: error ? 400 : 200 });
 }

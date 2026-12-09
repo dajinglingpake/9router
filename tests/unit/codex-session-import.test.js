@@ -4,10 +4,15 @@ vi.mock("@/models", () => ({ createProviderConnection: vi.fn() }));
 import { createProviderConnection } from "@/models";
 import { POST } from "@/app/api/oauth/codex/bulk-import/route";
 
+vi.mock("@/lib/db/repos/connectionsRepo.js", () => ({
+  saveProviderChatgptSession: vi.fn(async (_target, _record, validate) => validate(null)),
+}));
+
 const jwt = claims => `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
-const post = async body => (await POST(new Request("http://localhost/api/oauth/codex/bulk-import", {
+const request = body => POST(new Request("http://localhost/api/oauth/codex/bulk-import", {
   method: "POST", body: JSON.stringify(body),
-}))).json();
+}));
+const post = async body => (await request(body)).json();
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -15,21 +20,15 @@ beforeEach(() => {
 });
 
 describe("ChatGPT session import", () => {
-  it("records all original website session fields separately from router credentials", async () => {
-    const accessToken = jwt({ exp: 2000000000 });
-    const result = await post({ user: { id: "user-1", email: "user@example.com", image: "photo" },
-      account: { id: "account-1", planType: "plus" }, accessToken,
-      expires: "2040-01-01T00:00:00Z", sessionToken: "private-session", authProvider: "openai", provider: "other" });
-    expect(result.success).toBe(1);
-    const saved = createProviderConnection.mock.calls[0][0];
-    expect(saved).toMatchObject({ provider: "codex", email: "user@example.com", accessToken,
-      expiresAt: new Date(2000000000000).toISOString(),
-      providerSpecificData: { chatgptAccountId: "account-1", chatgptPlanType: "plus" } });
-    expect(saved).not.toHaveProperty("user");
-    expect(saved).not.toHaveProperty("sessionToken");
-    expect(JSON.parse(saved.chatgptSession.raw)).toMatchObject({
-      user: { id: "user-1", email: "user@example.com", image: "photo" }, sessionToken: "private-session", authProvider: "openai",
-    });
+  it("rejects a website client JWT even when refreshToken and idToken fields are supplied", async () => {
+    const accessToken = jwt({ client_id: "app_X8zY6vW2pQ9tR3dE7nK1jL5gH", exp: 2000000000,
+      "https://api.openai.com/profile": { email: "user@example.com" },
+      "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } });
+    const response = await request({ accessToken, refreshToken: "unverified-refresh", idToken: "unverified-id" });
+    expect(response.status).toBe(400);
+    const result = await response.json();
+    expect(result).toMatchObject({ success: 0, failed: 1, error: expect.stringMatching(/401.*本机浏览器 OAuth/) });
+    expect(createProviderConnection).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain(accessToken);
   });
 

@@ -7,13 +7,17 @@ import { QUOTA_CACHE_TTL_MS, QUOTA_FETCH_TIMEOUT_MS, getCodexRoutingPolicy, uses
 
 const quotaCache = globalThis.__ninerouterRoutingQuotaCache ||= new Map();
 
-function quotaFamily(model) {
+export function quotaFamily(model) {
   return getProviderModels("cx").find(entry => entry.id === model)?.quotaFamily
     || (String(model).includes("spark") ? "spark" : "normal");
 }
 
-function quotaLockKey(model) {
+export function quotaLockKey(model) {
   return `modelLock_codex-quota-${quotaFamily(model)}`;
+}
+
+export function invalidateCodexQuotaSnapshot(connectionId) {
+  quotaCache.delete(connectionId);
 }
 
 const beijingTime = date => date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
@@ -127,6 +131,6 @@ export async function markCodexQuotaUnavailable(connectionId, status, error, pro
     lastErrorAt: new Date().toISOString(),
   });
   // An in-flight usage read predating this failure must not undo exhaustion.
-  quotaCache.delete(connectionId);
+  invalidateCodexQuotaSnapshot(connectionId);
   return { shouldFallback: true, cooldownMs: expiry - Date.now() };
 }

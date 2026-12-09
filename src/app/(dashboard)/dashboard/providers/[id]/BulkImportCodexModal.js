@@ -8,13 +8,9 @@ import { parseCodexImportText } from "@/shared/utils/codexImport";
 import { useSessionClipboard } from "@/shared/hooks/useSessionClipboard";
 
 const PLACEHOLDER = `{
-  "accessToken": "第一个账号的 Token",
-  "email": "first@example.com"
-}
-
-{
-  "accessToken": "第二个账号的 Token",
-  "email": "second@example.com"
+  "accessToken": "Codex OAuth Access Token",
+  "refreshToken": "Codex OAuth Refresh Token",
+  "email": "user@example.com"
 }`;
 
 export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
@@ -107,23 +103,21 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
     }
   };
 
-  const failedItems = result?.results?.filter((r) => !r.ok) || [];
+  const itemMessages = result?.results?.filter(item => item.message || item.error) || [];
 
   return (
-    <Modal isOpen={isOpen} title="导入 Codex Session / 账号" onClose={handleClose}>
+    <Modal isOpen={isOpen} title="导入 Codex OAuth 账号" onClose={handleClose}>
       <div className="flex flex-col gap-4">
         <p className="text-xs text-text-muted">
-          直接粘贴一个或多个账号 JSON，每段可换行分隔，无需手动组成数组。也可以一次选择多个 JSON / TXT 文件。
+          粘贴一个或多个 Codex OAuth 账号 JSON，或选择多个 JSON / TXT 文件。需要首次授权时，请使用「本机浏览器 OAuth」。
         </p>
 
         <p className="text-xs text-text-muted">
-          登录 ChatGPT 后，打开{" "}
+          ChatGPT 网页{" "}
           <a href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer" className="text-primary underline">
             /api/auth/session
           </a>
-          ，复制完整 JSON 并粘贴到下方即可导入。原有账号 JSON、JSON 数组和 Access Token 仍可导入。
-          完整网页 Session 会一并保存，之后可通过「查看 Session」导出。
-          网页 session 不含 refresh token，令牌过期后需要重新复制导入。
+          的完整 JSON 仅用于给已通过 OAuth 添加的同邮箱、同工作空间账号补录网页 Session。系统会保留原 OAuth 凭证，保存后可在「查看 Session」中查看或导出。
         </p>
 
         <label className="flex flex-col gap-2 text-xs text-text-muted">
@@ -159,14 +153,14 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
                 result.failed > 0 ? "text-yellow-400" : "text-green-400"
               }`}
             >
-              ✓ {result.success} {translate("added")}
+              ✓ {result.success} 项成功
               {result.failed > 0 ? `, ✗ ${result.failed} ${translate("failed")}` : ""}
             </div>
-            {failedItems.length > 0 && (
+            {itemMessages.length > 0 && (
               <ul className="rounded border border-accent/20 bg-sidebar/50 p-2 text-xs font-mono max-h-40 overflow-y-auto">
-                {failedItems.map((item) => (
-                  <li key={item.index} className="text-red-400">
-                    [{item.index}] {item.error}
+                {itemMessages.map((item) => (
+                  <li key={item.index} className={item.ok ? "text-text-muted" : "text-red-400"}>
+                    [{item.index + 1}] {item.message || item.error}
                   </li>
                 ))}
               </ul>

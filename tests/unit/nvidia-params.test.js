@@ -100,8 +100,12 @@ test("NVIDIA model capabilities distinguish tools support", () => {
 test("NVIDIA MiniMax M3.1 Flash preserves all five efforts in the OpenAI wire format", () => {
   const model = "minimaxai/minimax-m3.1-flash";
   const levels = ["low", "medium", "high", "xhigh", "max"];
+  const caps = getCapabilitiesForModel("nvidia", model);
   assert.ok(nvidiaConfig.models.some((entry) => entry.id === model));
-  assert.equal(getCapabilitiesForModel("nvidia", model).tools, true);
+  assert.equal(caps.thinkingFormat, "openai");
+  assert.equal(caps.tools, true);
+  assert.equal(caps.vision, true);
+  assert.equal(caps.contextWindow, 262144);
   assert.deepEqual(getThinkingLevels("nvidia", model), levels);
 
   for (const effort of levels) {

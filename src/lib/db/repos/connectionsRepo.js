@@ -314,11 +314,14 @@ export async function updateProviderConnection(id, data, { resetHealthState = tr
   return result;
 }
 
-export async function saveProviderChatgptSession(id, record, validate) {
+export async function saveProviderChatgptSession({ id, matches }, record, validate) {
   const db = await getAdapter();
   let session;
   db.transaction(() => {
-    const connection = rowToConn(db.get("SELECT * FROM providerConnections WHERE id = ?", [id]));
+    const candidates = id === undefined
+      ? db.all("SELECT * FROM providerConnections WHERE provider = 'codex' AND authType = 'oauth'").map(rowToConn).filter(matches)
+      : [rowToConn(db.get("SELECT * FROM providerConnections WHERE id = ?", [id]))];
+    const connection = candidates.length === 1 ? candidates[0] : null;
     session = validate(connection);
     upsert(db, { ...connection, chatgptSession: record, updatedAt: record.capturedAt });
   });

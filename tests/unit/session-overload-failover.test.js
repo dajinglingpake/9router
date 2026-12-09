@@ -3,13 +3,22 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { upstream, refresh, usage } = vi.hoisted(() => ({ upstream: vi.fn(), refresh: vi.fn(), usage: vi.fn() }));
+const { upstream, refresh, usage, liveCodexUsage } = vi.hoisted(() => ({
+  upstream: vi.fn(), refresh: vi.fn(), usage: vi.fn(), liveCodexUsage: vi.fn(),
+}));
 vi.mock("open-sse/handlers/chatCore.js", () => ({ handleChatCore: upstream }));
 vi.mock("@/sse/services/tokenRefresh.js", () => ({
   checkAndRefreshToken: refresh,
   updateProviderCredentials: vi.fn(),
 }));
-vi.mock("@/lib/providerUsage.js", () => ({ loadConnectionUsage: usage }));
+vi.mock("@/lib/providerUsage.js", () => ({
+  loadConnectionUsage: usage,
+  refreshAndUpdateCredentials: async connection => ({ connection }),
+}));
+vi.mock("open-sse/services/usage.js", async importOriginal => ({
+  ...await importOriginal(),
+  getCodexUsage: liveCodexUsage,
+}));
 vi.mock("@/sse/utils/logger.js", () => ({
   debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), maskKey: () => "test-key",
 }));
@@ -28,6 +37,7 @@ beforeEach(async () => {
   vi.resetModules();
   upstream.mockReset();
   usage.mockReset().mockResolvedValue(null);
+  liveCodexUsage.mockReset().mockResolvedValue({ limitReached: true });
   refresh.mockReset().mockImplementation(async (_provider, credentials) => credentials);
   db = await import("@/lib/db/index.js");
   await db.initDb();
@@ -435,6 +445,32 @@ describe("stable account bindings during overload", () => {
     expect((await send(null)).status).toBe(503);
     expect(upstream).toHaveBeenCalledOnce();
     expect(global.__ninerouterAccountSelection.reservations.size).toBe(0);
+  });
+
+  it("switches an unbound request when the stream is rejected during the Codex handshake", async () => {
+    const a = await account("a"), b = await account("b");
+    upstream.mockResolvedValueOnce({ ...overloaded(), codexStartupOverload: true }).mockResolvedValueOnce(success());
+
+    expect(await (await send(null)).json()).toEqual({ ok: true });
+    expect(upstream.mock.calls.map(([args]) => [args.connectionId, args.credentials.availableAccountCount]))
+      .toEqual([[a.id, 2], [b.id, 1]]);
+    expect((await db.getProviderConnectionById(a.id)).errorCode).toBe(503);
+  });
+
+  it("reopens the same bound account after a quota reset outside 9router", async () => {
+    const a = await account("a");
+    await account("b");
+    await sessions.bindSession(sessionKey(), "codex", a.id);
+    await db.updateProviderConnection(a.id, {
+      errorCode: 429, "modelLock_codex-quota-normal": "2099-01-01T00:00:00Z",
+    });
+    liveCodexUsage.mockResolvedValue({ limitReached: false });
+    upstream.mockResolvedValueOnce(success());
+
+    expect(await (await send()).json()).toEqual({ ok: true });
+    expect(upstream.mock.calls[0][0].connectionId).toBe(a.id);
+    expect((await db.getProviderConnectionById(a.id))["modelLock_codex-quota-normal"]).toBeNull();
+    expect(liveCodexUsage).toHaveBeenCalledOnce();
   });
 
   it("preserves the persisted binding and returns promptly when there is no replacement", async () => {

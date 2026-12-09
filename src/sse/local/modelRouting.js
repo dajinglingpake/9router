@@ -5,6 +5,7 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { errorResponse } from "open-sse/utils/error.js";
+import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
@@ -332,6 +333,8 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       return response;
     }
     if (result.status === 499) return result.response;
+    const claudeError = provider === "claude" ? classifyClaudeError(result.status, result.error, result.response?.headers) : null;
+    if (claudeError?.requestScoped) return result.response;
     if (result.status === HTTP_STATUS.SERVICE_UNAVAILABLE) modelStats.onOverload();
 
     // Apply cooldown state before releasing the slot so queued work
@@ -339,7 +342,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
-    let resetsAtMs = result.resetsAtMs;
+    let resetsAtMs = result.resetsAtMs || claudeError?.resetsAtMs;
     if (provider === "antigravity" && (result.status === 409 || result.status === 429)) {
       quotaResetMs = await handleAntigravityQuotaError(
         credentials.connectionId, result.status, model,
@@ -357,11 +360,13 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       ({ shouldFallback, cooldownMs } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs));
     }
     const quotaError = codexPolicy && isCodexQuotaError(provider, result.status, result.error);
+    const startupFailover = result.codexStartupOverload && credentials.availableAccountCount > 1;
     const retryOtherAccount = quotaError ? quotaFailover
-      : !stickyBinding && shouldFallback && result.status !== HTTP_STATUS.SERVICE_UNAVAILABLE && credentials.connectionId !== "noauth";
+      : !stickyBinding && shouldFallback && (result.status !== HTTP_STATUS.SERVICE_UNAVAILABLE || startupFailover)
+        && credentials.connectionId !== "noauth";
     if (retryOtherAccount) {
       excludedAccounts.add(credentials.connectionId);
-      return retry(result.response, provider === "gemini" ? { status: result.status, message: result.error } : null);
+      return retry(result.response, provider === "gemini" || startupFailover ? { status: result.status, message: result.error } : null);
     }
     await result.response?.body?.cancel().catch(() => {});
     let quotaDetails;

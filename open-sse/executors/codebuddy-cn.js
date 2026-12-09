@@ -1,5 +1,6 @@
 import { DefaultExecutor } from "./default.js";
 import { ROLE, OPENAI_BLOCK } from "../translator/schema/index.js";
+import { normalizeCodeBuddyStream } from "../utils/codebuddyStream.js";
 
 const NEUTRAL_PROMPT = "You are a helpful AI assistant that helps with software engineering tasks.";
 const AGENT_PATTERN = /you are claude code|claude.?code.+official.+cli|anthropic.+official.+cli|anxthxropic.+official.+cli|you are (?:cursor|windsurf|cline|aider|continue|copilot|cody)|you are an? (?:ai )?(?:coding |code )?agent|cc_entrypoint\s*=\s*(?:cli|vscode|jetbrains|gui)|claude.?code.+issues|give feedback.+claude.?code|you are .{0,30}(?:powerful )?ai agent|orchestration capabilities|OhMyOpenCode|<agent-identity>|<Role>|<Behavior_Instructions>/i;
@@ -36,6 +37,21 @@ function preserveAgentInstructions(block) {
 export class CodeBuddyExecutor extends DefaultExecutor {
   constructor() {
     super("codebuddy-cn");
+  }
+
+  async execute(args) {
+    const result = await super.execute(args);
+    const response = result?.response;
+    if (!response?.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return result;
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return {
+      ...result,
+      response: new Response(normalizeCodeBuddyStream(response.body), {
+        status: response.status, statusText: response.statusText, headers,
+      }),
+    };
   }
 
   transformRequest(model, body, stream, credentials) {
