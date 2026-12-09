@@ -41,13 +41,13 @@ export async function reloginCodexConnection(connectionId, data) {
   Object.assign(patch, {
     refreshToken: data.refreshToken ?? null,
     idToken: data.idToken ?? null,
-    chatgptSession: data.chatgptSession ?? existing.chatgptSession ?? null,
     expiresAt: data.expiresAt ?? null,
     lastRefreshAt: data.lastRefreshAt || new Date().toISOString(),
     providerSpecificData: { ...providerSpecificData, ...data.providerSpecificData,
       authMethod: data.authType === "access_token" ? "access_token" : "oauth" },
     testStatus: "active",
   });
+  if (data.chatgptSession !== undefined) patch.chatgptSession = data.chatgptSession;
   if (typeof logoutResumeActive === "boolean") patch.isActive = logoutResumeActive;
   const connection = await updateProviderConnection(existing.id, patch);
   if (!connection) throw loginError("账号已被删除，请刷新页面。", 404);

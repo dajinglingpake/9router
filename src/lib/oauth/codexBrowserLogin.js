@@ -8,7 +8,7 @@ import { startCodexProxy, registerCodexSession, getCodexSessionStatus, clearCode
 import { launchAppealBrowser, VIEWPORT } from "../accountAppeals/browser.mjs";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { ensureOutboundProxyInitialized } from "@/lib/network/initOutboundProxy";
-import { parseChatgptSession, chatgptSessionError } from "./chatgptSession.js";
+import { parseChatgptSession, chatgptSessionError, getChatgptSessionAccountId } from "./chatgptSession.js";
 
 const state = globalThis.__nineRouterCodexBrowserLogin ||= { sessions: new Map(), timer: null };
 const ended = session => ["done", "closed", "error"].includes(session.status);
@@ -116,10 +116,10 @@ async function check(session) {
       const redirectUri = `http://localhost:${CODEX_CONFIG.fixedPort}${CODEX_CONFIG.callbackPath || "/auth/callback"}`;
       const auth = await generateAuthData("codex", redirectUri, { loginHint: identity.user.email });
       if (ended(session)) return;
-      if (!registerCodexSession({ ...auth, redirectUri, reloginConnectionId: connection?.id || null,
-        ...(!connection ? { expectedIdentity: { email: identity.user.email, accountId: identity.account.id } } : {}),
-      })) throw new Error("Registration failed");
       session.webSession = { raw, capturedAt: new Date().toISOString() };
+      if (!registerCodexSession({ ...auth, redirectUri, reloginConnectionId: connection?.id || null, chatgptSession: session.webSession,
+        ...(!connection ? { expectedIdentity: { email: identity.user.email, accountId: getChatgptSessionAccountId(identity) } } : {}),
+      })) throw new Error("Registration failed");
       session.oauthState = auth.state;
       session.oauthStartedAt = Date.now();
       session.status = "oauth";
@@ -131,13 +131,16 @@ async function check(session) {
       if (auth?.status === "error") throw chatgptSessionError("Codex 授权失败，请重新登录。", 400);
       if (auth?.status !== "done") return;
       if (!auth.connectionId || (session.connectionId && auth.connectionId !== session.connectionId)) throw chatgptSessionError("授权结果与登录账号不一致，未保存 Session。", 400);
-      const connection = await getCodexReloginTarget(auth.connectionId);
-      parseChatgptSession(session.webSession.raw, connection);
-      if (ended(session)) return;
-      const saved = await updateProviderConnection(connection.id, { chatgptSession: session.webSession });
-      if (!saved) throw chatgptSessionError("账号已删除，未保存 Session。", 404);
+      if (!auth.chatgptSessionSaved) {
+        const connection = await getCodexReloginTarget(auth.connectionId);
+        if (ended(session)) return;
+        parseChatgptSession(session.webSession.raw, connection);
+        const saved = await updateProviderConnection(connection.id, { chatgptSession: session.webSession });
+        if (!saved) throw chatgptSessionError("账号已删除，未保存 Session。", 404);
+        if (ended(session)) return;
+      }
       session.status = "done";
-      session.connectionId = connection.id;
+      session.connectionId = auth.connectionId;
       session.message = "账号授权已更新，完整网页 Session 已自动记录。";
       session.webSession = null;
       clearCodexSession(session.oauthState);

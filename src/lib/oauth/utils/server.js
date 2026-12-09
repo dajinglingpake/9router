@@ -139,13 +139,14 @@ const pendingExchanges = new Map();
  * Register a pending exchange session for server-side mode.
  * Modal client calls this before opening popup.
  */
-export function registerCodexSession({ state, codeVerifier, redirectUri, reloginConnectionId = null, expectedIdentity = null }) {
+export function registerCodexSession({ state, codeVerifier, redirectUri, reloginConnectionId = null, expectedIdentity = null, chatgptSession }) {
   if (!state || !codeVerifier || !redirectUri) return false;
   pendingExchanges.set(state, {
     codeVerifier,
     redirectUri,
     reloginConnectionId,
     expectedIdentity,
+    chatgptSession,
     status: "pending",
     createdAt: Date.now(),
   });
@@ -156,7 +157,11 @@ export function registerCodexSession({ state, codeVerifier, redirectUri, relogin
  * Read session status (modal polls this).
  */
 export function getCodexSessionStatus(state) {
-  return pendingExchanges.get(state) || null;
+  const session = pendingExchanges.get(state);
+  if (!session) return null;
+  // The OAuth polling route serializes this status.
+  const { chatgptSession, ...status } = session;
+  return status;
 }
 
 /**
@@ -236,12 +241,13 @@ export function startCodexProxy(appPort) {
           );
           if (session.expectedIdentity && (
             tokenData.email?.trim().toLowerCase() !== session.expectedIdentity.email.trim().toLowerCase()
-            || tokenData.providerSpecificData?.chatgptAccountId !== session.expectedIdentity.accountId
+            || (session.expectedIdentity.accountId && tokenData.providerSpecificData?.chatgptAccountId !== session.expectedIdentity.accountId)
           )) throw new Error("授权账号与网页登录账号不一致，未添加账号。");
           const connectionData = {
             provider: "codex",
             authType: "oauth",
             ...tokenData,
+            ...(session.chatgptSession ? { chatgptSession: session.chatgptSession } : {}),
             expiresAt: tokenData.expiresIn
               ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString()
               : null,
@@ -251,9 +257,10 @@ export function startCodexProxy(appPort) {
             ? await reloginCodexConnection(session.reloginConnectionId, connectionData)
             : await createProviderConnection(connectionData);
 
-          session.status = "done";
+          session.chatgptSessionSaved = Boolean(session.chatgptSession);
           session.connectionId = connection.id;
           session.email = connection.email;
+          session.status = "done";
 
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
           res.end(renderCodexResultPage(true, "You can close this window."));
@@ -263,6 +270,7 @@ export function startCodexProxy(appPort) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
           res.end(renderCodexResultPage(false, err.message));
         } finally {
+          delete session.chatgptSession;
           stopCodexProxy();
         }
         return;

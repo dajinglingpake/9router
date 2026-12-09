@@ -3,6 +3,7 @@ import { getProviderConnections } from "@/lib/localDb";
 import { backfillCodexEmails } from "@/lib/oauth/providers";
 import { getAccountExpiry } from "@/lib/accountExpiry";
 import { getAccountPlan } from "@/lib/accountPlan.js";
+import { getCodexSessionStatusFields } from "@/lib/providerConnectionResponse";
 import { getAccountOverloadWarnings } from "@/lib/db/repos/accountOverloadWarningsRepo";
 import { AI_PROVIDERS, USAGE_APIKEY_PROVIDERS, USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { getExclusiveApiKeyNames } from "@/lib/accountApiKeyBindings.js";
@@ -40,7 +41,7 @@ function maskName(name) {
 }
 
 function sanitize(c) {
-  const safe = { accountExpiry: getAccountExpiry(c) };
+  const safe = { accountExpiry: getAccountExpiry(c), ...getCodexSessionStatusFields(c) };
   if (c.provider === "openai") safe.hasOpenaiAdminKey = !!c.openaiAdminKey;
   const accountPlan = getAccountPlan(c);
   if (accountPlan) safe.accountPlan = accountPlan;

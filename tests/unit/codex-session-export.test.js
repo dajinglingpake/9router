@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/models", () => ({ getProviderConnectionById: vi.fn() }));
+const { connections } = vi.hoisted(() => ({ connections: vi.fn() }));
+vi.mock("@/models", () => ({ getProviderConnectionById: vi.fn(), getProviderConnections: connections, getProviderNodes: async () => [] }));
+vi.mock("@/lib/localDb", () => ({ getProviderConnections: connections }));
+vi.mock("@/lib/oauth/providers", () => ({ backfillCodexEmails: vi.fn() }));
+vi.mock("@/lib/db/repos/accountOverloadWarningsRepo", () => ({ getAccountOverloadWarnings: async () => ({}) }));
+vi.mock("@/lib/accountApiKeyBindings", () => ({ getExclusiveApiKeyNames: async () => new Map() }));
+vi.mock("@/lib/recentAccountApiKeyUsers.js", () => ({ getRecentAccountApiKeyUsers: async () => new Map() }));
 vi.mock("@/lib/providerUsage", () => ({ refreshAndUpdateCredentials: vi.fn() }));
 vi.mock("@/lib/network/connectionProxy", () => ({ resolveConnectionProxyConfig: vi.fn() }));
 
@@ -8,13 +14,19 @@ import { getProviderConnectionById } from "@/models";
 import { refreshAndUpdateCredentials } from "@/lib/providerUsage";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { GET } from "@/app/api/providers/[id]/session-export/route";
-import { toProviderConnectionResponse } from "@/lib/providerConnectionResponse";
+import { GET as listConnections } from "@/app/api/providers/route";
+import { GET as listClientConnections } from "@/app/api/providers/client/route";
 
 const jwt = claims => `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
-const invoke = () => GET(new Request("http://localhost/api/providers/account/session-export"), {
+const invoke = (query = "") => GET(new Request(`http://localhost/api/providers/account/session-export${query}`), {
   params: Promise.resolve({ id: "account" }),
 });
 let connection;
+function recordSession(expires) {
+  const raw = ` ${JSON.stringify({ user: { email: connection.email }, accessToken: "recorded-access-token", sessionToken: "recorded-session-token", expires }, null, 2)}\n`;
+  connection.chatgptSession = { raw, capturedAt: "2026-11-10T00:00:00Z" };
+  return connection.chatgptSession;
+}
 beforeEach(() => {
   vi.resetAllMocks();
   connection = { id: "account", provider: "codex", authType: "oauth", email: "user@example.com",
@@ -71,12 +83,6 @@ describe("Codex Session TXT download", () => {
     expect(refreshAndUpdateCredentials).toHaveBeenCalledWith(connection, false, expect.objectContaining({
       connectionProxyUrl: "http://proxy.invalid", signal: expect.any(AbortSignal),
     }));
-  });
-
-  it("does not expose the saved browser credentials in ordinary provider responses", () => {
-    const response = toProviderConnectionResponse(connection);
-    expect(response).not.toHaveProperty("chatgptSession");
-    expect(JSON.stringify(response)).not.toMatch(/web-session-token|web-access-token|private-refresh/);
   });
 
   it("downloads directly when no website session has been saved", async () => {
@@ -146,5 +152,71 @@ describe("Codex Session TXT download", () => {
     };
     expect(await (await invoke()).json()).toMatchObject({ user: { email: "profile@example.com" }, expires: "2030-01-01T00:00:00.000Z" });
     expect(refreshAndUpdateCredentials).not.toHaveBeenCalled();
+  });
+});
+
+describe("Codex Session JSON view", () => {
+  it.each([false, true])("returns the exact recorded web session with expiry status %s", async isExpired => {
+    const expiresAt = isExpired ? "2000-01-01T00:00:00Z" : "2040-01-01T00:00:00Z";
+    const { raw, capturedAt } = recordSession(expiresAt);
+    const response = await invoke("?format=json");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(await response.json()).toEqual({
+      source: "recorded", raw, filename: "session-user@example.com.txt", email: connection.email, capturedAt, expiresAt, isExpired,
+    });
+    expect(refreshAndUpdateCredentials).not.toHaveBeenCalled();
+  });
+
+  it("shows usable OAuth credentials without refreshing", async () => {
+    const response = await invoke("?format=json");
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({
+      source: "fallback", filename: "session-user@example.com.txt", email: connection.email,
+      capturedAt: null, expiresAt: new Date(2000000000000).toISOString(), isExpired: false,
+    });
+    const session = JSON.parse(result.raw);
+    expect(result.raw).toBe(`${JSON.stringify(session, null, 2)}\n`);
+    expect(session).toMatchObject({ user: { email: connection.email }, accessToken: connection.accessToken });
+    expect(result.raw).not.toMatch(/web-session-token|private-refresh|idToken/);
+    expect(refreshAndUpdateCredentials).not.toHaveBeenCalled();
+  });
+
+  it("can refresh when the access token is missing", async () => {
+    connection.accessToken = null;
+    const accessToken = jwt({ exp: 2100000000 });
+    refreshAndUpdateCredentials.mockResolvedValue({ connection: { ...connection, accessToken }, refreshed: true });
+    const result = await (await invoke("?format=json")).json();
+    expect(result.source).toBe("fallback");
+    expect(JSON.parse(result.raw).accessToken).toBe(accessToken);
+    expect(refreshAndUpdateCredentials).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("returns an empty state when credentials are unavailable (refresh failure: %s)", async refreshFails => {
+    connection.accessToken = jwt({ exp: 1 });
+    if (!refreshFails) connection.refreshToken = null;
+    refreshAndUpdateCredentials.mockRejectedValue(new Error("private-refresh"));
+    const response = await invoke("?format=json");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      source: "none", raw: null, filename: "session-user@example.com.txt", email: connection.email, capturedAt: null, expiresAt: null,
+      isExpired: false, message: "当前账号未保留完整网页 Session，请重新登录后自动记录。",
+    });
+    expect(refreshAndUpdateCredentials).toHaveBeenCalledTimes(Number(refreshFails));
+  });
+
+  it.each([false, true])("exposes only metadata for recorded sessions in both lists (valid: %s)", async valid => {
+    const capturedAt = valid ? recordSession("2040-01-01T00:00:00Z").capturedAt : null;
+    connections.mockResolvedValue([connection]);
+    const responses = await Promise.all([listConnections(), listClientConnections(new Request("http://localhost/api/providers/client"))]);
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      const { connections: [item] } = await response.json();
+      expect(item).toMatchObject({ hasChatgptSession: valid, chatgptSessionCapturedAt: capturedAt });
+      for (const field of ["chatgptSession", "accessToken", "refreshToken", "idToken"]) expect(item).not.toHaveProperty(field);
+      expect(JSON.stringify(item)).not.toMatch(/web-session-token|web-access-token|recorded-access-token|recorded-session-token|private-refresh/);
+    }
   });
 });

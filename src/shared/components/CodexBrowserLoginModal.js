@@ -98,7 +98,7 @@ export default function CodexBrowserLoginModal({ connection, onClose, onSuccess 
       <Button variant={frame?.status === "done" ? "primary" : "ghost"} onClick={onClose}>{frame?.status === "done" ? "完成" : "取消"}</Button></>}>
     <div className="space-y-3">
       <p className="break-all text-sm font-medium">{connection ? `请使用原账号 ${connection.email || connection.name} 登录。` : "请登录要添加的 ChatGPT 账号。"}</p>
-      <p className="text-xs text-text-muted">登录后自动更新账号授权并记录完整网页 Session，之后可通过「下载 Session」导出。</p>
+      <p className="text-xs text-text-muted">登录后自动更新账号授权并记录完整网页 Session，之后可通过「查看 Session」查看、复制或下载。</p>
       <p role="status" className={`text-sm ${frame?.status === "done" ? "text-green-600" : "text-text-muted"}`}>{frame?.message || "正在打开登录窗口…"}</p>
       {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
       {frame?.image && !ended ? <>

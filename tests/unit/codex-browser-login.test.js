@@ -63,7 +63,8 @@ describe("Codex relogin with automatic real Session recording", () => {
     expect(mocks.target).not.toHaveBeenCalled();
     expect((await tick(id)).status).toBe("oauth");
     expect(mocks.register).toHaveBeenCalledWith(expect.objectContaining({ reloginConnectionId: null,
-      expectedIdentity: { email: connection.email, accountId: "workspace-1" } }));
+      expectedIdentity: { email: connection.email, accountId: "workspace-1" },
+      chatgptSession: { raw, capturedAt: expect.any(String) } }));
     authStatus = { status: "done", connectionId: "new-account" };
     mocks.target.mockResolvedValue({ ...connection, id: "new-account" });
     expect((await tick(id)).status).toBe("done");
@@ -77,7 +78,8 @@ describe("Codex relogin with automatic real Session recording", () => {
     expect(browser.navigate).toHaveBeenCalledWith("https://chatgpt.com/");
     expect((await tick(id)).status).toBe("oauth");
     expect(mocks.authorize).toHaveBeenCalledWith("codex", "http://localhost:1455/auth/callback", { loginHint: connection.email });
-    expect(mocks.register).toHaveBeenCalledWith(expect.objectContaining({ state: "oauth-state", reloginConnectionId: connection.id }));
+    expect(mocks.register).toHaveBeenCalledWith(expect.objectContaining({ state: "oauth-state", reloginConnectionId: connection.id,
+      chatgptSession: { raw, capturedAt: expect.any(String) } }));
     expect(mocks.update).not.toHaveBeenCalled();
     authStatus = { status: "done", connectionId: connection.id };
     const frame = await tick(id);
@@ -87,10 +89,37 @@ describe("Codex relogin with automatic real Session recording", () => {
     expect(JSON.stringify(frame)).not.toMatch(/web-session|web-access|private-verifier/);
   });
 
-  it.each(["email", "workspace"])("waits for the original %s before starting OAuth", async field => {
+  it.each(["workspace-1", undefined])("adds a Free account without account.id with JWT workspace %s", async accountId => {
+    const session = JSON.parse(raw);
+    session.account = { planType: "free" };
+    if (accountId) {
+      const claims = { "https://api.openai.com/auth": { chatgpt_account_id: accountId } };
+      session.accessToken = `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+    }
+    const freeRaw = JSON.stringify(session);
+    browser.evaluateMain.mockResolvedValue(freeRaw);
+    const id = await start({ create: true });
+    expect((await tick(id)).status).toBe("oauth");
+    expect(mocks.register).toHaveBeenCalledWith(expect.objectContaining({
+      expectedIdentity: { email: connection.email, accountId },
+      chatgptSession: { raw: freeRaw, capturedAt: expect.any(String) },
+    }));
+    authStatus = { status: "done", connectionId: "new-account", chatgptSessionSaved: true };
+    expect((await tick(id)).status).toBe("done");
+    expect(mocks.target).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(browser.close).toHaveBeenCalled();
+  });
+
+  it.each(["email", "workspace", "JWT workspace"])("waits for the original %s before starting OAuth", async field => {
     const value = JSON.parse(raw);
     if (field === "email") value.user.email = "other@example.com";
-    else value.account.id = "other-workspace";
+    else if (field === "workspace") value.account.id = "other-workspace";
+    else {
+      delete value.account.id;
+      const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "other-workspace" } };
+      value.accessToken = `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+    }
     browser.evaluateMain.mockResolvedValue(JSON.stringify(value));
     const frame = await tick(await start());
     expect(frame.status).toBe("web");

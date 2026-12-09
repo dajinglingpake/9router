@@ -125,6 +125,45 @@ describe("Codex account relogin", () => {
     expect(saved.accessToken).toBe(tokens.accessToken);
   });
 
+  it("does not overwrite a web session saved concurrently when relogin supplies no session", async () => {
+    const repo = await import("@/lib/db/repos/connectionsRepo.js");
+    const { reloginCodexConnection } = await import("@/lib/oauth/reloginCodex.js");
+    const older = { raw: "older-session" };
+    const latest = { raw: "latest-session" };
+    const update = repo.updateProviderConnection;
+    await update(account.id, { chatgptSession: older });
+    const spy = vi.spyOn(repo, "updateProviderConnection").mockImplementationOnce(async (id, patch) => {
+      await update(id, { chatgptSession: latest });
+      expect(patch).not.toHaveProperty("chatgptSession");
+      return update(id, patch);
+    });
+    try {
+      await reloginCodexConnection(account.id, { ...tokens, authType: "oauth" });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect((await db.getProviderConnectionById(account.id)).chatgptSession).toEqual(latest);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([false, true])("saves OAuth and the complete web session in the callback (relogin: %s)", async relogin => {
+    if (!relogin) tokens.email = "free@example.com";
+    const chatgptSession = {
+      raw: JSON.stringify({ user: { email: tokens.email }, accessToken: "web-token", expires: "2030-01-01T00:00:00Z" }),
+      capturedAt: "2026-11-10T00:00:00Z",
+    };
+    proxy.registerCodexSession({ state: "proxy-state", codeVerifier: "verifier", redirectUri: "http://localhost:1455/auth/callback",
+      reloginConnectionId: relogin ? account.id : null, expectedIdentity: relogin ? null : { email: tokens.email }, chatgptSession,
+    });
+    await proxy.startCodexProxy(20128);
+    const result = await finishProxy();
+    expect(result).toMatchObject({ status: "done", chatgptSessionSaved: true });
+    expect(result).not.toHaveProperty("chatgptSession");
+    if (relogin) expect(result.connectionId).toBe(account.id);
+    else expect(result.connectionId).not.toBe(account.id);
+    expect(await db.getProviderConnectionById(result.connectionId)).toMatchObject({ accessToken: tokens.accessToken, chatgptSession });
+  });
+
   it.each([true, false])("restores the pre-logout enabled state (%s) only after a verified relogin", async isActive => {
     await db.updateProviderConnection(account.id, { isActive: false, providerSpecificData: {
       ...account.providerSpecificData, logoutResumeActive: isActive, loggedOutAt: "2026-10-22T00:00:00.000Z",
