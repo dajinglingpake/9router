@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
+import { getApiKeyBindingOptions, getConnectionApiKeyIds } from "@/shared/utils/accountApiKeyBindingOptions.js";
 
 const { upstream, catalog } = vi.hoisted(() => ({ upstream: vi.fn(), catalog: vi.fn() }));
 vi.mock("open-sse/services/kimchiModels.js", () => ({ resolveKimchiModels: catalog }));
@@ -200,6 +201,73 @@ describe("exclusive account isolation", () => {
   it("rejects assigning one key to multiple accounts in the same provider", async () => {
     expect((await update(shared.id, { exclusiveApiKeyIds: [owner.id] })).status).toBe(409);
     await expect(db.createProviderConnection({ provider: "codex", authType: "oauth", name: "duplicate", exclusiveApiKeyIds: [owner.id] })).rejects.toMatchObject({ code: "EXCLUSIVE_API_KEY_CONFLICT" });
+  });
+  it("reports current occupancy including disabled accounts and permits cross-provider binding", async () => {
+    const { GET } = await import("@/app/api/keys/route.js");
+    const readBindings = async () => {
+      const response = await GET(new Request("http://localhost/api/keys?includeBindings=true"));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return response.json();
+    };
+    const otherProvider = await db.createProviderConnection({
+      provider: "openai", authType: "apikey", name: "other-provider", apiKey: "upstream-key",
+    });
+    await db.updateProviderConnection(privateA.id, {
+      isActive: false, email: "private-a@example.com", providerSpecificData: { chatgptPlanType: "plus" }, accessToken: "upstream-token",
+    });
+
+    const data = await readBindings();
+    expect(data.bindings[owner.id]).toEqual([
+      { id: privateA.id, name: "private-a", email: "private-a@example.com", provider: "codex", isActive: false, plan: "Plus" },
+    ]);
+    expect(getApiKeyBindingOptions(data, shared, []).find(key => key.id === owner.id)).toMatchObject({
+      selected: false, disabled: true, conflict: { id: privateA.id, isActive: false },
+    });
+    expect(getApiKeyBindingOptions(data, otherProvider, []).find(key => key.id === owner.id)).toMatchObject({
+      accounts: [], conflict: undefined, disabled: false,
+    });
+    expect((await update(shared.id, { exclusiveApiKeyIds: [owner.id] })).status).toBe(409);
+    expect((await update(otherProvider.id, { exclusiveApiKeyIds: [owner.id] })).status).toBe(200);
+
+    const refreshed = await readBindings();
+    expect(refreshed.bindings[owner.id]).toEqual(expect.arrayContaining([
+      { id: otherProvider.id, name: "other-provider", email: null, provider: "openai", isActive: true, plan: null },
+    ]));
+    expect(JSON.stringify(refreshed.bindings)).not.toMatch(/upstream-(token|key)/);
+    const plain = await (await GET(new Request("http://localhost/api/keys"))).json();
+    expect(plain.bindings).toBeUndefined();
+    const withoutRequest = await GET();
+    expect(withoutRequest.status).toBe(200);
+    expect(await withoutRequest.json()).toEqual(plain);
+  });
+  it("keeps paused and deleted keys in the current account's selection", async () => {
+    const removed = await db.createApiKey("removed", "test-machine");
+    const pausedUnbound = await db.createApiKey("paused-unbound", "test-machine");
+    await db.updateProviderConnection(privateA.id, { exclusiveApiKeyIds: [owner.id, removed.id] });
+    await db.updateApiKey(owner.id, { isActive: false });
+    await db.updateApiKey(pausedUnbound.id, { isActive: false });
+    await db.deleteApiKey(removed.id);
+    await db.createProviderConnection({
+      provider: "antigravity", authType: "oauth", name: "legacy", exclusiveApiKeyId: owner.id,
+    });
+
+    const { GET } = await import("@/app/api/keys/route.js");
+    const data = await (await GET(new Request("http://localhost/api/keys?includeBindings=true"))).json();
+    const selected = getConnectionApiKeyIds(data.bindings, privateA.id);
+    expect(selected).toEqual(expect.arrayContaining([owner.id, removed.id]));
+    const options = getApiKeyBindingOptions(data, privateA, selected);
+    expect(options.map(key => key.id)).not.toContain(pausedUnbound.id);
+    expect(getApiKeyBindingOptions(data, shared, []).map(key => key.id)).not.toContain(owner.id);
+    for (const keyId of selected) {
+      expect(options.find(key => key.id === keyId)).toMatchObject({
+        selected: true, disabled: false, conflict: undefined, accounts: [{ id: privateA.id }],
+      });
+    }
+    expect(options.find(key => key.id === removed.id).label).toContain("已删除");
+    expect(options.find(key => key.id === owner.id).label).toContain("已停用");
+    expect(data.bindings[owner.id].map(account => account.name)).toContain("legacy");
+    expect((await update(privateA.id, { exclusiveApiKeyIds: [] })).status).toBe(200);
   });
   it("serializes concurrent assignments to prevent duplicate fixed routes", async () => {
     const fresh = await db.createApiKey("concurrent", "test-machine");

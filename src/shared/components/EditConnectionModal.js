@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -9,7 +9,7 @@ import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
 import AccountApiKeyBindingSelect from "./AccountApiKeyBindingSelect";
-import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
+import { fetchAccountApiKeyBindings, getConnectionApiKeyIds } from "@/shared/utils/accountApiKeyBindingOptions.js";
 import AzureDeploymentPoolFields from "@/shared/components/AzureDeploymentPoolFields";
 import { getAzureDeploymentPool, parseAzureDeploymentNames } from "open-sse/providers/azureDeployment.js";
 
@@ -31,8 +31,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     accountCooldownMaxSeconds: 30,
     apiKey: "",
     accountExpiresAt: "",
-    exclusiveApiKeyIds: [],
   });
+  const [exclusiveApiKeyIds, setExclusiveApiKeyIds] = useState([]);
+  const [bindingData, setBindingData] = useState(null);
+  const [bindingError, setBindingError] = useState("");
+  const bindingRequest = useRef(null);
   const [azureData, setAzureData] = useState({
     azureEndpoint: "",
     apiVersion: "2024-10-01-preview",
@@ -69,7 +72,6 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         accountCooldownMaxSeconds: (Number(connection.accountCooldownMaxMs) || 30000) / 1000,
         apiKey: "",
         accountExpiresAt: localDateInput(connection.accountExpiresAt),
-        exclusiveApiKeyIds: getExclusiveApiKeyIds(connection),
       });
       // Load Azure-specific data if present
       if (connection.provider === "azure" && connection.providerSpecificData) {
@@ -106,6 +108,24 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       setSaveError("");
     }
   }, [connection, isOpen]);
+
+  const connectionId = connection?.id;
+  useEffect(() => {
+    setBindingData(null);
+    setBindingError("");
+    setExclusiveApiKeyIds([]);
+    if (!isOpen || !connectionId) return;
+    const controller = new AbortController();
+    bindingRequest.current = controller;
+    fetchAccountApiKeyBindings(controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      setExclusiveApiKeyIds(getConnectionApiKeyIds(data.bindings, connectionId));
+      setBindingData(data);
+    }).catch(() => {
+      if (!controller.signal.aborted) setBindingError("无法加载 API Key 绑定，请重新打开编辑窗口。");
+    });
+    return () => controller.abort();
+  }, [connectionId, isOpen]);
 
   const isOAuth = connection?.authType === "oauth";
   const isAzure = connection?.provider === "azure";
@@ -174,6 +194,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
 
   const handleSubmit = async () => {
     if (!connection) return;
+    const bindingSignal = bindingRequest.current?.signal;
     setSaving(true);
     setSaveError("");
     try {
@@ -186,7 +207,6 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         accountCooldownMinMs: Math.round(Math.max(1, Math.min(3600, Number(formData.accountCooldownMinSeconds) || 30)) * 1000),
         accountCooldownMaxMs: Math.round(Math.max(1, Math.min(3600, Number(formData.accountCooldownMaxSeconds) || 30)) * 1000),
         accountExpiresAt: formData.accountExpiresAt ? new Date(formData.accountExpiresAt).toISOString() : null,
-        exclusiveApiKeyIds: formData.exclusiveApiKeyIds,
       };
       if (connection.provider === "openai") {
         if (clearOpenaiAdminKey) updates.openaiAdminKey = null;
@@ -251,9 +271,23 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
         updates.providerSpecificData = buildRegionSpecificData();
       }
       
+      if (bindingData) {
+        const initialIds = getConnectionApiKeyIds(bindingData.bindings, connectionId);
+        if (exclusiveApiKeyIds.length !== initialIds.length || exclusiveApiKeyIds.some(id => !initialIds.includes(id))) {
+          updates.exclusiveApiKeyIds = exclusiveApiKeyIds;
+        }
+      }
       await onSave(updates);
     } catch (error) {
       setSaveError(error.message || "保存失败，请重试。");
+      if (!bindingSignal?.aborted) {
+        const data = await fetchAccountApiKeyBindings(bindingSignal).catch(() => null);
+        if (data && !bindingSignal?.aborted) {
+          setBindingData(data);
+          setBindingError("");
+          setExclusiveApiKeyIds(getConnectionApiKeyIds(data.bindings, connectionId));
+        }
+      }
     } finally {
       setSaving(false);
     }
@@ -271,8 +305,11 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           placeholder={isOAuth ? "Account name" : "Production Key"}
         />
         {isOpen && <AccountApiKeyBindingSelect
-          value={formData.exclusiveApiKeyIds}
-          onChange={exclusiveApiKeyIds => setFormData({ ...formData, exclusiveApiKeyIds })}
+          connection={connection}
+          data={bindingData}
+          error={bindingError}
+          value={exclusiveApiKeyIds}
+          onChange={setExclusiveApiKeyIds}
           disabled={saving}
         />}
         <Input label="账号到期时间" type="datetime-local" value={formData.accountExpiresAt}

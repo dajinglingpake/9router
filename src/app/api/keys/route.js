@@ -1,14 +1,39 @@
 import { NextResponse } from "next/server";
-import { createApiKey, getApiKeyByName, getApiKeys } from "@/lib/localDb";
+import { createApiKey, getApiKeyByName, getApiKeys, getProviderConnections } from "@/lib/localDb";
+import { getAccountPlan } from "@/lib/accountPlan";
+import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 
 export const dynamic = "force-dynamic";
 
 // GET /api/keys - List API keys
-export async function GET() {
+export async function GET(request) {
   try {
     const keys = await getApiKeys();
-    return NextResponse.json({ keys });
+    if (!request?.url || new URL(request.url).searchParams.get("includeBindings") !== "true") {
+      return NextResponse.json({ keys });
+    }
+
+    const bindings = Object.create(null);
+    for (const connection of await getProviderConnections()) {
+      const ids = getExclusiveApiKeyIds(connection);
+      if (!ids.length) continue;
+      const plan = getAccountPlan(connection);
+      const email = connection.email?.trim() || null;
+      const name = connection.name?.trim() || email || connection.displayName?.trim() || "未命名账号";
+      const account = {
+        id: connection.id,
+        provider: connection.provider,
+        name,
+        email: email && email !== name ? email : null,
+        isActive: connection.isActive,
+        plan: plan?.type && plan.type !== "unknown" ? plan.label : null,
+      };
+      for (const id of new Set(ids)) {
+        (bindings[id] ??= []).push(account);
+      }
+    }
+    return NextResponse.json({ keys, bindings }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.log("Error fetching keys:", error);
     return NextResponse.json({ error: "Failed to fetch keys" }, { status: 500 });
