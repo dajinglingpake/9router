@@ -43,8 +43,8 @@ function fmtTime(iso) {
 }
 
 function SortIcon({ field, currentSort, currentOrder }) {
-  if (currentSort !== field) return <span className="ml-1 opacity-20">↕</span>;
-  return <span className="ml-1">{currentOrder === "asc" ? "↑" : "↓"}</span>;
+  if (currentSort !== field) return <span className="ml-0.5 shrink-0 text-[10px] opacity-25">↕</span>;
+  return <span className="ml-0.5 shrink-0 text-[10px]">{currentOrder === "asc" ? "↑" : "↓"}</span>;
 }
 
 SortIcon.propTypes = {
@@ -53,6 +53,10 @@ SortIcon.propTypes = {
   currentOrder: PropTypes.string.isRequired,
 };
 
+const CELL = "px-3 py-2.5";
+const FIXED_COL_WIDTHS = { provider: 12, requests: 9, lastUsed: 10 };
+const VALUE_COL_WIDTH = 10;
+
 /**
  * Render 3 token or cost cells based on viewMode
  */
@@ -60,16 +64,16 @@ function ValueCells({ item, viewMode, isSummary = false }) {
   if (viewMode === "tokens") {
     return (
       <>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className={`${CELL} text-right text-text-muted`}>
           {isSummary && item.promptTokens === undefined ? "—" : fmt(item.promptTokens)}
         </td>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className={`${CELL} text-right text-text-muted`}>
           {item.cachedTokens ? fmt(item.cachedTokens) : "—"}
         </td>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className={`${CELL} text-right text-text-muted`}>
           {isSummary && item.completionTokens === undefined ? "—" : fmt(item.completionTokens)}
         </td>
-        <td className="px-6 py-3 text-right font-medium">
+        <td className={`${CELL} text-right font-semibold`}>
           {fmt(item.totalTokens)}
         </td>
       </>
@@ -77,17 +81,19 @@ function ValueCells({ item, viewMode, isSummary = false }) {
   }
   return (
     <>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className={`${CELL} text-right text-text-muted`}>
         {isSummary && item.inputCost === undefined ? "—" : fmtCost(item.inputCost)}
       </td>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className={`${CELL} text-right text-text-muted`}>
         {item.cachedCost ? fmtCost(item.cachedCost) : "—"}
       </td>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className={`${CELL} text-right text-text-muted`}>
         {isSummary && item.outputCost === undefined ? "—" : fmtCost(item.outputCost)}
       </td>
-      <td className="px-6 py-3 text-right font-medium text-warning">
-        {fmtCost(item.totalCost ?? item.cost)}
+      <td className={`${CELL} text-right`}>
+        <span className="text-[13px] font-semibold text-warning">
+          {fmtCost(item.totalCost ?? item.cost)}
+        </span>
       </td>
     </>
   );
@@ -167,10 +173,10 @@ export default function UsageTable({
   const valueColumns = useMemo(() => {
     if (viewMode === "tokens") {
       return [
-        { field: "promptTokens", label: "Input Tokens" },
+        { field: "promptTokens", label: "Input" },
         { field: "cachedTokens", label: "Cached" },
-        { field: "completionTokens", label: "Output Tokens" },
-        { field: "totalTokens", label: "Total Tokens" },
+        { field: "completionTokens", label: "Output" },
+        { field: "totalTokens", label: "Total" },
       ];
     }
     return [
@@ -190,33 +196,63 @@ export default function UsageTable({
 
   const totalColSpan = columns.length + valueColumns.length + 1;
 
+  // Percentage widths keep the table inside its frame at any viewport width.
+  const colWidths = useMemo(() => {
+    const fixedTotal = columns.reduce((sum, col) => sum + (FIXED_COL_WIDTHS[col.field] ?? 0), 0);
+    const flexible = columns.filter((col) => FIXED_COL_WIDTHS[col.field] === undefined);
+    const share = flexible.length ? (100 - fixedTotal - VALUE_COL_WIDTH * valueColumns.length) / flexible.length : 0;
+    return [
+      ...columns.map((col) => FIXED_COL_WIDTHS[col.field] ?? share),
+      ...valueColumns.map(() => VALUE_COL_WIDTH),
+    ];
+  }, [columns, valueColumns]);
+
   return (
     <Card className="overflow-hidden">
-      <div className="p-4 border-b border-border bg-bg-subtle/50">
-        <h3 className="font-semibold">{title}</h3>
-      </div>
+      {title ? (
+        <div className="border-b border-border-subtle bg-surface-2/30 px-4 py-3 backdrop-blur-md">
+          <h3 className="font-semibold">{title}</h3>
+        </div>
+      ) : null}
       <div className="overflow-x-auto">
-        <table className="w-full text-sm text-left">
-          <thead className="bg-bg-subtle/30 text-text-muted uppercase text-xs">
+        <table className="w-full table-fixed text-left text-sm tabular-nums [&_td]:truncate [&_th]:overflow-hidden">
+          <colgroup>
+            {colWidths.map((width, index) => (
+              <col key={index} style={{ width: `${width}%` }} />
+            ))}
+          </colgroup>
+          <thead className="bg-[var(--lg-pane-tint)] text-[11px] uppercase tracking-wide text-text-muted backdrop-blur-md">
             <tr>
               {columns.map((col) => (
                 <th
                   key={col.field}
-                  className={`px-6 py-3 cursor-pointer hover:bg-bg-subtle/50 ${col.align === "right" ? "text-right" : ""}`}
-                  onClick={() => onToggleSort(tableType, col.field)}
+                  aria-sort={sortBy === col.field ? (sortOrder === "asc" ? "ascending" : "descending") : "none"}
+                  className={`whitespace-nowrap border-b border-border-subtle px-3 py-2 font-medium ${col.align === "right" ? "text-right" : ""}`}
                 >
-                  {col.label}{" "}
-                  <SortIcon field={col.field} currentSort={sortBy} currentOrder={sortOrder} />
+                  <button
+                    type="button"
+                    onClick={() => onToggleSort(tableType, col.field)}
+                    className={`inline-flex w-full items-center gap-1 whitespace-nowrap rounded-md px-1 py-0.5 transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06] ${col.align === "right" ? "justify-end" : "justify-start"}`}
+                  >
+                    {col.label}
+                    <SortIcon field={col.field} currentSort={sortBy} currentOrder={sortOrder} />
+                  </button>
                 </th>
               ))}
               {valueColumns.map((col) => (
                 <th
                   key={col.field}
-                  className="px-6 py-3 text-right cursor-pointer hover:bg-bg-subtle/50"
-                  onClick={() => onToggleSort(tableType, col.field)}
+                  aria-sort={sortBy === col.field ? (sortOrder === "asc" ? "ascending" : "descending") : "none"}
+                  className="whitespace-nowrap border-b border-border-subtle px-3 py-2 text-right font-medium"
                 >
-                  {col.label}{" "}
-                  <SortIcon field={col.field} currentSort={sortBy} currentOrder={sortOrder} />
+                  <button
+                    type="button"
+                    onClick={() => onToggleSort(tableType, col.field)}
+                    className="inline-flex w-full items-center justify-end gap-1 whitespace-nowrap rounded-md px-1 py-0.5 transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                  >
+                    {col.label}
+                    <SortIcon field={col.field} currentSort={sortBy} currentOrder={sortOrder} />
+                  </button>
                 </th>
               ))}
               <th
@@ -237,9 +273,17 @@ export default function UsageTable({
                 {/* Group summary row */}
                 <tr
                   className={`group-summary transition-colors ${isExpandable ? "cursor-pointer hover:bg-bg-subtle/50" : "hover:bg-bg-subtle/20"}`}
+                  tabIndex={isExpandable ? 0 : undefined}
+                  aria-expanded={isExpandable ? expanded.has(group.groupKey) : undefined}
                   onClick={isExpandable ? () => toggleGroup(group.groupKey) : undefined}
+                  onKeyDown={isExpandable ? (event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      toggleGroup(group.groupKey);
+                    }
+                  } : undefined}
                 >
-                  <td className="px-6 py-3">
+                  <td className="px-3 py-2.5">
                     <div className="flex items-center gap-2">
                       {isExpandable ? (
                         <span className={`material-symbols-outlined text-[18px] text-text-muted transition-transform ${expanded.has(group.groupKey) ? "rotate-90" : ""}`}>
@@ -273,7 +317,7 @@ export default function UsageTable({
             })}
             {groupedData.length === 0 && (
               <tr>
-                <td colSpan={totalColSpan} className="px-6 py-8 text-center text-text-muted">
+                <td colSpan={totalColSpan} className="px-3 py-8 text-center text-text-muted">
                   {emptyMessage}
                 </td>
               </tr>

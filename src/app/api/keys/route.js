@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { createApiKey, getApiKeyByName, getApiKeys, getProviderConnections } from "@/lib/localDb";
+import { getApiKeyPeriodUsage } from "@/lib/db/index.js";
 import { getAccountPlan } from "@/lib/accountPlan";
 import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
+import { keyLimitStatus, validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
 
 export const dynamic = "force-dynamic";
 
@@ -10,6 +12,10 @@ export const dynamic = "force-dynamic";
 export async function GET(request) {
   try {
     const keys = await getApiKeys();
+    for (const key of keys) {
+      const usage = key.limit ? await getApiKeyPeriodUsage(key.key, key.limit.reset) : null;
+      key.limitStatus = keyLimitStatus(key, usage);
+    }
     if (!request?.url || new URL(request.url).searchParams.get("includeBindings") !== "true") {
       return NextResponse.json({ keys });
     }
@@ -58,6 +64,8 @@ export async function POST(request) {
     if (existing) {
       return NextResponse.json({ error: "Name already has an API key" }, { status: 409 });
     }
+    const limits = validateKeyLimitInput(body);
+    if (!limits.ok) return NextResponse.json({ error: limits.error }, { status: 400 });
 
     // Always get machineId from server
     const rawLimit = body.maxConcurrentRequests;
@@ -66,7 +74,7 @@ export async function POST(request) {
       return NextResponse.json({ error: "maxConcurrentRequests must be an integer between 0 and 1000" }, { status: 400 });
     }
     const machineId = await getConsistentMachineId();
-    const apiKey = await createApiKey(name, machineId, maxConcurrentRequests);
+    const apiKey = await createApiKey(name, machineId, { ...limits.value, maxConcurrentRequests });
 
     return NextResponse.json({
       key: apiKey.key,

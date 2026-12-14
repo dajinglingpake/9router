@@ -36,7 +36,7 @@ describe("Codex account catalog", () => {
   it("uses the account workspace and proxy when reading the live API", async () => {
     const result = await resolveCodexModels(account());
     expect(result.models.map(model => model.id)).toEqual(["gpt-6-luna"]);
-    expect(mocks.fetch).toHaveBeenCalledWith(expect.stringContaining("/backend-api/codex/models?client_version="), expect.objectContaining({
+    expect(mocks.fetch).toHaveBeenCalledWith(expect.stringContaining("/backend-api/codex/models?client_version=0.177.1"), expect.objectContaining({
       headers: expect.objectContaining({ Authorization: "Bearer token-free", "ChatGPT-Account-ID": "workspace-free" }),
     }), expect.objectContaining({ connectionProxyUrl: "http://proxy.test", strictProxy: true }));
     expect(JSON.stringify(result)).not.toContain("token-free");
@@ -63,8 +63,10 @@ describe("Codex account catalog", () => {
 
   it("force refresh replaces an account's previous entitlements", async () => {
     await resolveCodexModels(account());
-    mocks.fetch.mockResolvedValue(response([rawModel("new-model")]));
-    expect((await resolveCodexModels(account(), { forceRefresh: true })).models.map(model => model.id)).toEqual(["new-model"]);
+    mocks.fetch.mockResolvedValue(response([rawModel("gpt-6.3-astra", { display_name: "GPT-6.3 Astra" })]));
+    expect((await resolveCodexModels(account(), { forceRefresh: true })).models).toMatchObject([
+      { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", capabilities: { contextWindow: 272000, maxOutput: 128000 } },
+    ]);
   });
 
   it("keeps the cached models readable while a background refresh is pending", async () => {

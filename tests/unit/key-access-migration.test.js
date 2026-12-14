@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { SCHEMA_VERSION } from "@/lib/db/schema.js";
+import { TABLES, buildCreateTableSql } from "@/lib/db/schema.js";
 
 let tempDir;
 const originalDataDir = process.env.DATA_DIR;
@@ -19,6 +19,8 @@ function writeLegacyDb(dir) {
   db.exec(`CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
   db.exec(`INSERT INTO _meta(key, value) VALUES ('schemaVersion', '1'), ('backupSchemaVersion', '1')`);
   db.exec(`CREATE TABLE apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL)`);
+  db.exec(buildCreateTableSql("kv", TABLES.kv));
+  db.exec(buildCreateTableSql("usageHistory", TABLES.usageHistory));
   const ins = db.prepare(`INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES (?, ?, ?, ?, ?, ?)`);
   ins.run("k1", "sk-legacy-one", "Default Key", "m", 1, "2026-09-01T00:00:00.000Z");
   ins.run("k2", "sk-legacy-two", "paused", "m", 0, "2026-09-02T00:00:00.000Z");
@@ -52,7 +54,7 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     const { db, adapter } = await boot();
 
     const cols = adapter.all(`PRAGMA table_info(apiKeys)`).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["accessRestricted", "accessAllow"]));
+    expect(cols).toEqual(expect.arrayContaining(["accessRestricted", "accessAllow", "note"]));
 
     const keys = await db.getApiKeys();
     expect(keys.map((k) => [k.id, k.name, k.isActive, k.access])).toEqual([
@@ -63,8 +65,16 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     expect((await db.getApiKeyByKey("sk-legacy-one")).access.restricted).toBe(false);
 
     // The schema bump took the pre-change safety backup.
+    const { SCHEMA_VERSION } = await import("@/lib/db/schema.js");
     const backups = fs.readdirSync(path.join(tempDir, "db", "backups"));
     expect(backups.some((d) => d.startsWith(`schema-1-to-${SCHEMA_VERSION}`))).toBe(true);
+  });
+
+  it("seeds GPT-6.3 Astra when opening an existing database", async () => {
+    writeLegacyDb(tempDir);
+    const { db } = await boot();
+    expect((await db.getCombos()).find(combo => combo.name === "gpt-6.3-astra")?.models)
+      .toEqual(["cx/gpt-6.3-astra"]);
   });
 
   it("persists access through update, new keys default to unrestricted", async () => {
@@ -77,7 +87,12 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     await db.updateApiKey("k1", { isActive: false });
     expect((await db.getApiKeyById("k1")).access.restricted).toBe(true);
 
-    const created = await db.createApiKey("fresh", "machine-1");
+    const limit = { type: "tokens", value: 123456, reset: "daily" };
+    const created = await db.createApiKey("fresh", "machine-1", { maxConcurrentRequests: 3, limit });
+    await db.updateApiKey(created.id, { name: "renamed", note: "new note", allowedIps: ["127.0.0.1"] });
+    expect(await db.getApiKeyById(created.id)).toMatchObject({
+      name: "renamed", note: "new note", allowedIps: ["127.0.0.1"], maxConcurrentRequests: 3, limit,
+    });
     expect(created.access).toEqual({ restricted: false, allow: [] });
     expect((await db.getApiKeyById(created.id)).access).toEqual({ restricted: false, allow: [] });
   });

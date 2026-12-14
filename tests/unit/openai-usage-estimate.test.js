@@ -28,8 +28,8 @@ describe("OpenAI monetary usage estimate", () => {
     expect(estimateOpenAIUsage([{ ...row, model: "gpt-6.1-sol-new" }])).toMatchObject({ amount: null, unpricedRequests: 1 });
   });
 
-  it("prices vision input on GPT-6.2 at the model input rate", () => {
-    const result = estimateOpenAIUsage([{ ...row, model: "gpt-6.2-astra-2026-11-12", input_image_tokens: 100 }]);
+  it.each(["gpt-6.2-astra-2026-11-12", "gpt-6.3-astra"])("prices vision input for %s at the model input rate", model => {
+    const result = estimateOpenAIUsage([{ ...row, model, input_image_tokens: 100 }]);
     expect(result.amount).toBeCloseTo(12.28);
     expect(result.unpricedRequests).toBe(0);
   });

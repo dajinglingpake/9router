@@ -16,6 +16,7 @@ import { getAccountOverloadWarnings } from "@/lib/db/repos/accountOverloadWarnin
 import { getApiKeyBinding, bindApiKey, getApiKeyBindingCounts } from "./apiKeyRouting.js";
 import { filterAccountPoolForRequest } from "../services/accountApiKeyAccess.js";
 import { recoverCodexRateLimitLocks } from "../services/codexQuotaRecovery.js";
+import { recoverClaudeRateLimitLocks } from "../services/claudeQuotaRecovery.js";
 
 // Share selection state across route bundles and development reloads.
 const selectionState = globalThis.__ninerouterAccountSelection ||= {
@@ -116,7 +117,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds, model, 
 
     const connections = (await filterAccountPoolForRequest(
       await getProviderConnections({ provider: providerId }), options.request
-    )).filter(c => c.isActive !== false && (c.provider !== "openai" || !!c.apiKey));
+    )).filter(c => c.isActive !== false && (c.provider !== "openai" || !!c.apiKey)
+      && (!options.authType || c.authType === options.authType));
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
 
     // A deleted or replaced connection cannot serve the old sticky session.
@@ -201,10 +203,15 @@ async function selectProviderCredentials(provider, excludeConnectionIds, model, 
     const leastLoaded = preferLeastLoadedAccounts(allocationConnections, getConcurrencySnapshot(), selectionReservations);
     const withoutOverloads = leastLoaded.filter(connection => !overloadWarnings[connection.id]);
     const capacityConnections = withoutOverloads.length ? withoutOverloads : leastLoaded;
-    const recovery = providerId === "codex" && allowRecovery ? {
-      recoverQuotaLocks: () => recoverCodexRateLimitLocks(providerId, modelFor, connections.filter(connection =>
+    const recover = providerId === "codex" ? recoverCodexRateLimitLocks
+      : providerId === "claude" ? recoverClaudeRateLimitLocks : null;
+    const recovery = recover && allowRecovery ? {
+      recoverQuotaLocks: () => recover(providerId, providerId === "codex" ? modelFor : model, connections.filter(connection =>
         !excludeSet.has(connection.id) && (!binding || binding.connectionId === connection.id))),
     } : {};
+    if (availableConnections.length > 0 && (!binding || availableConnections.some(item => item.id === binding.connectionId))) {
+      void recovery.recoverQuotaLocks?.();
+    }
     if (binding && !availableConnections.some((item) => item.id === binding.connectionId)) {
       const bound = connections.find((item) => item.id === binding.connectionId);
       const quota = quotaStates.get(binding.connectionId);

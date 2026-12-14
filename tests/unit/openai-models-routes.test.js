@@ -60,7 +60,10 @@ describe("OpenAI live catalog across routes", () => {
     mocks.models.mockResolvedValue({ models: [], warning: "OpenAI catalog unavailable" });
     const data = await (await readConnection()).json();
     expect(data.warning).toBe("OpenAI catalog unavailable");
-    expect(data.models.some(model => model.id === "gpt-5.5")).toBe(true);
+    expect(data.models).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }),
+      expect.objectContaining({ id: "gpt-5.5" }),
+    ]));
     const [provider] = await getTrialProviders([account], { discoverModels: true });
     expect(provider.warning).toBe("OpenAI catalog unavailable");
   });

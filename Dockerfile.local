@@ -46,7 +46,7 @@ RUN sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends chromium fonts-noto-cjk xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
 COPY --link --from=codex-runtime / /opt/codex/
-RUN test "$(/opt/codex/bin/codex --version)" = "codex-cli 0.169.1"
+RUN test "$(/opt/codex/bin/codex --version)" = "codex-cli 0.177.1"
 ENV CODEX_TRIAL_CLI=/opt/codex/bin/codex \
     CODEX_TRIAL_RUNTIME=/opt/codex \
     ACCOUNT_APPEAL_CHROMIUM=/usr/bin/chromium \

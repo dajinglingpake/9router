@@ -7,6 +7,8 @@ import { getExclusiveApiKeyIds } from "@/shared/utils/accountApiKeyBindings.js";
 import { getSavedCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates.js";
 import { getCodexQuotaDollars } from "@/lib/local/codexQuotaSummary.js";
 
+import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
+
 export { refreshAndUpdateCredentials } from "@/lib/providerUsage";
 
 export async function PATCH(request, { params }) {
@@ -24,8 +26,14 @@ export async function GET(request, { params }) {
     const connection = await getProviderConnectionById(connectionId);
     if (!connection) return Response.json({ error: "Connection not found" }, { status: 404 });
     const force = new URL(request.url).searchParams.get("force") === "1";
-    const usage = await loadConnectionUsage(connection, { force, signal: request.signal });
+    const isRateLimited = Number(connection.errorCode) === 429;
+    const readStartedAt = Date.now();
+    const usage = await loadConnectionUsage(connection, { force: force || isRateLimited, signal: request.signal });
     request.signal.throwIfAborted();
+    if (isRateLimited) {
+      await releaseRateLimitFromUsage(connection.id, usage, readStartedAt)
+        .catch(error => console.warn(`[Usage] ${connection.provider}: failed to release 429 lock: ${error.message}`));
+    }
     void notifyAccountUsage(connection, usage).catch(() => console.warn("[Alerts] Unable to evaluate quota response"));
     if (connection.provider === "codex" && connection.authType === "oauth" && getExclusiveApiKeyIds(connection).length && usage?.quotas) {
       const saved = await getSavedCodexQuotaEstimates();

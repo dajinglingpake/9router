@@ -8,6 +8,10 @@
     "models": ["cx/gpt-6.2-sol"]
   },
   {
+    "name": "gpt-6.3-astra",
+    "models": ["cx/gpt-6.3-astra"]
+  },
+  {
     "name": "gpt-6.2-astra",
     "models": ["cx/gpt-6.2-astra"]
   },

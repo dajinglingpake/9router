@@ -150,7 +150,7 @@ export default function BulkImportCodexModal({ isOpen, onClose, onSuccess }) {
           <div className="flex flex-col gap-2">
             <div
               className={`text-sm font-medium ${
-                result.failed > 0 ? "text-yellow-400" : "text-green-400"
+                result.failed > 0 ? "text-amber-600 dark:text-amber-400" : "text-green-600 dark:text-green-400"
               }`}
             >
               ✓ {result.success} 项成功

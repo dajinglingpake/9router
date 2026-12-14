@@ -165,8 +165,9 @@ describe("OpenAI manual balance", () => {
     const { getOpenAIUsage } = await import("@/lib/openaiUsage.js");
     const { openaiUsage: { balance } } = await getOpenAIUsage(connection);
     expect(balance).toMatchObject({ source: "local", estimate: { requests: 3, unpricedRequests: 1 } });
-    expect(balance.estimate.amount).toBeCloseTo(2.62);
-    expect(balance.remaining).toBeCloseTo(72.01);
+    // Each 500K prompt is billed at the long-context rate, including the dated snapshot.
+    expect(balance.estimate.amount).toBeCloseTo(4.74);
+    expect(balance.remaining).toBeCloseTo(69.89);
   });
 
   it("keeps the calibration when clearing an Admin Key", async () => {

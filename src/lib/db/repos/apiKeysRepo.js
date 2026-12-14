@@ -9,6 +9,16 @@ import {
   parseAllowedIps,
   serializeAllowedIps,
 } from "../../apiKeys/accessPolicy.js";
+import { isKeyExpired, limitPeriodBounds } from "@/shared/utils/keyLimits.js";
+
+function limitFromColumns(row) {
+  if (!row.limitType || !(row.limitValue > 0)) return null;
+  return { type: row.limitType, value: row.limitValue, reset: row.limitReset || "never" };
+}
+
+function limitToColumns(limit) {
+  return limit ? [limit.type, limit.value, limit.reset] : [null, null, null];
+}
 
 const LIMIT_SCOPE = "apiKeyConcurrency";
 
@@ -29,6 +39,7 @@ function rowToKey(row, maxConcurrentRequests = 0) {
     id: row.id,
     key: row.key,
     name: row.name,
+    note: row.note || null,
     machineId: row.machineId,
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
@@ -36,6 +47,8 @@ function rowToKey(row, maxConcurrentRequests = 0) {
     allowedIps: parseAllowedIps(row.allowedIps),
     maxConcurrentRequests: normalizeConcurrencyLimit(maxConcurrentRequests),
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
+    limit: limitFromColumns(row),
+    expiresAt: row.expiresAt || null,
   };
 }
 
@@ -94,7 +107,7 @@ export async function claimApiKeyByName(name, clientIp, requestedAllowedIps = []
       result = { status: "not_found", username: normalizedName };
       return;
     }
-    if (!apiKey.isActive) {
+    if (!apiKey.isActive || isKeyExpired(apiKey)) {
       result = { status: "disabled", apiKey };
       return;
     }
@@ -111,7 +124,8 @@ export async function claimApiKeyByName(name, clientIp, requestedAllowedIps = []
   return result;
 }
 
-export async function createApiKey(name, machineId, maxConcurrentRequests = 0) {
+export async function createApiKey(name, machineId, options = {}) {
+  const limits = typeof options === "number" ? { maxConcurrentRequests: options } : options;
   if (!machineId) throw new Error("machineId is required");
   const normalizedName = normalizeApiKeyName(name);
   if (!normalizedName) throw new Error("name is required");
@@ -132,13 +146,16 @@ export async function createApiKey(name, machineId, maxConcurrentRequests = 0) {
     createdAt: new Date().toISOString(),
     claimedAt: null,
     allowedIps: [],
-    maxConcurrentRequests: normalizeConcurrencyLimit(maxConcurrentRequests),
+    maxConcurrentRequests: normalizeConcurrencyLimit(limits.maxConcurrentRequests),
     access: { ...KEY_ACCESS_UNRESTRICTED, allow: [] },
+    note: null,
+    limit: limits.limit || null,
+    expiresAt: limits.expiresAt || null,
   };
   const cols = keyAccessToColumns(KEY_ACCESS_UNRESTRICTED);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, claimedAt, allowedIps, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, apiKey.claimedAt, serializeAllowedIps(apiKey.allowedIps), cols.accessRestricted, cols.accessAllow]
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, claimedAt, allowedIps, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, apiKey.claimedAt, serializeAllowedIps(apiKey.allowedIps), cols.accessRestricted, cols.accessAllow, apiKey.note, ...limitToColumns(apiKey.limit), apiKey.expiresAt]
   );
   if (apiKey.maxConcurrentRequests > 0) {
     db.run(
@@ -156,11 +173,18 @@ export async function updateApiKey(id, data) {
     const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToKey(row, readConcurrencyLimit(db, id)), ...data };
+    if (data.name !== undefined) {
+      merged.name = normalizeApiKeyName(data.name);
+      if (!merged.name) throw new Error("name is required");
+      if (db.get(`SELECT id FROM apiKeys WHERE lower(name) = lower(?) AND id <> ? LIMIT 1`, [merged.name, id])) {
+        throw new Error("api key name already exists");
+      }
+    }
     const allowedIps = data.allowedIps !== undefined ? parseAllowedIps(data.allowedIps) : merged.allowedIps;
     const cols = keyAccessToColumns(merged.access);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, allowedIps = ?, accessRestricted = ?, accessAllow = ? WHERE id = ?`,
-      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, serializeAllowedIps(allowedIps), cols.accessRestricted, cols.accessAllow, id]
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, allowedIps = ?, accessRestricted = ?, accessAllow = ?, note = ?, limitType = ?, limitValue = ?, limitReset = ?, expiresAt = ? WHERE id = ?`,
+      [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, serializeAllowedIps(allowedIps), cols.accessRestricted, cols.accessAllow, merged.note || null, ...limitToColumns(merged.limit), merged.expiresAt || null, id]
     );
     const maxConcurrentRequests = normalizeConcurrencyLimit(merged.maxConcurrentRequests);
     if (maxConcurrentRequests > 0) {
@@ -191,8 +215,20 @@ export async function validateApiKey(key, clientIp = null) {
   const normalizedKey = typeof key === "string" ? key.trim() : "";
   if (!normalizedKey) return false;
   const db = await getAdapter();
-  const row = db.get(`SELECT isActive, allowedIps FROM apiKeys WHERE key = ?`, [normalizedKey]);
-  if (!row) return false;
+  const row = db.get(`SELECT isActive, allowedIps, expiresAt FROM apiKeys WHERE key = ?`, [normalizedKey]);
+  if (!row || isKeyExpired(row)) return false;
   if (!(row.isActive === 1 || row.isActive === true)) return false;
   return isIpAllowed(row.allowedIps, clientIp);
+}
+
+/** Spend of `key` in its limit's current reset period: { cost, tokens }. */
+export async function getApiKeyPeriodUsage(key, reset, now = new Date()) {
+  const db = await getAdapter();
+  const { start } = limitPeriodBounds(reset, now);
+  const row = db.get(
+    `SELECT COALESCE(SUM(cost), 0) AS cost, COALESCE(SUM(promptTokens + completionTokens), 0) AS tokens
+     FROM usageHistory WHERE apiKey = ?${start ? " AND timestamp >= ?" : ""}`,
+    start ? [key, start.toISOString()] : [key]
+  );
+  return { cost: row?.cost || 0, tokens: row?.tokens || 0 };
 }

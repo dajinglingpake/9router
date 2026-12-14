@@ -13,7 +13,7 @@ export const OPENAI_USAGE_CONFIG = {
   groupBy: ["model", "service_tier", "batch"],
   pricingUrl: "https://developers.openai.com/api/docs/pricing",
   // Verified Standard short-context rates live in MODEL_PRICING.
-  estimatedModels: ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"],
+  estimatedModels: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"],
   tierMultipliers: { default: 1, flex: 0.5, batch: 0.5, priority: 2, fast: 2, ultrafast: 6 },
   ultrafastModels: ["gpt-6-astra", "gpt-6.1-sol"],
   ultrafastPromotion: {
@@ -63,6 +63,7 @@ export default {
     { format: "openai-responses", baseUrl: "https://api.openai.com/v1/responses", thinkingFormat: "openai-responses" },
   ],
   models: [
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
     { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
     { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
     { id: "gpt-5.5", name: "GPT-5.5" },

@@ -23,6 +23,7 @@ import { resolveKiloCatalog } from "@/lib/kiloModels";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { resolveNvidiaModels } from "@/lib/nvidiaModels";
 import { resolveGeminiModels } from "@/lib/geminiModels";
+import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 
@@ -242,8 +243,7 @@ const PROVIDER_MODELS_CONFIG = {
   codex: {
     customResolver: resolveCodexModels,
   },
-  antigravity: {
-    // Live per-account catalog. fetchAvailableModels returns an object map
+  antigravity: {    // Live per-account catalog. fetchAvailableModels returns an object map
     // { models: { "<id>": { displayName, maxTokens, ... } } }.
     // Requires the Hub client fingerprint headers, otherwise Google returns 403.
     url: `${ANTIGRAVITY_IDE_BASE_URL}/v1internal:fetchAvailableModels`,
@@ -316,6 +316,12 @@ const PROVIDER_MODELS_CONFIG = {
         models: getStaticProviderModels("commandcode"),
         warning: "CommandCode returned no live models; falling back to static catalog.",
       };
+    },
+  },
+  minimax: {
+    customResolver: async (conn) => (await resolveMiniMaxModels(conn)) ?? {
+      models: getStaticProviderModels("minimax"),
+      warning: "MiniMax returned no live models; falling back to static catalog.",
     },
   },
   anthropic: {

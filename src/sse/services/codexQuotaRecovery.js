@@ -19,8 +19,8 @@ import { QUOTA_FETCH_TIMEOUT_MS } from "../local/routingPolicy.js";
 import * as log from "../utils/logger.js";
 
 // A genuinely limited account keeps failing requests, so cap the probes at one
-// usage read per connection per minute instead of adding one GET per request.
-const PROBE_TTL_MS = 60_000;
+// usage read per connection every 3 min instead of adding one GET per request.
+const PROBE_TTL_MS = 180_000;
 const probeTimes = new Map();
 
 function buildProxyOptions(config) {

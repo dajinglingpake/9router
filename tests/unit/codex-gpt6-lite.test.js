@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexExecutor } from "../../open-sse/executors/codex.js";
 import { getModelsByProviderId } from "../../open-sse/config/providerModels.js";
 import { getCapabilitiesForModel } from "../../open-sse/providers/capabilities.js";
-import { getPricingForModel } from "../../open-sse/providers/pricing.js";
+import { calculateCostFromTokens, getPricingForModel } from "../../open-sse/providers/pricing.js";
 import { getThinkingLevels } from "../../open-sse/providers/thinkingLevels.js";
 import { CODEX_CLI_VERSION } from "../../open-sse/providers/registry/codex.js";
 import { getModelInfoCore } from "../../open-sse/services/model.js";
@@ -13,7 +13,12 @@ const credentials = { connectionId: "fixture", accessToken: "fixture-token" };
 afterEach(() => vi.restoreAllMocks());
 
 describe("Codex GPT-6 Sol/Luna transport", () => {
-  it.each([["gpt-6.2-sol", 500000], ["gpt-6.2-astra", 272000]])("routes %s through Responses Lite", async (model, contextWindow) => {
+  it.each([
+    ["gpt-6.2-sol", 500000, "gpt-6.2-sol"],
+    ["gpt-6.2-astra", 272000, "gpt-6.2-astra"],
+    ["gpt-6.3-astra", 272000, "gpt-6.3-astra"],
+    ["gpt-6.3-astra[1m]", 872000, "gpt-6.3-astra"],
+  ])("routes %s through Responses Lite", async (model, contextWindow, upstreamModel) => {
     const fetchMock = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockResolvedValue({ ok: true, status: 200, headers: new Map() });
     await new CodexExecutor().execute({
       model, body: { model, input: "hello", reasoning: { effort: "none" } }, stream: true, credentials,
@@ -22,7 +27,9 @@ describe("Codex GPT-6 Sol/Luna transport", () => {
     expect(await getModelInfoCore(model, {})).toEqual({ provider: "codex", model });
     expect(options.headers["x-openai-internal-codex-responses-lite"]).toBe("true");
     expect(options.headers.version).toBe(CODEX_CLI_VERSION);
-    expect(JSON.parse(options.body)).toMatchObject({ model, reasoning: { effort: "low", context: "all_turns" } });
+    expect(options.headers["User-Agent"]).toBe("codex_cli_rs/0.177.1");
+    expect(await getModelInfoCore(`cx/${model}`, {})).toEqual({ provider: "codex", model });
+    expect(JSON.parse(options.body)).toMatchObject({ model: upstreamModel, reasoning: { effort: "low", context: "all_turns" } });
     expect(getThinkingLevels("codex", model)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
     expect(getCapabilitiesForModel("codex", model)).toMatchObject({ contextWindow, maxOutput: 128000 });
   });
@@ -73,6 +80,13 @@ describe("Codex GPT-6 Sol/Luna transport", () => {
     expect(getPricingForModel("codex", "gpt-6-astra")).toMatchObject({ input: 10, cached: 1, cache_creation: 12.5, output: 50 });
     expect(getPricingForModel("codex", "gpt-6-sol")).toMatchObject({ input: 2, cached: 0.2, cache_creation: 2.5, output: 10 });
     expect(getPricingForModel("codex", "gpt-6-luna")).toMatchObject({ input: 0.1, cached: 0.01, cache_creation: 0.125, output: 0.5 });
+  });
+
+  it.each(["gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.3-astra[1m]"])("applies the long-context billing threshold to %s", (model) => {
+    const pricing = getPricingForModel("codex", model);
+    const tokens = { prompt_tokens: 272000, cached_tokens: 10000, cache_creation_input_tokens: 10000, completion_tokens: 1000 };
+    expect(calculateCostFromTokens(tokens, pricing)).toBeCloseTo(2.16);
+    expect(calculateCostFromTokens({ ...tokens, prompt_tokens: 272001 }, pricing)).toBeCloseTo(4.300016);
   });
 
   it("keeps a native Responses Lite request intact", () => {
