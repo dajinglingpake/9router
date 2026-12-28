@@ -3,9 +3,8 @@ import "open-sse/index.js";
 
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { consumeCodexRateLimitResetCredit, getCodexRateLimitResetCredits } from "open-sse/services/usage.js";
-import { buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { invalidateCodexQuotaSnapshot } from "@/sse/local/quotaRouting.js";
+import { CODEX_QUOTA_LOCK_PREFIX, invalidateCodexQuotaSnapshot } from "@/sse/local/quotaRouting.js";
 import { refreshAndUpdateCredentials } from "../route.js";
 
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -50,11 +49,14 @@ function getResponseForConsumeResult(result, redeemRequestId) {
 }
 
 async function clearLocalRateLimitLocks(connection) {
-  // A consumed reset credit frees every Codex window. The stored model locks
-  // still carry the old resets_at and would keep rejecting requests until then.
+  // Reset credits free quota windows, not concurrent route cooldowns.
+  const keys = Object.keys(connection).filter(key => key.startsWith(CODEX_QUOTA_LOCK_PREFIX) && connection[key]);
   await updateProviderConnection(connection.id, {
     testStatus: "active",
-    ...buildClearModelLocksUpdate(connection),
+    ...Object.fromEntries(keys.map(key => [key, null])),
+  }, {
+    resetHealthState: false,
+    expectedModelLocks: Object.fromEntries(keys.map(key => [key, connection[key]])),
   });
   invalidateCodexQuotaSnapshot(connection.id);
 }

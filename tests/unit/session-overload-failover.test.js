@@ -457,13 +457,107 @@ describe("stable account bindings during overload", () => {
     expect((await db.getProviderConnectionById(a.id)).errorCode).toBe(503);
   });
 
+  it("keeps a route 429 until Retry-After even when quota is available", async () => {
+    const a = await account("a");
+    await sessions.bindSession(sessionKey(), "codex", a.id);
+    const { parseUpstreamError } = await import("open-sse/utils/error.js");
+    const error = '{"error":{"code":"route_rate_limit_exceeded","message":"Rate limit exceeded"}}';
+    const response = new Response(error, { status: 429, headers: { "Retry-After": "20" } });
+    const { resetsAtMs: reset } = await parseUpstreamError(response.clone());
+    liveCodexUsage.mockResolvedValue({ limitReached: false });
+    upstream.mockResolvedValueOnce({
+      success: false, status: 429, error, resetsAtMs: reset, response,
+    }).mockResolvedValue(success());
+
+    expect((await send()).status).toBe(429);
+    const blocked = await send();
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(liveCodexUsage).not.toHaveBeenCalled();
+    expect(upstream).toHaveBeenCalledOnce();
+    const saved = await db.getProviderConnectionById(a.id);
+    expect(saved).toMatchObject({ errorCode: 429, lastError: error });
+    expect(Date.parse(saved[`modelLock_${MODEL}`])).toBeGreaterThanOrEqual(reset);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const until = Date.parse(saved[`modelLock_${MODEL}`]);
+      vi.setSystemTime(until - 1);
+      expect((await send()).status).toBe(429);
+      vi.setSystemTime(until);
+      expect(await (await send()).json()).toEqual({ ok: true });
+      expect(upstream).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not let a late success erase a concurrent Codex 429", async () => {
+    const a = await account("a", 2);
+    const { markAccountUnavailable } = await import("@/sse/local/accountHealth.js");
+    const reset = Date.now() + 20_000;
+    upstream.mockImplementationOnce(async ({ onRequestSuccess }) => {
+      await markAccountUnavailable(a.id, 429, "Rate limit exceeded", "codex", MODEL, reset);
+      await onRequestSuccess();
+      return success();
+    });
+    expect(await (await send()).json()).toEqual({ ok: true });
+    const saved = await db.getProviderConnectionById(a.id);
+    expect(saved.errorCode).toBe(429);
+    expect(Date.parse(saved[`modelLock_${MODEL}`])).toBeGreaterThanOrEqual(reset);
+  });
+
+  it("keeps the longest Codex Retry-After across concurrent responses and both selectors", async () => {
+    const a = await account("a");
+    const shared = await import("@/sse/services/auth.js");
+    const reset = Date.now() + 3_600_000;
+    await shared.markAccountUnavailable(a.id, 429, "route_rate_limit_exceeded: quota exceeded", "codex", MODEL, reset);
+    await shared.markAccountUnavailable(a.id, 429, "Rate limit exceeded", "codex", MODEL, Date.now() + 5_000);
+    await shared.clearAccountError(a.id, a, MODEL);
+
+    for (const selector of [shared, selection]) {
+      const result = await selector.getProviderCredentials("codex", null, MODEL);
+      expect(result).toMatchObject({ allRateLimited: true, lastErrorCode: 429 });
+      expect(Date.parse(result.retryAfter)).toBeGreaterThanOrEqual(reset);
+    }
+    expect(liveCodexUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a successful Codex credential test as a cooldown reset", async () => {
+    const a = await account("a");
+    const until = new Date(Date.now() + 20_000).toISOString();
+    const lock = { errorCode: 429, [`modelLock_${MODEL}`]: until };
+    await db.updateProviderConnection(a.id, lock);
+    const { testSingleConnection } = await import("@/app/api/providers/[id]/test/testUtils.js");
+    const probe = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("bad request", { status: 400 }));
+    try {
+      expect((await testSingleConnection(a.id)).valid).toBe(true);
+      expect(await db.getProviderConnectionById(a.id)).toMatchObject(lock);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it("releases a recovered quota window without dropping a simultaneous model throttle", async () => {
+    const a = await account("a");
+    const shared = await import("@/sse/services/auth.js");
+    await shared.markAccountUnavailable(a.id, 429, "Rate limit exceeded", "codex", MODEL, Date.now() + 20_000);
+    await shared.markAccountUnavailable(a.id, 429, "usage_limit_reached", "codex", MODEL, Date.now() + 60_000);
+    liveCodexUsage.mockResolvedValue({ limitReached: false });
+    const result = await selection.getProviderCredentials("codex", null, MODEL);
+    expect(result).toMatchObject({ allRateLimited: true, lastErrorCode: 429 });
+    const saved = await db.getProviderConnectionById(a.id);
+    expect(saved["modelLock_codex-quota-normal"]).toBeNull();
+    expect(Date.parse(saved[`modelLock_${MODEL}`])).toBeGreaterThan(Date.now());
+    expect(liveCodexUsage).toHaveBeenCalledOnce();
+  });
+
   it("reopens the same bound account after a quota reset outside 9router", async () => {
     const a = await account("a");
     await account("b");
     await sessions.bindSession(sessionKey(), "codex", a.id);
-    await db.updateProviderConnection(a.id, {
-      errorCode: 429, "modelLock_codex-quota-normal": "2099-01-01T00:00:00Z",
-    });
+    const { markAccountUnavailable } = await import("@/sse/local/accountHealth.js");
+    await markAccountUnavailable(a.id, 429, "usage_limit_reached", "codex", MODEL, Date.now() + 60_000);
     liveCodexUsage.mockResolvedValue({ limitReached: false });
     upstream.mockResolvedValueOnce(success());
 

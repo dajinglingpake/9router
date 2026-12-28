@@ -102,12 +102,24 @@ describe("releaseRateLimitFromUsage", () => {
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("acc-1", { "modelLock_glm-5": null, ...CLEARED_STATUS }, expect.objectContaining({ matches: expect.any(Function) }));
   });
 
-  it("uses limitReached for Codex", async () => {
-    const codex = limited({ provider: "codex", "modelLock_gpt-5.5": at(MIN), "modelLock_glm-5": undefined });
+  it("keeps ordinary Codex rate limits during a dashboard usage refresh", async () => {
+    mocks.getProviderConnectionById.mockResolvedValue(limited({
+      provider: "codex", lastError: "route_rate_limit_exceeded", "modelLock_gpt-5.5": at(MIN), "modelLock_glm-5": undefined,
+    }));
+    expect(await releaseRateLimitFromUsage("acc-1", { ...percentQuota(90), limitReached: false }, READ_STARTED)).toBe(false);
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
+  it("releases only the recovered Codex quota family alongside a route lock", async () => {
+    const codex = limited({
+      provider: "codex", "modelLock_gpt-5.5": at(MIN), "modelLock_glm-5": undefined,
+      "modelLock_codex-quota-normal": at(MIN), "modelLock_codex-quota-spark": at(MIN),
+    });
     mocks.getProviderConnectionById.mockResolvedValue(codex);
     // review window exhausted, normal limit free
     const usage = { limitReached: false, quotas: { review_weekly: { used: 100, total: 100 } } };
     expect(await releaseRateLimitFromUsage("acc-1", usage, READ_STARTED)).toBe(true);
+    expect(mocks.updateProviderConnection.mock.calls[0][1]).toEqual({ "modelLock_codex-quota-normal": null });
     mocks.updateProviderConnection.mockClear();
     expect(await releaseRateLimitFromUsage("acc-1", { ...usage, limitReached: true }, READ_STARTED)).toBe(false);
   });

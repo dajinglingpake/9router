@@ -294,6 +294,13 @@ export async function updateProviderConnection(id, data, { resetHealthState = tr
     const existing = rowToConn(row);
     if (matches && !matches(existing)) { result = null; return; }
     const patch = { ...data };
+    // Concurrent Codex responses can arrive out of order. Compare deadlines
+    // against the current row in the transaction, not the selection snapshot.
+    if (existing.provider === "codex" && patch.errorCode === 429) {
+      for (const key of Object.keys(patch)) {
+        if (key.startsWith(MODEL_LOCK_PREFIX) && Date.parse(existing[key]) > Date.parse(patch[key])) delete patch[key];
+      }
+    }
     if (patch.errorCode === 503) {
       recordAccountOverloadWarning(db, id, patch.lastErrorAt || new Date().toISOString());
     } else if (existing.errorCode === 503 && existing.lastErrorAt && !db.get(`SELECT key FROM kv WHERE scope = 'accountOverloadHistory' AND key = ?`, [id])) {

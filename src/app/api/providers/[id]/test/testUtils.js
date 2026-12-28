@@ -1093,7 +1093,12 @@ export async function testSingleConnection(id) {
     }
   }
 
-  await updateProviderConnection(id, updateData);
+  // A Codex auth probe accepts HTTP 400. It says nothing about a live 429.
+  if (connection.provider === "codex") {
+    await updateProviderConnection(id, updateData, { resetHealthState: false });
+  } else {
+    await updateProviderConnection(id, updateData);
+  }
 
   return { valid: result.valid, error: result.error, refreshed: !!result.refreshed, latencyMs, testedAt: new Date().toISOString() };
 }

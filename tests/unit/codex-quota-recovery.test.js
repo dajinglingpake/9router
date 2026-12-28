@@ -41,6 +41,7 @@ vi.mock("open-sse/services/usage.js", () => ({
 }));
 
 const MODEL = "gpt-6.2-sol";
+const QUOTA_LOCK = "modelLock_codex-quota-normal";
 const LOCK_UNTIL = "2099-01-01T00:00:00.000Z";
 
 function lockedConnection(overrides = {}) {
@@ -55,7 +56,7 @@ function lockedConnection(overrides = {}) {
     lastError: "[429]: The usage limit has been reached",
     lastErrorAt: "2026-11-30T12:07:11.717Z",
     providerSpecificData: {},
-    [`modelLock_${MODEL}`]: LOCK_UNTIL,
+    [QUOTA_LOCK]: LOCK_UNTIL,
     ...overrides,
   };
 }
@@ -66,7 +67,7 @@ function clearedConnection(connection) {
     testStatus: "active",
     errorCode: null,
     lastError: null,
-    [`modelLock_${MODEL}`]: null,
+    [QUOTA_LOCK]: null,
   };
 }
 
@@ -80,8 +81,21 @@ beforeEach(() => {
 });
 
 describe("Codex usage lock recovery", () => {
+  it.each(["route_rate_limit_exceeded", "Rate limit exceeded", null])("skips non-quota 429 locks (%s)", async lastError => {
+    const locked = lockedConnection({ [QUOTA_LOCK]: null, [`modelLock_${MODEL}`]: LOCK_UNTIL, lastError });
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    expect(await recoverCodexRateLimitLocks("codex", MODEL, [locked])).toBe(false);
+    expect(mocks.getCodexUsage).not.toHaveBeenCalled();
+    expect(mocks.refreshAndUpdateCredentials).not.toHaveBeenCalled();
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
   it("clears a stale lock when upstream reports the limit is gone", async () => {
-    const locked = lockedConnection({ providerSpecificData: { workspaceId: "workspace-1" } });
+    const locked = lockedConnection({
+      providerSpecificData: { workspaceId: "workspace-1" },
+      [`modelLock_${MODEL}`]: LOCK_UNTIL,
+      "modelLock_codex-quota-spark": LOCK_UNTIL,
+    });
     mocks.getProviderConnections.mockResolvedValue([locked]);
     mocks.resolveConnectionProxyConfig.mockResolvedValue({ connectionProxyEnabled: true, connectionProxyUrl: "http://proxy.invalid" });
     mocks.getCodexUsage.mockResolvedValue({ limitReached: false, quotas: { session: { used: 10 } } });
@@ -94,8 +108,9 @@ describe("Codex usage lock recovery", () => {
     }), locked.providerSpecificData);
     expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
       testStatus: "active",
-      [`modelLock_${MODEL}`]: null,
-    }), expect.objectContaining({ resetHealthState: false, expectedModelLocks: { [`modelLock_${MODEL}`]: LOCK_UNTIL } }));
+      [QUOTA_LOCK]: null,
+    }), expect.objectContaining({ resetHealthState: false, expectedModelLocks: { [QUOTA_LOCK]: LOCK_UNTIL } }));
+    expect(mocks.updateProviderConnection.mock.calls[0][1]).not.toHaveProperty(`modelLock_${MODEL}`);
   });
 
   it("keeps the lock while upstream still reports the limit", async () => {

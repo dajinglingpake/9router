@@ -1,7 +1,7 @@
 /**
- * Recover Codex model locks invalidated by a usage reset outside 9router.
+ * Recover Codex quota locks invalidated by a usage reset outside 9router.
  *
- * A Codex usage_limit_reached response carries resets_at, and the local model
+ * A Codex usage_limit_reached response carries resets_at, and the local quota
  * lock keeps that deadline. A reset credit consumed in the Codex app (or any
  * other out-of-band reset) frees the upstream window immediately, but the lock
  * would keep rejecting requests until the old deadline. Before reporting every
@@ -11,10 +11,9 @@
 
 import { getProviderConnections, updateProviderConnection } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { isModelLockActive, buildClearModelLocksUpdate, MODEL_LOCK_PREFIX } from "open-sse/services/accountFallback.js";
 import { getCodexUsage } from "open-sse/services/usage.js";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
-import { invalidateCodexQuotaSnapshot, quotaFamily, quotaLockKey } from "../local/quotaRouting.js";
+import { invalidateCodexQuotaSnapshot, isCodexQuotaLockReleased, quotaLockKey } from "../local/quotaRouting.js";
 import { QUOTA_FETCH_TIMEOUT_MS } from "../local/routingPolicy.js";
 import * as log from "../utils/logger.js";
 
@@ -34,7 +33,7 @@ function buildProxyOptions(config) {
   };
 }
 
-async function probeConnection(conn, model) {
+async function probeConnection(conn, key) {
   let connection = conn;
   try {
     const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
@@ -49,22 +48,16 @@ async function probeConnection(conn, model) {
     if (!connection.accessToken) return false;
 
     const usage = await getCodexUsage(connection.accessToken, proxyOptions, connection.providerSpecificData);
-    const limitReached = family => family === "normal" ? usage?.limitReached : usage?.[`${family}LimitReached`];
-    // A non-OK usage response carries a message, not limitReached. Treat any
-    // answer other than an explicit "not limited" as a reason to keep the lock.
-    if (limitReached(quotaFamily(model)) !== false) return false;
-
-    const clearLocks = buildClearModelLocksUpdate(conn);
-    const expectedModelLocks = {};
-    for (const key of Object.keys(clearLocks)) {
-      const name = key.slice(MODEL_LOCK_PREFIX.length);
-      const family = name.startsWith("codex-quota-") ? name.slice("codex-quota-".length) : quotaFamily(name);
-      if (limitReached(family) === false) expectedModelLocks[key] = conn[key];
-      else delete clearLocks[key];
-    }
-    const saved = await updateProviderConnection(connection.id, { testStatus: "active", ...clearLocks }, {
+    if (!isCodexQuotaLockReleased(key, usage)) return false;
+    // Probes are throttled per connection. Recover every quota family confirmed
+    // by this read without touching ordinary model or account cooldowns.
+    const keys = Object.keys(conn).filter(k => conn[k] && isCodexQuotaLockReleased(k, usage));
+    const saved = await updateProviderConnection(connection.id, {
+      testStatus: "active",
+      ...Object.fromEntries(keys.map(k => [k, null])),
+    }, {
       resetHealthState: false,
-      expectedModelLocks,
+      expectedModelLocks: Object.fromEntries(keys.map(k => [k, conn[k]])),
       matches: current => current.accessToken === connection.accessToken && current.lastErrorAt === conn.lastErrorAt
         && Number(current.errorCode) === 429,
     });
@@ -98,12 +91,12 @@ export async function recoverCodexRateLimitLocks(providerId, model, candidates) 
     let recovered = false;
     for (const conn of connections) {
       const requestedModel = typeof model === "function" ? model(conn) : model;
-      if (Number(conn.errorCode) !== 429 || (!isModelLockActive(conn, requestedModel)
-        && !(Date.parse(conn[quotaLockKey(requestedModel)]) > now))) continue;
+      const key = quotaLockKey(requestedModel);
+      if (Number(conn.errorCode) !== 429 || !(Date.parse(conn[key]) > now)) continue;
       if (now - (probeTimes.get(conn.id) || 0) < PROBE_TTL_MS) continue;
       // Claim the slot before awaiting so concurrent requests share one probe.
       probeTimes.set(conn.id, now);
-      if (await probeConnection(conn, requestedModel)) recovered = true;
+      if (await probeConnection(conn, key)) recovered = true;
     }
     return recovered;
   } catch (error) {

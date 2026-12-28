@@ -56,9 +56,9 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
-    // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
+    // Explicit Codex Retry-After deadlines must not be shortened by the generic cap.
     const providerId = resolveProviderId(provider);
-    cooldownMs = providerId === "antigravity" || providerId === "claude"
+    cooldownMs = providerId === "antigravity" || providerId === "claude" || (providerId === "codex" && status === 429)
       ? resetsAtMs - Date.now()
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
@@ -103,7 +103,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
 
 /**
  * Clear account error status on successful request.
- * - Clears modelLock_${model} (the model that just succeeded)
+ * - Keeps active Codex locks, including a concurrent throttle of this model
  * - Clears expired locks, including the account-wide overload lock
  * - Preserves newer account cooldowns started by other in-flight requests
  * - Resets error state only if no active locks remain
@@ -121,9 +121,9 @@ export async function clearAccountError(connectionId, currentConnection, model =
 
   if (!conn.testStatus && !conn.lastError && allLockKeys.length === 0) return;
 
-  // Keys to clear: current model's lock + all expired locks
   const keysToClear = allLockKeys.filter(k => {
-    if (model && k === `modelLock_${model}`) return true; // succeeded model
+    // A parallel Codex request may have been admitted before this cooldown.
+    if (conn.provider !== "codex" && model && k === `modelLock_${model}`) return true;
     const expiry = conn[k];
     return expiry && new Date(expiry).getTime() <= now;   // expired
   });
@@ -137,6 +137,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
     return expiry && new Date(expiry).getTime() > now;
   });
 
+  if (remainingActiveLocks.length && !keysToClear.length) return;
   const clearObj = Object.fromEntries(keysToClear.map(k => [k, null]));
 
   // Only reset error state if no active locks remain

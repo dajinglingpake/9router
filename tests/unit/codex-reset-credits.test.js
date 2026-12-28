@@ -210,7 +210,7 @@ describe("Codex reset credits", () => {
     expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
   });
 
-  it("POST clears the local model locks after a successful reset", async () => {
+  it("POST clears quota locks without overriding a route cooldown after a successful reset", async () => {
     mocks.getProviderConnectionById.mockResolvedValue({
       id: "conn_1",
       provider: "codex",
@@ -219,7 +219,8 @@ describe("Codex reset credits", () => {
       providerSpecificData: {},
       testStatus: "unavailable",
       errorCode: 429,
-      modelLock_gpt_6_2_sol: "2026-11-30T15:55:21.000Z",
+      "modelLock_codex-quota-normal": "2099-01-01T00:00:00.000Z",
+      "modelLock_gpt-6.2-sol": "2099-01-01T00:00:00.000Z",
     });
     mocks.consumeCodexRateLimitResetCredit.mockResolvedValue({
       ok: true,
@@ -235,9 +236,12 @@ describe("Codex reset credits", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ code: "reset", reset: true, windows_reset: 1 });
-    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("conn_1", expect.objectContaining({
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("conn_1", {
       testStatus: "active",
-      modelLock_gpt_6_2_sol: null,
-    }));
+      "modelLock_codex-quota-normal": null,
+    }, {
+      resetHealthState: false,
+      expectedModelLocks: { "modelLock_codex-quota-normal": "2099-01-01T00:00:00.000Z" },
+    });
   });
 });

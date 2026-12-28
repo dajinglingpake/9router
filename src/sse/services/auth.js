@@ -7,7 +7,8 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
-import { invalidateCodexQuotaSnapshot, quotaFamily } from "../local/quotaRouting.js";
+import { invalidateCodexQuotaSnapshot, isCodexQuotaLockReleased, quotaLockKey } from "../local/quotaRouting.js";
+import { markAccountUnavailable as markCodexUnavailable, clearAccountError as clearCodexError } from "../local/accountHealth.js";
 import * as log from "../utils/logger.js";
 import { filterAccountPoolForRequest } from "./accountApiKeyAccess.js";
 
@@ -45,7 +46,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   if (!recoverRateLimitLocks) return credentials;
 
   // A Codex usage limit can be reset outside 9router (for example a reset
-  // credit consumed in the Codex app). The model lock only stores the old
+  // credit consumed in the Codex app). The quota lock only stores the old
   // resets_at, so ask the live usage endpoint before reporting the account as
   // still limited, then select again with the recovered connections.
   const connections = await filterAccountPoolForRequest(await getProviderConnections({ provider: providerId }), options.request);
@@ -124,9 +125,11 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       getAzureDeploymentPool(conn.providerSpecificData).includes(model));
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
+    const quotaKey = providerId === "codex" ? quotaLockKey(model) : null;
+    const isLocked = c => isModelLockActive(c, model) || (quotaKey && Date.parse(c[quotaKey]) > Date.now());
     const availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model)) return false;
+      if (isLocked(c)) return false;
       if (isAzureDeployment) {
         const data = c.providerSpecificData;
         if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
@@ -150,7 +153,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
-      const locked = isModelLockActive(c, model);
+      const locked = isLocked(c);
       if (excluded || locked) {
         const lockUntil = getEarliestModelLockUntil(c);
         log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
@@ -159,7 +162,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     if (availableConnections.length === 0) {
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
+      const lockedConns = connections.filter(isLocked);
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       if (isAntigravity && model && antigravityQuotaCache) {
         connections.forEach((c) => {
@@ -285,7 +288,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
 /**
  * Mark account+model as unavailable — locks modelLock_${model} in DB.
- * All errors (429, 401, 5xx, etc.) lock per model, not per account.
+ * Codex quota exhaustion applies to the corresponding quota family.
  * @param {string} connectionId
  * @param {number} status - HTTP status code from upstream
  * @param {string} errorText
@@ -295,6 +298,11 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
  */
 export async function markAccountUnavailable(connectionId, status, errorText, provider = null, model = null, resetsAtMs = null) {
   if (!connectionId || connectionId === "noauth") return { shouldFallback: false, cooldownMs: 0 };
+  // Keep the same distinction between Codex quota windows and model throttles
+  // on endpoints that use the shared account selector.
+  if (status === 429 && resolveProviderId(provider) === "codex") {
+    return markCodexUnavailable(connectionId, status, errorText, "codex", model, resetsAtMs);
+  }
   const connections = await getProviderConnections({ provider });
   const conn = connections.find(c => c.id === connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
@@ -357,6 +365,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
 export async function clearAccountError(connectionId, currentConnection, model = null) {
   if (!connectionId || connectionId === "noauth") return;
   const conn = currentConnection._connection || currentConnection;
+  if (conn.provider === "codex") return clearCodexError(connectionId, currentConnection, model);
   const now = Date.now();
   const allLockKeys = Object.keys(conn).filter(k => k.startsWith("modelLock_"));
 
@@ -415,9 +424,7 @@ function hasQuotaCapacity(quotas) {
 /** Whether a usage read proves the upstream limit behind this lock key is free again. */
 function isLockReleasedByUsage(provider, usage, lockKey) {
   if (provider === "codex") {
-    const model = lockKey.slice(MODEL_LOCK_PREFIX.length);
-    const family = model.startsWith("codex-quota-") ? model.slice("codex-quota-".length) : quotaFamily(model);
-    return (family === "normal" ? usage.limitReached : usage[`${family}LimitReached`]) === false;
+    return isCodexQuotaLockReleased(lockKey, usage);
   }
   if (provider === "claude") {
     const model = lockKey === MODEL_LOCK_ALL ? null : lockKey.slice(MODEL_LOCK_PREFIX.length);
@@ -450,7 +457,8 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
     if (released.length === 0) return false;
   } else {
     // Locks already expired but the 429 status stayed: clear it only when usage proves capacity.
-    if (!isLockReleasedByUsage(conn.provider, usage, MODEL_LOCK_ALL)) return false;
+    const statusKey = conn.provider === "codex" ? quotaLockKey(null) : MODEL_LOCK_ALL;
+    if (!isLockReleasedByUsage(conn.provider, usage, statusKey)) return false;
     released = [];
   }
 

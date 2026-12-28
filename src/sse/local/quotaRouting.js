@@ -12,8 +12,18 @@ export function quotaFamily(model) {
     || (String(model).includes("spark") ? "spark" : "normal");
 }
 
+export const CODEX_QUOTA_LOCK_PREFIX = "modelLock_codex-quota-";
+
 export function quotaLockKey(model) {
-  return `modelLock_codex-quota-${quotaFamily(model)}`;
+  return CODEX_QUOTA_LOCK_PREFIX + quotaFamily(model);
+}
+
+// A usage snapshot describes quota windows only. Model and account cooldowns
+// can coexist with these locks, even when the last error was quota exhaustion.
+export function isCodexQuotaLockReleased(key, usage) {
+  if (!key.startsWith(CODEX_QUOTA_LOCK_PREFIX)) return false;
+  const family = key.slice(CODEX_QUOTA_LOCK_PREFIX.length);
+  return (family === "normal" ? usage?.limitReached : usage?.[`${family}LimitReached`]) === false;
 }
 
 export function invalidateCodexQuotaSnapshot(connectionId) {
@@ -109,6 +119,7 @@ export function resolveQuotaRoutingModel(connection, model, usage, policy, conte
 export function isCodexQuotaError(provider, status, error) {
   if (provider !== "codex" || ![402, 403, 429].includes(Number(status))) return false;
   const text = typeof error === "string" ? error : JSON.stringify(error || {});
+  if (/\broute_rate_limit_exceeded\b/i.test(text)) return false;
   // The upstream parser may retain only error.message, so recognize Codex's
   // quota wording as well as the structured error code. Ordinary rate-limit
   // messages (and Retry-After headers alone) do not establish exhaustion.
