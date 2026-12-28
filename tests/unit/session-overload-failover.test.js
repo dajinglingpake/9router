@@ -117,8 +117,11 @@ describe("risk protection in the Codex dispatch path", () => {
     const blocked = await send("one", "192.0.2.2");
     expect(blocked.status).toBe(429);
     expect(blocked.headers.get("x-9router-error-source")).toBe("router");
-    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect((await blocked.json()).error.message).toContain("来源 IP");
+    expect(blocked.headers.get("x-9router-risk-rule")).toBe("multiIp");
+    expect(blocked.headers.get("retry-after")).toBe("60");
+    expect((await blocked.json()).error.message.split("\n")[0]).toBe(
+      "检测到当前共享账号同时在过多设备上使用，为避免触发上游风控，已临时暂停当前新增设备的请求（约 1 分钟后自动恢复）。请稍后再试。"
+    );
     expect(upstream).toHaveBeenCalledOnce();
     expect(modelCalls()).toBe(1);
     expect(getRiskGuards().map(guard => guard.rule)).toEqual(["multiIp"]);
@@ -129,6 +132,32 @@ describe("risk protection in the Codex dispatch path", () => {
     expect((await send("one", "192.0.2.2")).status).toBe(200);
     expect(modelCalls()).toBe(2);
     expect((await db.getProviderConnectionById(a.id)).maxConcurrency).toBe(1);
+  });
+
+  it("shows the Key-specific device guidance and keeps Retry-After in seconds across the minute boundary", async () => {
+    await account("key-risk");
+    await db.updateSettings({ accountRisk: {
+      multiIp: { mode: "protect", scope: "apiKey", threshold: 2, durationMinutes: 2 },
+    } });
+    upstream.mockResolvedValue(success());
+    await send("one", "192.0.2.1");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const expiresAt = Date.now() + 120000;
+      for (const [seconds, waitText] of [[120, "2 分钟"], [61, "2 分钟"], [60, "1 分钟"], [59, "59 秒"], [1, "1 秒"]]) {
+        vi.setSystemTime(expiresAt - seconds * 1000);
+        const blocked = await send("one", "192.0.2.2");
+        expect(blocked.status).toBe(429);
+        expect(blocked.headers.get("x-9router-error-source")).toBe("router");
+        expect(blocked.headers.get("x-9router-risk-rule")).toBe("multiIp");
+        expect(blocked.headers.get("retry-after")).toBe(String(seconds));
+        expect((await blocked.json()).error.message).toBe(
+          `检测到你的 API Key 同时在多台设备上使用，为避免触发上游风控，已临时暂停当前新增设备的请求（约 ${waitText}后自动恢复）。请先在原设备继续使用，避免同一 Key 多机同时运行。\n提示：请求频率受限。 请在 ${seconds} 秒后重试。`
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("protects a session that is reassigned after account removal without blocking other sessions", async () => {
@@ -142,6 +171,11 @@ describe("risk protection in the Codex dispatch path", () => {
     const blocked = await send("session-a");
     expect(blocked.status).toBe(429);
     expect(blocked.headers.get("x-9router-risk-rule")).toBe("drift");
+    expect(blocked.headers.get("x-9router-error-source")).toBe("router");
+    expect(blocked.headers.get("retry-after")).toBe("600");
+    expect((await blocked.json()).error.message.split("\n")[0]).toBe(
+      "当前对话对应的账号已变更，为避免同一对话跨账号续聊触发风控，本次请求已暂停（约 10 分钟后自动恢复）。请直接新开一个对话继续使用即可。"
+    );
     expect((await send("session-b")).status).toBe(200);
     expect(upstream).toHaveBeenCalledTimes(2);
     expect(getRiskGuards()[0].session).toBe(sessionKey("session-a").slice(0, 12));

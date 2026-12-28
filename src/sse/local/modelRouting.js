@@ -161,8 +161,16 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
     });
     if (risk?.blocked) {
       const seconds = Math.max(1, Math.ceil((risk.blocked.expiresAt - Date.now()) / 1000));
-      const reason = risk.blocked.rule === "multiIp" ? "来源 IP 数量达到限制" : "当前会话正在使用其他 Codex 账号";
-      return rejectChatRequest(429, `${reason}，已临时拦截冲突请求。`, clientRawRequest, "router",
+      const waitText = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
+      let message;
+      if (risk.blocked.rule === "multiIp") {
+        message = risk.blocked.scope === "apiKey"
+          ? `检测到你的 API Key 同时在多台设备上使用，为避免触发上游风控，已临时暂停当前新增设备的请求（约 ${waitText}后自动恢复）。请先在原设备继续使用，避免同一 Key 多机同时运行。`
+          : `检测到当前共享账号同时在过多设备上使用，为避免触发上游风控，已临时暂停当前新增设备的请求（约 ${waitText}后自动恢复）。请稍后再试。`;
+      } else {
+        message = `当前对话对应的账号已变更，为避免同一对话跨账号续聊触发风控，本次请求已暂停（约 ${waitText}后自动恢复）。请直接新开一个对话继续使用即可。`;
+      }
+      return rejectChatRequest(429, message, clientRawRequest, "router",
         { "Retry-After": String(seconds), "x-9router-risk-rule": risk.blocked.rule }, { retryAfterSeconds: seconds });
     }
 

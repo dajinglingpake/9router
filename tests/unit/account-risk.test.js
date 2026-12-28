@@ -231,6 +231,7 @@ describe("temporary protection", () => {
     configure({ multiIp: { mode: "protect", threshold: 2, scope: "apiKey", durationMinutes: 1 } });
     visit();
     const first = visit({ ip: ip2, id: "B" }).blocked;
+    expect(first).toMatchObject({ rule: "multiIp", scope: "apiKey", expiresAt: Date.now() + 60000 });
     expect(visit({ ip: ip3, key: "K2" }).blocked).toBeUndefined();
     advance(59999);
     expect(visit({ ip: ip3 }).blocked).toEqual(first);
