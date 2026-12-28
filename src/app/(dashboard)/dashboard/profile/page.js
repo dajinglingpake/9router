@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Card, Button, Toggle, Input } from "@/shared/components";
 import AlertSettings from "./AlertSettings";
+import AccountRiskSettings from "./AccountRiskSettings";
 import CodexRoutingSettings from "./CodexRoutingSettings";
 import Modal, { ConfirmModal } from "@/shared/components/Modal";
 import LanguageSwitcher from "@/shared/components/LanguageSwitcher";
@@ -15,6 +16,7 @@ import AuditLogsCleanup from "./components/AuditLogsCleanup";
 
 export default function ProfilePage() {
   const { theme, setTheme, isDark } = useTheme();
+  const [wecomEnabled, setWecomEnabled] = useState(null);
   const [locale, setLocale] = useState("en");
   useEffect(() => {
     setLocale(getPreferredLocale());
@@ -764,7 +766,8 @@ export default function ProfilePage() {
     <div className="max-w-2xl mx-auto px-4 sm:px-0">
       <div className="flex flex-col gap-6">
         <CodexRoutingSettings />
-        <AlertSettings />
+        <AlertSettings onSaved={setWecomEnabled} />
+        <AccountRiskSettings wecomEnabled={wecomEnabled} />
         {/* Local Mode Info */}
         <Card>
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-4">

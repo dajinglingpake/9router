@@ -3,6 +3,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createRequire } from "node:module";
 import http from "node:http";
+import { getRiskClientIp } from "@/sse/utils/clientIp.js";
 import { __test__ as requestDetails } from "@/lib/db/repos/requestDetailsRepo.js";
 
 const require = createRequire(import.meta.url);
@@ -66,6 +67,27 @@ describe("custom-server peer header sanitizing", () => {
     expect(headers["x-9r-via-proxy"]).toBe("1");
     expect(headers["x-9r-real-ip"]).toBe("203.0.113.9");
     expect(headers["x-forwarded-for"]).toBeUndefined();
+  });
+
+  it("reads the first address in a loopback proxy's comma-separated X-Real-IP", async () => {
+    const chain = "203.0.113.9:8443, 10.0.0.1";
+    const headers = await get({ "x-real-ip": chain });
+    expect(headers["x-9r-real-ip"]).toBe(chain);
+    expect(getRiskClientIp(new Request(baseUrl, { headers }), "unknown")).toBe("203.0.113.9");
+  });
+
+  it("uses the stamped socket address for a non-loopback peer regardless of forwarding headers", () => {
+    server.emit("request", {
+      headers: { "x-real-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.8, 10.0.0.1" },
+      socket: { remoteAddress: "::ffff:192.0.2.10" },
+    }, { end() {} });
+    expect(seenHeaders["x-9r-real-ip"]).toBe("::ffff:192.0.2.10");
+    expect(getRiskClientIp(new Request(baseUrl, { headers: seenHeaders }), "203.0.113.9")).toBe("192.0.2.10");
+  });
+
+  it("ignores an unstamped peer IP in the risk monitor", () => {
+    const request = new Request(baseUrl, { headers: { "x-9r-real-ip": "203.0.113.9" } });
+    expect(getRiskClientIp(request, "192.0.2.10")).toBe("192.0.2.10");
   });
 
   // chat.js snapshots every client header into the request detail. Anything that grants

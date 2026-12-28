@@ -5,6 +5,7 @@ import { getActiveRequests, getRuntimeRequestErrors } from "@/lib/usageDb.js";
 import { getRecentUsageOutcomes } from "@/lib/db/repos/usageRepo.js";
 import fs from "node:fs/promises";
 import { getTrafficSnapshot } from "@/lib/runtimeTraffic.js";
+import { getRiskGuards } from "@/sse/local/accountRisk.js";
 import { getConcurrencySnapshot } from "@/sse/services/concurrencyLimiter.js";
 import { getProviderConnections, getApiKeys } from "@/lib/localDb";
 import { getRequestErrorInfo } from "@/lib/requestErrorInfo.js";
@@ -61,7 +62,7 @@ function getCpuMetrics() {
   };
 }
 
-export async function getSystemMetrics() {
+async function getSystemMetrics() {
   const history = await getRecentUsageOutcomes(new Date(Date.now() - 5 * 60 * 1000).toISOString());
   const active = await getActiveRequests();
   const activeRequests = active.activeRequests || [];
@@ -154,6 +155,7 @@ export async function getSystemMetrics() {
     requestSummary,
     traffic: getTrafficSnapshot(),
     concurrencyLimits,
+    riskGuards: getRiskGuards(),
     runtime: { threads: await getThreadCount() },
     requestStats: { ...requestStats, errorCount: await getRecentRequestErrorCount(), outputTokensPerSecond: undefined },
     requestErrors,

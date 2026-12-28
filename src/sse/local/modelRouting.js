@@ -22,6 +22,7 @@ import {
 } from "../services/concurrencyLimiter.js";
 import * as log from "../utils/logger.js";
 import { getRequestId, rejectChatRequest, buildConcurrencyMetadata, getProviderCapacityState } from "./requestContext.js";
+import { configureAccountRisk, inspectAccountRisk, waitForRiskInterval } from "./accountRisk.js";
 import { getCodexRoutingPolicy } from "./routingPolicy.js";
 import { isCodexQuotaError, getAccountQuotaState, loadCodexQuotaSnapshot, formatCodexQuotaDetails } from "./quotaRouting.js";
 import { handleLocalCombo } from "./comboRouting.js";
@@ -75,6 +76,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
   const userAgent = request?.headers?.get("user-agent") || "";
 
   const chatSettings = await getSettings();
+  const monitorRisk = !trial && configureAccountRisk(chatSettings.accountRisk);
   const codexPolicy = provider === "codex" && !trial ? getCodexRoutingPolicy(chatSettings) : null;
   const apiKeyRoutingKey = codexPolicy?.apiKeyAffinity
     ? getApiKeyRoutingKey(provider, clientRawRequest?.apiKeyRecordId, apiKey || extractClientApiKey(request))
@@ -114,7 +116,6 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
   let accountPermit = null;
   let responseOwnsPermits = false;
   Object.assign(clientRawRequest, { provider, routingModel: model, connectionId: credentials.connectionId, retryCount, deadline });
-  const modelStats = trackModelRequest(request, { connectionId: credentials.connectionId, provider, model, requestId, endpoint: clientRawRequest?.endpoint, caller: clientRawRequest });
   const retry = async (response = null, failure = lastUpstreamFailure) => {
     await response?.body?.cancel().catch(() => {});
     // Release permits before recursion so the next account can be acquired.
@@ -153,6 +154,19 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
     Object.assign(clientRawRequest, concurrencyMetadata);
     const apiKeyLimit = Number(clientRawRequest?.apiKeyLimit) || 0;
 
+    // Count arrival bursts before a busy account can serialize them. A
+    // conflict should not have to queue behind a long-running stream.
+    const risk = monitorRisk && inspectAccountRisk(chatSettings, {
+      request, credentials, caller: clientRawRequest, provider, sessionKey,
+    });
+    if (risk?.blocked) {
+      const seconds = Math.max(1, Math.ceil((risk.blocked.expiresAt - Date.now()) / 1000));
+      const reason = risk.blocked.rule === "multiIp" ? "来源 IP 数量达到限制" : "当前会话正在使用其他 Codex 账号";
+      return rejectChatRequest(429, `${reason}，已临时拦截冲突请求。`, clientRawRequest, "router",
+        { "Retry-After": String(seconds), "x-9router-risk-rule": risk.blocked.rule }, { retryAfterSeconds: seconds });
+    }
+
+    const modelStats = trackModelRequest(request, { connectionId: credentials.connectionId, provider, model, requestId, endpoint: clientRawRequest?.endpoint, caller: clientRawRequest });
     // API Key limits are a backstop, not a hard admission gate. Let requests
     // fill the account slots first; only once this provider's account slots are
     // all occupied do we throttle the caller by API Key before it can queue for
@@ -205,6 +219,11 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
         return rejectChatRequest(error.status, error.message, { ...clientRawRequest, ...error.requestContext }, "router");
       }
       throw error;
+    }
+
+    if (risk?.ctx && await waitForRiskInterval(risk.ctx, request?.signal, deadline)) {
+      if (request?.signal?.aborted) return rejectChatRequest(499, "请求已取消。", clientRawRequest, "router");
+      if (Date.now() >= deadline) return rejectChatRequest(503, "账号繁忙，排队等待超时，请稍后重试。", clientRawRequest, "router");
     }
 
     // A queued request may acquire the slot after an earlier request locked
@@ -269,6 +288,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       requestId,
       diagnosticContext,
       onUpstreamOverload: modelStats.onOverload,
+      onUpstreamStatus: risk?.onUpstreamStatus,
       onRequestComplete: modelStats.onComplete,
       body: { ...structuredClone(body), model: `${provider}/${model}` },
       modelInfo: { provider, model },
@@ -318,6 +338,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
     } finally {
       clearTimeout(attemptTimer);
     }
+    risk?.onResult?.(result);
     if (attemptTimeout.signal.aborted && !request?.signal?.aborted) {
       await result.response?.body?.cancel().catch(() => {});
       return rejectChatRequest(503, "账号繁忙，等待重试已超过时限，请稍后重试。", clientRawRequest, "router");

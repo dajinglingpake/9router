@@ -14,7 +14,7 @@ const alertTypes = [
   ["overloadEnabled", "账号繁忙或等待超时", "路由等待超时并返回 503"],
 ];
 
-export default function AlertSettings() {
+export default function AlertSettings({ onSaved } = {}) {
   const [config, setConfig] = useState({ ...ALERT_DEFAULTS });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -39,7 +39,10 @@ export default function AlertSettings() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "操作失败");
-      if (!test) setConfig(previous => ({ ...previous, ...result }));
+      if (!test) {
+        setConfig(previous => ({ ...previous, ...result }));
+        onSaved?.(result.enabled && result.configured);
+      }
       setMessage(test ? result.message : "告警配置已保存");
       const statusResponse = await fetch("/api/settings/alerts");
       if (statusResponse.ok) {

@@ -1,0 +1,312 @@
+import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
+import { normalizeRiskConfig, RISK_RULES } from "@/shared/utils/accountRiskConfig.js";
+import { getRiskClientIp } from "../utils/clientIp.js";
+import { ALERT_DEFAULTS } from "@/lib/alerts/config.js";
+import { queueAlert } from "@/lib/alerts/wecom.js";
+
+const labels = {
+  frequency: "高频请求", upstream: "上游连续限流", multiIp: "多 IP 并行访问", drift: "Codex 会话跨账号",
+};
+const scopes = { account: "账号", apiKey: "API Key", session: "会话" };
+const HOUR = 3600000;
+// Isolate each rule so a session burst cannot displace account or Key protections.
+const MAX_GUARDS_PER_RULE = 256;
+// Like the account queue, live windows are process-local. Never store raw keys,
+// session IDs, request bodies or credentials. Keep a hard bound on idle subjects.
+const state = globalThis.__ninerouterAccountRisk ||= {
+  rules: new Map(), seen: new WeakMap(), sweepAt: 0,
+};
+
+function clearGuard(guards, key, guard) {
+  guards.delete(key);
+  guard.stop.abort();
+}
+
+export function configureAccountRisk(input) {
+  try {
+    if (!input && !state.rules.size) return false;
+    const config = normalizeRiskConfig(input);
+    return applyConfig(config);
+  } catch { return false; }
+}
+
+function applyConfig(config) {
+  for (const rule of RISK_RULES) {
+    const policy = config[rule];
+    const signature = JSON.stringify(policy);
+    const previous = state.rules.get(rule);
+    if (previous?.signature === signature) continue;
+    if (previous) {
+      for (const guard of previous.guards.values()) guard.stop.abort();
+    }
+    state.rules.set(rule, { policy, signature, windows: new Map(), guards: new Map() });
+  }
+  return RISK_RULES.some(rule => config[rule].mode !== "off");
+}
+
+// Guards of a rule have the same duration and never renew, so the earliest
+// deadline is first. Configuration changes discard that rule's old guards.
+function expireGuards(guards, now) {
+  for (const [key, guard] of guards) {
+    if (guard.info.expiresAt > now) break;
+    clearGuard(guards, key, guard);
+  }
+}
+
+export function getRiskGuards() {
+  const result = [];
+  for (const { guards } of state.rules.values()) {
+    expireGuards(guards, Date.now());
+    for (const guard of guards.values()) result.push(guard.info);
+  }
+  return result;
+}
+
+export function releaseRiskGuard(id) {
+  for (const { guards } of state.rules.values()) {
+    for (const [key, guard] of guards) {
+      if (guard.info.id === id) return clearGuard(guards, key, guard);
+    }
+  }
+}
+
+function sweep(now) {
+  if (state.sweepAt > now) return;
+  state.sweepAt = now + 60000;
+  for (const { windows, guards } of state.rules.values()) {
+    expireGuards(guards, now);
+    for (const [key, entry] of windows) if (entry.until <= now) windows.delete(key);
+  }
+}
+
+function liveGuard(rule, key, now) {
+  const { guards } = state.rules.get(rule);
+  const guard = guards.get(key);
+  if (!guard || guard.info.expiresAt > now) return guard;
+  clearGuard(guards, key, guard);
+}
+
+function windowFor(rule, key, now) {
+  const { windows, policy } = state.rules.get(rule);
+  let entry = windows.get(key);
+  if (!entry || entry.until <= now) entry = { times: [], low: [], sources: new Map() };
+  windows.delete(key);
+  if (windows.size >= 10000) windows.delete(windows.keys().next().value);
+  entry.until = now + (rule === "frequency" ? HOUR : policy.windowSeconds * 1000);
+  windows.set(key, entry);
+  return entry;
+}
+
+// Retaining the latest threshold samples is sufficient for an exact rolling test.
+function count(times, now, windowMs, threshold) {
+  let expired = 0;
+  while (expired < times.length && times[expired] <= now - windowMs) expired++;
+  if (expired || times.length === threshold) times.splice(0, expired || 1);
+  times.push(now);
+  return times.length >= threshold;
+}
+
+function trigger(ctx, rule, key, scope, entry, detail, now, allowed = null) {
+  const { policy, windows, guards } = state.rules.get(rule);
+  const notify = ctx.notify && !(entry.silencedUntil > now);
+  if (policy.mode === "alert" && !notify) return;
+  const action = rule === "multiIp" ? "block" : policy.action || "cooldown";
+  const { account, keyName, ip, session, provider } = ctx;
+  const sessionLabel = scope === "session" ? session.slice(0, 12) : null;
+  if (guards.size >= MAX_GUARDS_PER_RULE) expireGuards(guards, now);
+  const atCapacity = guards.size >= MAX_GUARDS_PER_RULE;
+  if (policy.mode === "protect" && !atCapacity) {
+    const info = {
+      id: randomUUID(), rule, scope, action, account, keyName, ip, provider, session: sessionLabel,
+      intervalMs: action === "cooldown" ? policy.intervalMs : null,
+      startedAt: now, expiresAt: now + policy.durationMinutes * 60000,
+    };
+    // Stop collecting while protected. Expiry and manual release both start
+    // a fresh window and cannot be undone by a burst of rejected retries.
+    windows.delete(key);
+    guards.set(key, {
+      info, allowed, stop: new AbortController(), nextAt: now + (info.intervalMs || 0),
+    });
+  }
+  if (!notify) return;
+  const outcome = atCapacity ? "仅告警（该规则的保护数量已达上限，本次放行）"
+    : policy.mode === "alert" ? "仅告警"
+    : action === "block" ? `已限时拦截冲突请求 ${policy.durationMinutes} 分钟`
+      : `已限时降温 ${policy.durationMinutes} 分钟，请求间隔至少 ${policy.intervalMs} 毫秒`;
+  const content = [
+    `9router 告警｜${labels[rule]}`,
+    `API Key：${keyName ? "@" + keyName : "未使用"}`,
+    `账号：${account}（${provider}）`,
+    `监测对象：${scopes[scope]}${sessionLabel ? " " + sessionLabel : ""} · 来源 IP：${ip || "未知"}`,
+    `处理：${outcome}`,
+    detail,
+  ].join("\n");
+  // Keep the guard session-specific, but never persist a cooldown per session.
+  const subject = rule === "drift" ? (ctx.keyId ? "apiKey:" + ctx.keyId : "anonymous") : key;
+  void notifyRisk({ key: `risk:${rule}:${subject}`, type: "risk", riskRule: rule, content }, entry, ctx.cooldownMs);
+}
+
+async function notifyRisk(alert, entry, cooldownMs) {
+  try {
+    // The sender owns in-flight deduplication and the short failure backoff.
+    if (await queueAlert(alert)) entry.silencedUntil = Date.now() + cooldownMs;
+  } catch { /* Notification failures must not affect inference. */ }
+}
+
+function subjects(ctx, scope) {
+  const result = [];
+  if (scope !== "apiKey" && ctx.accountId) result.push(["account", ctx.accountId]);
+  if (scope !== "account" && ctx.keyId) result.push(["apiKey", ctx.keyId]);
+  return result;
+}
+
+function checkDistinct(ctx, rule, scope, id, source, name, now) {
+  const key = `${scope}:${id}`;
+  const { policy } = state.rules.get(rule);
+  if (!source || policy.mode === "off") return;
+  let guard = liveGuard(rule, key, now);
+  if (!guard) {
+    const entry = windowFor(rule, key, now);
+    const sources = entry.sources;
+    for (const [value, item] of sources) {
+      if (item.time <= now - policy.windowSeconds * 1000) sources.delete(value);
+    }
+    sources.delete(source);
+    sources.set(source, { time: now, name });
+    if (sources.size >= policy.threshold) {
+      const allowed = new Set(sources.keys());
+      allowed.delete(source);
+      const names = [...sources.values()].slice(-6).map(item => item.name);
+      const unit = rule === "multiIp" ? "个不同 IP" : "个 Codex 账号";
+      trigger(ctx, rule, key, scope, entry,
+        `${policy.windowSeconds} 秒内达到 ${sources.size} ${unit}：${names.join("、")}`, now, allowed);
+      sources.delete(sources.keys().next().value);
+      guard = liveGuard(rule, key, now);
+    }
+  }
+  if (guard?.info.action === "block" && !guard.allowed.has(source)) return guard.info;
+}
+
+function inspect(ctx, request, now) {
+  const { policy: multiIp } = state.rules.get("multiIp");
+  let conflict;
+  for (const [scope, id] of subjects(ctx, multiIp.scope)) {
+    const blocked = checkDistinct(ctx, "multiIp", scope, id, ctx.ip, ctx.ip, now);
+    if (blocked && (!conflict || blocked.expiresAt > conflict.expiresAt)) conflict = blocked;
+  }
+  if (conflict) return conflict;
+  if (ctx.session) {
+    const blocked = checkDistinct(ctx, "drift", "session", ctx.session, ctx.accountId, ctx.account, now);
+    if (blocked) return blocked;
+  }
+  const { policy } = state.rules.get("frequency");
+  if (policy.mode === "off") return;
+  // Combo fallback visits multiple accounts, but counts only once per Key.
+  const seen = state.seen.get(request) || new Set();
+  if (request) state.seen.set(request, seen);
+  for (const [scope, id] of subjects(ctx, policy.scope)) {
+    const key = `${scope}:${id}`;
+    if (seen.has(key) || liveGuard("frequency", key, now)) continue;
+    seen.add(key);
+    const entry = windowFor("frequency", key, now);
+    if (ctx.level !== "low" || now - entry.low.at(-1) > policy.maxGapSeconds * 1000) entry.low.length = 0;
+    const burst = ctx.level === "low" && count(entry.low, now, policy.windowSeconds * 1000, policy.lowRequests);
+    const hourly = count(entry.times, now, HOUR, policy.hourlyRequests);
+    if (burst || hourly) trigger(ctx, "frequency", key, scope, entry, burst
+      ? `${policy.windowSeconds} 秒内连续 ${entry.low.length} 次 low 请求，间隔不超过 ${policy.maxGapSeconds} 秒`
+      : `最近 1 小时达到 ${entry.times.length} 次请求`, now);
+  }
+}
+
+export function recordRiskResponse(ctx, result) {
+  try {
+    if (!ctx?.accountId || result.status === 499) return;
+    const { policy, windows } = state.rules.get("upstream");
+    const now = Date.now();
+    const key = "account:" + ctx.accountId;
+    if (policy.mode === "off" || liveGuard("upstream", key, now)) return;
+    if (result.status !== 429 && !/\broute_rate_limit_exceeded\b/i.test(result.error || "")) {
+      windows.delete(key);
+      return;
+    }
+    const entry = windowFor("upstream", key, now);
+    if (count(entry.times, now, policy.windowSeconds * 1000, policy.threshold)) {
+      trigger(ctx, "upstream", key, "account", entry, `${policy.windowSeconds} 秒内连续 ${entry.times.length} 次上游限流（429）`, now);
+    }
+  } catch { /* Telemetry must never change the upstream response. */ }
+}
+
+export function inspectAccountRisk(settings, input) {
+  try {
+    const { request, credentials, caller, sessionKey, provider } = input;
+    const now = Date.now();
+    sweep(now);
+    const accountId = credentials.connectionId === "noauth" ? null : credentials.connectionId;
+    const ip = getRiskClientIp(request, caller.clientIp);
+    const ctx = {
+      accountId, account: String(credentials.connectionName || accountId || provider).slice(0, 100),
+      provider: String(credentials.providerSpecificData?.nodeName || provider).slice(0, 80),
+      keyId: caller.apiKeyRecordId, keyName: caller.apiKeyRecordId ? caller.apiKeyName?.slice(0, 64) : null,
+      ip: isIP(ip) ? ip : null,
+      level: caller.thinkingLevel === "auto" && provider === "codex" && caller.routingModel?.endsWith("-low")
+        ? "low" : caller.thinkingLevel,
+      session: provider === "codex" && accountId ? sessionKey : null,
+      notify: settings.wecomAlerts?.enabled && !!settings.wecomAlerts.webhookUrl,
+      cooldownMs: (settings.wecomAlerts?.cooldownMinutes ?? ALERT_DEFAULTS.cooldownMinutes) * 60000,
+    };
+    const blocked = inspect(ctx, request, now);
+    const upstream = state.rules.get("upstream");
+    if (blocked || upstream.policy.mode === "off") return { ctx, blocked };
+    // Record 429s on arrival, including retries hidden by the executor.
+    // Other statuses wait for a possible error inside the initial 200 SSE.
+    let previous;
+    return {
+      ctx,
+      onUpstreamStatus(status, streamError = false) {
+        if (upstream !== state.rules.get("upstream")) return;
+        if (previous && previous !== 429 && !streamError) recordRiskResponse(ctx, { status: previous });
+        if (status === 429) recordRiskResponse(ctx, { status });
+        previous = status;
+      },
+      onResult(result) {
+        if (previous !== 429 && upstream === state.rules.get("upstream")) recordRiskResponse(ctx, result);
+      },
+    };
+  } catch { /* Fail open on invalid configuration or input. */ }
+}
+
+// Compose concurrent protections by waiting for the latest deadline, then
+// reserving all matching subjects together. A release wakes sleepers immediately.
+export async function waitForRiskInterval(ctx, signal, deadline) {
+  try {
+    if (!ctx) return;
+    const account = "account:" + ctx.accountId;
+    const keys = [
+      ["frequency", account], ["frequency", "apiKey:" + ctx.keyId],
+      ["upstream", account], ["drift", "session:" + ctx.session],
+    ];
+    let waited = false;
+    while (!signal?.aborted && Date.now() < deadline) {
+      const now = Date.now();
+      const guards = keys.map(([rule, key]) => liveGuard(rule, key, now)).filter(g => g?.info.action === "cooldown");
+      const until = Math.max(now, ...guards.map(g => Math.min(g.nextAt, g.info.expiresAt)));
+      if (now >= until) {
+        for (const guard of guards) guard.nextAt = now + guard.info.intervalMs;
+        return waited;
+      }
+      waited = true;
+      const wake = AbortSignal.any([signal, ...guards.map(g => g.stop.signal)].filter(Boolean));
+      await new Promise(resolve => {
+        function done() {
+          clearTimeout(timer);
+          wake.removeEventListener("abort", done);
+          resolve();
+        }
+        const timer = setTimeout(done, Math.min(deadline, until) - now);
+        wake.addEventListener("abort", done, { once: true });
+      });
+    }
+    return waited;
+  } catch { /* An internal pacing error must not break inference. */ }
+}

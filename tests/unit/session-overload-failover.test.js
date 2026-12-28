@@ -84,12 +84,12 @@ function sessionKey(sessionId = "failover-session") {
   return sessions.getSessionRoutingKey({ "x-session-id": sessionId }, {}, "test-caller");
 }
 
-function send(sessionId = "failover-session") {
+function send(sessionId = "failover-session", clientIp = "unknown") {
   const body = { model: `cx/${MODEL}`, input: "hello", stream: false };
   const request = new Request("http://localhost/v1/responses", {
     method: "POST", headers: { "Content-Type": "application/json", ...(sessionId ? { "x-session-id": sessionId } : {}) }, body: JSON.stringify(body),
   });
-  const caller = { headers: Object.fromEntries(request.headers), body, endpoint: "/v1/responses", apiKeyRecordId: "test-caller" };
+  const caller = { headers: Object.fromEntries(request.headers), body, endpoint: "/v1/responses", apiKeyRecordId: "test-caller", clientIp };
   return routing.handleSingleModelChat(body, body.model, caller, request, null, new Set(), new Set(), Date.now() + 1500);
 }
 
@@ -100,6 +100,67 @@ function overloaded() {
 function success() {
   return { success: true, response: Response.json({ ok: true }) };
 }
+
+describe("risk protection in the Codex dispatch path", () => {
+  it("rejects conflicts before the account queue, leaves the account usable and never counts a local 429", async () => {
+    const a = await account("risk-account");
+    const { getModelRequestStats } = await import("@/lib/runtimeModelStats.js");
+    const modelCalls = () => getModelRequestStats().find(item => item.connectionId === a.id)?.requests;
+    const { getRiskGuards, releaseRiskGuard } = await import("@/sse/local/accountRisk.js");
+    await db.updateSettings({ accountRisk: {
+      multiIp: { mode: "protect", threshold: 2, durationMinutes: 1 },
+      upstream: { mode: "protect", threshold: 1 },
+    } });
+    upstream.mockResolvedValue(success());
+    expect((await send("one", "192.0.2.1")).status).toBe(200);
+    await occupy(a);
+    const blocked = await send("one", "192.0.2.2");
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("x-9router-error-source")).toBe("router");
+    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect((await blocked.json()).error.message).toContain("来源 IP");
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(modelCalls()).toBe(1);
+    expect(getRiskGuards().map(guard => guard.rule)).toEqual(["multiIp"]);
+    expect(global.__ninerouterAccountSelection.reservations.size).toBe(0);
+    expect((await db.getProviderConnectionById(a.id)).errorCode).toBeFalsy();
+    heldPermits.pop().release();
+    releaseRiskGuard(getRiskGuards()[0].id);
+    expect((await send("one", "192.0.2.2")).status).toBe(200);
+    expect(modelCalls()).toBe(2);
+    expect((await db.getProviderConnectionById(a.id)).maxConcurrency).toBe(1);
+  });
+
+  it("protects a session that is reassigned after account removal without blocking other sessions", async () => {
+    const a = await account("original");
+    const { getRiskGuards } = await import("@/sse/local/accountRisk.js");
+    await db.updateSettings({ accountRisk: { drift: { mode: "protect" } } });
+    upstream.mockResolvedValue(success());
+    expect((await send("session-a")).status).toBe(200);
+    await account("replacement");
+    await db.updateProviderConnection(a.id, { isActive: false });
+    const blocked = await send("session-a");
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("x-9router-risk-rule")).toBe("drift");
+    expect((await send("session-b")).status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(getRiskGuards()[0].session).toBe(sessionKey("session-a").slice(0, 12));
+  });
+
+  it("distinguishes an upstream 429 from the subsequent account cooldown response", async () => {
+    await account("limited");
+    const { getRiskGuards } = await import("@/sse/local/accountRisk.js");
+    await db.updateSettings({ accountRisk: { upstream: { mode: "protect", threshold: 2 } } });
+    upstream.mockImplementationOnce(async args => {
+      args.onUpstreamStatus(429);
+      return { status: 429, error: "route_rate_limit_exceeded", response: new Response(null, { status: 429 }), resetsAtMs: Date.now() + 60000 };
+    });
+    expect((await send()).status).toBe(429);
+    expect((await send()).status).toBe(429);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(getRiskGuards()).toHaveLength(0);
+  });
+});
 
 describe("credits policy during account routing", () => {
   it.each([false, true])("enforces the credits opt-in with the inherited strategy (allowed: %s)", async allowCredits => {

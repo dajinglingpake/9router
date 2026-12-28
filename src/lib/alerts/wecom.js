@@ -10,6 +10,18 @@ import { getCodexRoutingPolicy } from "@/sse/local/routingPolicy.js";
 
 const state = globalThis._wecomAlerts ||= { pending: Promise.resolve(), queued: new Set() };
 const STATUS_KEY = "wecomAlertStatus";
+// Only one drift notification at a time may enter the shared sender. Other
+// alerts can go next even when many different API Keys drift together.
+const driftQueue = state.drift ||= { pending: Promise.resolve(), queued: new Set() };
+const MAX_PENDING_DRIFT = 32;
+
+function enqueue(queue, key, send, capacity = Infinity) {
+  if (queue.queued.has(key) || queue.queued.size >= capacity) return Promise.resolve(false);
+  queue.queued.add(key);
+  const task = queue.pending.then(send).finally(() => queue.queued.delete(key));
+  queue.pending = task.catch(() => {});
+  return task;
+}
 
 async function readState(key) {
   const db = await getAdapter();
@@ -37,13 +49,19 @@ export async function sendWecomMessage(webhookUrl, content, mentionedList = []) 
   if (result.errcode !== 0) throw new Error(`企业微信错误码 ${Number(result.errcode) || "未知"}`);
 }
 
-export function queueAlert({ key, type, content, connectionId, quotaProvider, cooldownMs, test = false }) {
-  if (state.queued.has(key)) return Promise.resolve(false);
-  state.queued.add(key);
-  const task = state.pending.then(async () => {
+export function queueAlert({ key, type, content, connectionId, quotaProvider, cooldownMs, test = false, riskRule }) {
+  // Risk alerts are enabled by their individual rule modes and the existing master switch.
+  const canSend = (config, settings) => {
+    if (!config.webhookUrl) return false;
+    if (test) return true;
+    if (!config.enabled) return false;
+    return type === "risk" ? ["alert", "protect"].includes(settings.accountRisk?.[riskRule]?.mode)
+      : isAlertTypeEnabled(config, type);
+  };
+  const submit = () => enqueue(state, key, async () => {
     let settings = await getSettings();
     let config = { ...ALERT_DEFAULTS, ...settings.wecomAlerts };
-    if (!config.webhookUrl || (!test && (!config.enabled || !isAlertTypeEnabled(config, type)))) return false;
+    if (!canSend(config, settings)) return false;
     const now = Date.now();
     const recordKey = `wecomAlert:${key}`;
     const previous = await readState(recordKey);
@@ -55,7 +73,7 @@ export function queueAlert({ key, type, content, connectionId, quotaProvider, co
     if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs));
     settings = await getSettings();
     config = { ...ALERT_DEFAULTS, ...settings.wecomAlerts };
-    if (!config.webhookUrl || (!test && (!config.enabled || !isAlertTypeEnabled(config, type)))) return false;
+    if (!canSend(config, settings)) return false;
     const lastAttemptAt = Date.now();
     try {
       let mentionedList = [];
@@ -92,9 +110,8 @@ export function queueAlert({ key, type, content, connectionId, quotaProvider, co
       console.warn("[Alerts]", message);
       return false;
     }
-  }).finally(() => state.queued.delete(key));
-  state.pending = task.catch(() => {});
-  return task;
+  });
+  return riskRule === "drift" ? enqueue(driftQueue, key, submit, MAX_PENDING_DRIFT) : submit();
 }
 
 export async function notifyRequestError(entry) {

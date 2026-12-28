@@ -67,7 +67,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, clientAbortSignal = null, retryCount = 0, requestId = null, diagnosticContext = null, onUpstreamOverload = null, onRequestComplete = null }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, clientAbortSignal = null, retryCount = 0, requestId = null, diagnosticContext = null, onUpstreamOverload = null, onUpstreamStatus = null, onRequestComplete = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -455,7 +455,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let providerResponse, providerUrl, providerHeaders, finalBody;
   let codexStartupOverload = false;
   let geminiQuotaRecorded = false;
-  const onUpstreamResponse = provider === "gemini" && connectionId ? async () => {
+  const reportStatus = (status, streamError = false) => {
+    try { onUpstreamStatus?.(status, streamError); }
+    catch { /* A monitoring error must never turn an upstream response into a failure. */ }
+  };
+  const trackGeminiQuota = provider === "gemini" && connectionId;
+  const onUpstreamResponse = trackGeminiQuota || onUpstreamStatus ? async response => {
+    reportStatus(response.status);
+    if (!trackGeminiQuota) return;
     try {
       await recordGeminiQuotaResponse(connectionId, model);
       geminiQuotaRecorded = true;
@@ -486,6 +493,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       providerOverrides,
     });
     providerResponse = result.response;
+    if (result.routeRateLimited) reportStatus(429, true);
     codexStartupOverload = result.codexStartupOverload === true;
     providerUrl = result.url;
     providerHeaders = result.headers;
@@ -563,6 +571,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             proxyOptions,
             providerOverrides,
           });
+          if (retryResult.routeRateLimited) reportStatus(429, true);
           if (retryResult.response.ok || retryResult.codexStartupOverload) {
             providerResponse = retryResult.response;
             codexStartupOverload = retryResult.codexStartupOverload === true;

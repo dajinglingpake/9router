@@ -477,6 +477,8 @@ export async function handleComboChat({
 
     try {
       const result = await handleSingleModel(body, modelStr);
+      // A local protection decision applies to this request across fallback candidates.
+      if (result.status === 429 && result.headers?.has("x-9router-risk-rule")) return result;
       
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would

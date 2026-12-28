@@ -281,8 +281,9 @@ function classifyCodexBootstrapFrame(frame) {
   const errorBody = extractCodexBootstrapErrorBody(payload, eventType);
   if (errorBody || eventType === "error" || eventType === "response.failed") {
     const matched = codexOverloadPattern(errorBody);
-    if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched) };
-    return { kind: "terminal" };
+    const routeRateLimited = errorBody?.code === "route_rate_limit_exceeded" || errorBody?.type === "route_rate_limit_exceeded";
+    if (matched) return { kind: "overload", matched, message: extractSseErrorMessage(frame, matched), routeRateLimited };
+    return { kind: "terminal", routeRateLimited };
   }
   if (CODEX_SSE_HEARTBEAT_EVENT_TYPES.has(eventType)) return { kind: "heartbeat" };
   if (CODEX_SSE_HANDSHAKE_EVENT_TYPES.has(eventType)) return { kind: "handshake" };
@@ -396,6 +397,9 @@ export class CodexExecutor extends BaseExecutor {
     for (let sseAttempt = 1; ; sseAttempt++) {
       const result = await super.execute({ ...args, diagnosticContext: { ...args.diagnosticContext, sseAttempt } });
       const peek = await this._peekSseTransientError(result.response, args.clientRequestedStreaming === false);
+      // HTTP 200 may contain an upstream rate limit. Preserve the original
+      // stream and fallback behavior while exposing the signal to the router.
+      if (peek.routeRateLimited) result.routeRateLimited = true;
       if (peek.timeoutError) {
         result.response = errorResponse(HTTP_STATUS.GATEWAY_TIMEOUT, peek.timeoutError.message);
         return result;
@@ -452,6 +456,7 @@ export class CodexExecutor extends BaseExecutor {
     let message = null;
     let accountFallback = false;
     let startupOverload = false;
+    let routeRateLimited = false;
     try {
       while (text.length < CODEX_SSE_PEEK_BYTES) {
         const { done, value } = await (isSse && buffersJson ? readResponsesJsonChunk(reader) : reader.read());
@@ -459,6 +464,7 @@ export class CodexExecutor extends BaseExecutor {
           if (isSse) {
             const tail = bootstrapState.pending + decoder.decode();
             const classified = tail.trim() ? classifyCodexBootstrapFrame(tail) : null;
+            if (classified?.routeRateLimited) routeRateLimited = true;
             if (classified?.kind === "overload") {
               matched = classified.matched;
               message = classified.message;
@@ -476,6 +482,7 @@ export class CodexExecutor extends BaseExecutor {
           for (const frame of splitSseFrames(bootstrapState, decoded)) {
             if (!frame.trim()) continue;
             const classified = classifyCodexBootstrapFrame(frame);
+            if (classified.routeRateLimited) routeRateLimited = true;
             if (classified.kind === "overload") {
               matched = classified.matched;
               message = classified.message;
@@ -521,7 +528,7 @@ export class CodexExecutor extends BaseExecutor {
     if (matched) {
       try { await reader.cancel(); } catch { /* noop */ }
       try { reader.releaseLock(); } catch { /* noop */ }
-      return { matched, message: message || extractSseErrorMessage(text, matched), errorDetails: sseErrorDiagnostics(text), accountFallback, startupOverload, replacementBody: null };
+      return { matched, message: message || extractSseErrorMessage(text, matched), errorDetails: sseErrorDiagnostics(text), accountFallback, startupOverload, routeRateLimited, replacementBody: null };
     }
 
     reader.releaseLock();
@@ -549,7 +556,7 @@ export class CodexExecutor extends BaseExecutor {
         finally { try { upstreamReader?.releaseLock(); } catch { /* already released */ } }
       },
     });
-    return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody };
+    return { matched: null, message: null, accountFallback: false, startupOverload: false, routeRateLimited, replacementBody };
   }
 
   // Parse Codex usage_limit_reached to extract precise resetsAtMs; fallback to default otherwise

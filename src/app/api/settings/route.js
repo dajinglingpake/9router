@@ -11,8 +11,8 @@ const SETTINGS_RESPONSE_HEADERS = {
   "Cache-Control": "no-store"
 };
 
-// Secrets must never be mass-assigned from request body (CWE-915)
-const PROTECTED_SETTING_KEYS = ["password", "mitmSudoEncrypted", "wecomAlerts"];
+// Sensitive settings and validated rule sets have dedicated write paths.
+const PROTECTED_SETTING_KEYS = ["password", "mitmSudoEncrypted", "wecomAlerts", "accountRisk"];
 
 export async function GET() {
   try {

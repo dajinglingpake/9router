@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Card from "@/shared/components/Card";
+import RiskGuards from "./RiskGuards";
 import Modal from "@/shared/components/Modal";
 import { groupActiveRequests, retainGroupSnapshots, GROUP_SNAPSHOT_RETENTION_MS } from "@/lib/activeRequestGroups";
 
@@ -260,6 +261,11 @@ export default function SystemMetrics() {
           </button>
         </div>
       </div>
+
+      <RiskGuards guards={metrics?.riskGuards} onRelease={riskGuards => {
+        setMetrics(previous => ({ ...previous, riskGuards }));
+        setRefreshTick(value => value + 1);
+      }} />
 
       <section aria-labelledby="resource-metrics-title">
         <h2 id="resource-metrics-title" className="mb-3 text-sm font-semibold text-text-main">资源占用</h2>

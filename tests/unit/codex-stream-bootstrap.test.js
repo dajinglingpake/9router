@@ -77,6 +77,17 @@ afterEach(() => {
 });
 
 describe("Codex SSE bootstrap buffering", () => {
+  it("reports route limits in HTTP 200 bootstrap errors without rewriting the stream", async () => {
+    const frame = sseFrame("response.failed", {
+      type: "response.failed", response: { error: { code: "route_rate_limit_exceeded", message: "Too many requests" } },
+    });
+    mockUpstream(sseResponse(created, frame));
+    const result = await new CodexExecutor().execute(ARGS);
+    expect(result.routeRateLimited).toBe(true);
+    expect(result.response.status).toBe(200);
+    expect(await result.response.text()).toBe(created + frame);
+  });
+
   it("returns 503 after one attempt when overload precedes any output", async () => {
     const executor = new CodexExecutor();
     executor.config = { ...executor.config, retry: { 503: { attempts: 3, delayMs: 0 } } };

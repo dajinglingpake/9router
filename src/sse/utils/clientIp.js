@@ -1,3 +1,5 @@
+import { hasTrustedPeerHeaders } from "../../lib/auth/trustedPeer.js";
+
 function firstHeaderValue(value) {
   return value ? value.split(",")[0].trim() : "";
 }
@@ -16,6 +18,13 @@ function normalizeClientIp(value) {
 
   if (ip.startsWith("::ffff:")) ip = ip.slice(7);
   return ip;
+}
+
+export function getRiskClientIp(request, callerIp) {
+  if (!request?.headers || !hasTrustedPeerHeaders(request)) return callerIp;
+  // custom-server adopts X-Real-IP verbatim only from a loopback proxy.
+  // Non-loopback peers always use the stamped socket address.
+  return normalizeClientIp(firstHeaderValue(request.headers.get("x-9r-real-ip")));
 }
 
 function parseForwardedFor(value) {
