@@ -54,11 +54,6 @@ function getCircularComboNames(combos, comboContext) {
 }
 
 
-// Fetch a provider's account-scoped catalog for every active connection and merge
-// the results. Entries collapse by model id on purpose: two connections of the
-// same provider produce the same picker value (`alias/id`), so keeping the first
-// avoids duplicate rows. There is no per-connection metadata to preserve beyond
-// {id,name}. Empty array means "nothing live" so callers keep the static fallback.
 const emptyLiveCatalog = { models: [], freeOnly: null, hiddenModelIds: [] };
 
 function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
@@ -95,7 +90,6 @@ function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
         } : emptyLiveCatalog);
       })
       .catch((error) => {
-        // Do not hide the static fallback when the account catalog is unavailable.
         console.warn(`Unable to load ${label} models for selector:`, error);
         if (!cancelled) setCatalog(emptyLiveCatalog);
       });
@@ -105,7 +99,6 @@ function useLiveProviderCatalog(isOpen, connectionIds, label, catalogUrl) {
 
   return catalog;
 }
-
 export default function ModelSelectModal({
   isOpen,
   onClose,
@@ -128,16 +121,19 @@ export default function ModelSelectModal({
 }) {
   // Live-fetched connections on modal open, fallback to activeProviders prop
   const [fetchedConnections, setFetchedConnections] = useState(null);
+  const [liveModelsByProvider, setLiveModelsByProvider] = useState({});
 
   const fetchConnections = async () => {
     try {
-      const res = await fetch("/api/providers");
+      const res = await fetch("/api/providers?include=models", { cache: "no-store" });
       if (!res.ok) throw new Error(`Failed to fetch providers: ${res.status}`);
       const data = await res.json();
       setFetchedConnections(data.connections || []);
+      setLiveModelsByProvider(data.liveModels || {});
     } catch (error) {
       console.error("Error fetching providers in ModelSelectModal:", error);
       setFetchedConnections([]);
+      setLiveModelsByProvider({});
     }
   };
 
@@ -175,11 +171,6 @@ export default function ModelSelectModal({
   const [providerNodes, setProviderNodes] = useState([]);
   const [customModels, setCustomModels] = useState([]);
   const [disabledModels, setDisabledModels] = useState({});
-  // Cursor and Cline expose the usable catalog per account, so the static catalog is
-  // kept only as a fallback: it goes stale quickly and entitlements differ per account.
-  // Single map driven by LIVE_CATALOG_PROVIDERS so the constant cannot drift
-  // from the memos below; per-provider arrays stay referentially stable unless
-  // activeProviders itself changes.
   const liveConnectionIdsByProvider = useMemo(() => {
     const map = Object.fromEntries(LIVE_CATALOG_PROVIDERS.map((id) => [id, []]));
     for (const p of filteredActiveProviders) {
@@ -208,7 +199,6 @@ export default function ModelSelectModal({
     null, "OpenCode", "/api/providers/opencode/models?visible=1");
   const { models: claudeModels } = useLiveProviderCatalog(isOpen, claudeConnectionIds, "Claude");
   const { models: commandcodeModels } = useLiveProviderCatalog(isOpen, commandcodeConnectionIds, "CommandCode");
-
   const fetchCombos = async () => {
     try {
       const res = await fetch("/api/combos");
@@ -278,22 +268,21 @@ export default function ModelSelectModal({
   // Group models by provider with priority order
   const groupedModels = useMemo(() => {
     const groups = {};
-    // Keyed by provider id so a provider added to LIVE_CATALOG_PROVIDERS only needs
-    // its connection ids above, not another ternary.
-    const liveModelsByProvider = {
-      cursor: cursorModels,
-      cline: clineModels,
-      clinepass: clinepassModels,
-      zed: zedModels,
-      claude: claudeModels,
-      commandcode: commandcodeModels,
-      openai: openaiModels,
-      kimi: kimiModels,
+    // Merge saved server catalogs with account-scoped live catalogs.
+    const mergedLiveModels = {
+      ...liveModelsByProvider,
+      ...(cursorModels.length ? { cursor: cursorModels } : {}),
+      ...(clineModels.length ? { cline: clineModels } : {}),
+      ...(clinepassModels.length ? { clinepass: clinepassModels } : {}),
+      ...(zedModels.length ? { zed: zedModels } : {}),
+      ...(claudeModels.length ? { claude: claudeModels } : {}),
+      ...(commandcodeModels.length ? { commandcode: commandcodeModels } : {}),
+      ...(openaiModels.length ? { openai: openaiModels } : {}),
+      ...(kimiModels.length ? { kimi: kimiModels } : {}),
       kilocode: kiloModels,
       codex: codexCatalog.models,
       opencode: openCodeCatalog.models,
     };
-
     // Kinds where the provider IS the model (no per-model selection needed)
     const PROVIDER_AS_MODEL_KINDS = new Set(["webSearch", "webFetch"]);
     // For these kinds, providers without hardcoded models can still be picked (provider-as-model fallback)
@@ -355,6 +344,8 @@ export default function ModelSelectModal({
         return;
       }
 
+      const live = LIVE_CATALOG_PROVIDERS.includes(providerId) && mergedLiveModels[providerId];
+      const catalog = live?.length ? live : getModelsByProviderId(providerId);
       if (providerInfo.passthroughModels) {
         const aliasModels = Object.entries(modelAliases)
           .filter(([, fullModel]) => fullModel.startsWith(`${alias}/`))
@@ -379,7 +370,7 @@ export default function ModelSelectModal({
           const registeredTyped = customRegisteredModels.filter((m) => getModelKind(m) === kindFilter);
           combined = [
             ...registeredTyped,
-            ...getModelsByProviderId(providerId)
+            ...catalog
             .filter((m) => getModelKind(m) === kindFilter)
             .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
             .filter((m) => !registeredTyped.some((registered) => registered.value === m.value)),
@@ -390,7 +381,7 @@ export default function ModelSelectModal({
             if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
           }
         } else {
-          const liveModels = liveModelsByProvider[providerId];
+          const liveModels = mergedLiveModels[providerId];
           const catalog = providerId === "kilocode" || liveModels?.length > 0 ? liveModels : undefined;
           combined = getPassthroughChatModels(providerId, customRegisteredModels, aliasModels, catalog);
         }
@@ -457,7 +448,7 @@ export default function ModelSelectModal({
           hasModels: mergedModels.length > 0,
         };
       } else {
-        const liveModels = liveModelsByProvider[providerId] || [];
+        const liveModels = mergedLiveModels[providerId] || [];
         const useGeminiChatCatalog = providerId === "gemini" && useChatCatalog;
         const catalogOnly = providerId === "codex" || (useGeminiChatCatalog && geminiCatalog.freeOnly !== false);
         const hardcodedModels = useGeminiChatCatalog ? geminiCatalog.models : providerId === "codex" || liveModels.length > 0
@@ -525,7 +516,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, openaiModels, kimiModels, kiloModels, geminiCatalog, openCodeCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, liveModelsByProvider, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, openaiModels, kimiModels, kiloModels, geminiCatalog, openCodeCatalog, useChatCatalog, codexCatalog.models, providerFilter]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);

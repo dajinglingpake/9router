@@ -157,6 +157,37 @@ function formatCreditDate(value) {
   });
 }
 
+// Isolated 1s countdown so the whole Quota page does not re-render each tick.
+function RefreshCountdown() {
+  const [countdown, setCountdown] = useState(60);
+
+  useEffect(() => {
+    let id = null;
+    const start = () => {
+      if (!id) id = setInterval(() => setCountdown((prev) => (prev <= 1 ? 60 : prev - 1)), 1000);
+    };
+    const stop = () => {
+      if (id) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibilityChange = () => (document.hidden ? stop() : start());
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  return (
+    <span className="text-[10px] text-text-muted tabular-nums">
+      ({countdown}s)
+    </span>
+  );
+}
+
 function formatTimeRemaining(value) {
   if (!value) return "N/A";
   const diffMs = new Date(value).getTime() - Date.now();

@@ -4,7 +4,7 @@ import { extractClientSessionId } from "open-sse/utils/sessionManager.js";
 
 export function getSessionRoutingKey(headers, body, callerId) {
   // Request IDs and prompt-content hashes cannot identify a whole conversation.
-  const sessionId = extractClientSessionId(headers, body, "", true);
+  const sessionId = extractClientSessionId(headers, body, "", "stable");
   if (!sessionId) return null;
   return createHash("sha256").update(JSON.stringify([callerId || "local", sessionId])).digest("hex");
 }

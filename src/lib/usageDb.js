@@ -1,7 +1,7 @@
 // Shim → re-export from new SQLite-based DB layer (src/lib/db/)
 export {
-  statsEmitter, trackPendingRequest, updatePendingRequest, getActiveRequests,
-  saveRequestUsage, getUsageHistory, getUsageLatencyByBucket, getUsageStats, getChartData,
+  statsEmitter, trackPendingRequest, updatePendingRequest, getActiveRequests, getActiveProviders,
+  saveRequestUsage, getUsageHistory, getUsageLatencyByBucket, getUsageStats, getKeyUsage, getChartData,
   appendRequestLog, getRuntimeRequestErrors, getRecentLogs,
   getClientIpAliases, getClientIpAliasMap,
   setClientIpAlias, deleteClientIpAlias,

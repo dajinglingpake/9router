@@ -46,6 +46,13 @@ async function fetchCatalog() {
   }
 }
 
+export function resetOpenCodeCatalogCache() {
+  catalog.models = [];
+  catalog.warning = null;
+  catalog.expiresAt = 0;
+  catalog.pending = null;
+}
+
 export async function resolveOpenCodeCatalog({ forceRefresh = false } = {}) {
   if (catalog.pending) return catalog.pending;
   if (!forceRefresh && Date.now() < catalog.expiresAt) {

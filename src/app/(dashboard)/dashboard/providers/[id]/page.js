@@ -13,6 +13,7 @@ import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { translate } from "@/i18n/runtime";
+import { mergeCatalogModels, supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { fetchSuggestedModels } from "@/shared/utils/providerModelsFetcher";
 import { useCodexModels } from "@/shared/hooks/useCodexModels";
 import { useKiloModels } from "@/shared/hooks/useKiloModels";
@@ -98,7 +99,9 @@ export default function ProviderDetailPage() {
   const [liveModels, setLiveModels] = useState([]);
   const [liveModelsLoading, setLiveModelsLoading] = useState(false);
   const [liveModelsRevision, setLiveModelsRevision] = useState(0);
-  // Live-catalog fetch warning/error; Cursor behavior stays unchanged.
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [lastModelSync, setLastModelSync] = useState(null);
+  const catalogRequest = useRef(0);
   const [liveModelsError, setLiveModelsError] = useState(null);
   const [disabledModelIds, setDisabledModelIds] = useState([]);
   const [confirmState, setConfirmState] = useState(null);
@@ -192,10 +195,14 @@ export default function ProviderDetailPage() {
   const freeOnly = modelTests.preferences?.freeOnly === true;
   const isOpenCode = providerId === "opencode";
   const liveCatalogOnly = providerId === "gemini" || providerId === "nvidia" || isOpenCode;
+  const catalogConnection = connections.find((conn) => conn.provider === providerId && supportsLiveCatalog(conn));
+  const catalogId = catalogConnection?.id;
+  const catalogUpdatedAt = catalogConnection?.updatedAt;
+  const useManagedCatalog = Boolean(catalogId) && !["codex", "kilocode", "gemini", "nvidia", "opencode"].includes(providerId);
   const catalogModels = providerId === "codex" ? codexCatalog.models
     : providerId === "kilocode" ? kiloCatalog.models
     : liveCatalogOnly ? liveModels
-    : LIVE_MODEL_CATALOG_PROVIDERS.has(providerId) && liveModels.length ? liveModels
+    : (useManagedCatalog || LIVE_MODEL_CATALOG_PROVIDERS.has(providerId)) && liveModels.length ? liveModels
     : applyQoderModelNames(staticModels, customModels, getProviderAlias(providerId));
   const models = filterFreeModels(catalogModels, freeOnly);
   const chatModels = models.filter(model => getModelKind(model, "llm") === "llm");
@@ -335,6 +342,7 @@ export default function ProviderDetailPage() {
       console.log("Error fetching custom models:", error);
     }
   }, []);
+
 
   const fetchConnections = useCallback(async () => {
     try {
@@ -508,12 +516,47 @@ export default function ProviderDetailPage() {
     fetchDisabledModels();
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
-  // Resolve the active accounts' catalog on entry or connection changes.
+  const loadCatalog = useCallback(async (force = false) => {
+    const requestId = ++catalogRequest.current;
+    setRefreshingModels(!!catalogId);
+    setLiveModelsError(null);
+    if (!force) {
+      setLiveModels([]);
+      setLastModelSync(null);
+    }
+    if (!catalogId) return;
+    try {
+      const response = await fetch(`/api/providers/${encodeURIComponent(catalogId)}/models`, {
+        method: force ? "POST" : "GET", cache: "no-store",
+      });
+      const data = await response.json();
+      if (requestId !== catalogRequest.current) return;
+      if (!response.ok || data.provider !== providerId) throw new Error(data.error || "Could not load models");
+      if (data.warning) setLiveModelsError(data.warning);
+      if (data.syncedAt) setLastModelSync(data.syncedAt);
+      if (!data.models?.length) return;
+      const prefixed = ["nous", "qoder", "qoder-cn"].includes(providerId);
+      const nextModels = data.models.map((model) => prefixed && model.id.startsWith(`${providerId}/`)
+        ? { ...model, id: model.id.slice(providerId.length + 1) }
+        : model);
+      setLiveModels(mergeCatalogModels(providerId, nextModels));
+    } catch (error) {
+      if (requestId === catalogRequest.current) setLiveModelsError(error.message);
+    } finally {
+      if (requestId === catalogRequest.current) setRefreshingModels(false);
+    }
+  }, [catalogId, providerId]);
+
   useEffect(() => {
+    if (useManagedCatalog) {
+      loadCatalog();
+      return () => { catalogRequest.current++; };
+    }
     const isLiveCatalog = isOpenCode || LIVE_MODEL_CATALOG_PROVIDERS.has(providerId);
     const showWarning = providerId === "zed" || providerId === "codebuddy-cn" || providerId === "kimi" || providerId === "openai" || liveCatalogOnly;
     const catalogName = providerInfo?.name || providerId;
     setLiveModels([]);
+    setLastModelSync(null);
     setLiveModelsError(null);
     setLiveModelsLoading(false);
     if (!isLiveCatalog) {
@@ -554,17 +597,19 @@ export default function ProviderDetailPage() {
       .finally(() => { if (!cancelled) setLiveModelsLoading(false); });
 
     return () => { cancelled = true; controller.abort(); };
-  }, [providerId, connections, liveModelsRevision, providerInfo?.name, liveCatalogOnly, isOpenCode]);
+  }, [providerId, connections, liveModelsRevision, providerInfo?.name, liveCatalogOnly, isOpenCode, useManagedCatalog, loadCatalog, catalogUpdatedAt]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
     const fetcher = (OAUTH_PROVIDERS[providerId] || APIKEY_PROVIDERS[providerId] || FREE_PROVIDERS[providerId] || FREE_TIER_PROVIDERS[providerId])?.modelsFetcher;
     setSuggestedModels([]);
-    if (!fetcher || isOpenCode) return;
+    if (loading || !fetcher || isOpenCode || useManagedCatalog) return;
     let cancelled = false;
-    fetchSuggestedModels(fetcher).then(result => { if (!cancelled) setSuggestedModels(result); });
+    fetchSuggestedModels(fetcher).then((result) => {
+      if (!cancelled) setSuggestedModels(result);
+    });
     return () => { cancelled = true; };
-  }, [providerId, isOpenCode]);
+  }, [providerId, loading, isOpenCode, useManagedCatalog]);
 
   const handleSetAlias = async (modelId, alias, providerAliasOverride = providerAlias) => {
     const fullModel = `${providerAliasOverride}/${modelId}`;
@@ -643,7 +688,7 @@ export default function ProviderDetailPage() {
 
     setImportingQoderModels(true);
     try {
-      const res = await fetch(`/api/providers/${activeConnection.id}/models`);
+      const res = await fetch(`/api/providers/${activeConnection.id}/models`, { cache: "no-store" });
       const data = await res.json();
       if (!res.ok) {
         alert(data.error || translate("Failed to fetch models"));
@@ -717,7 +762,7 @@ export default function ProviderDetailPage() {
     }
     setImportingClineModels(true);
     try {
-      const res = await fetch(`/api/providers/${activeConnection.id}/models`);
+      const res = await fetch(`/api/providers/${activeConnection.id}/models`, { cache: "no-store" });
       const data = await res.json();
       if (!res.ok) {
         alert(data.error || translate("Failed to fetch models"));
@@ -1956,11 +2001,23 @@ export default function ProviderDetailPage() {
           {!isCompatible && (() => {
             const activeIds = chatModels.map(model => model.id).filter(id => !disabledModelIds.includes(id));
             return (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {providerId === "kilocode" && (
                   <Button size="sm" variant="secondary" icon="refresh" disabled={kiloCatalog.loading} onClick={kiloCatalog.refresh}>
                     {translate(kiloCatalog.loading ? "Fetching..." : "Refresh")}
                   </Button>
+                )}
+                {useManagedCatalog && (
+                  <>
+                    {lastModelSync && (
+                      <span className="text-xs text-text-muted">
+                        {translate("Last sync")} {new Date(lastModelSync).toLocaleString()}
+                      </span>
+                    )}
+                    <Button size="sm" variant="secondary" icon="refresh" disabled={refreshingModels} onClick={() => loadCatalog(true)}>
+                      {refreshingModels ? translate("Syncing...") : translate("Refresh")}
+                    </Button>
+                  </>
                 )}
                 {disabledModelIds.length > 0 && (
                   <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll}>
@@ -2008,7 +2065,7 @@ export default function ProviderDetailPage() {
         {providerId === "codex" && <p className="text-xs text-text-muted mb-3">{codexCatalog.loading ? "正在按账号获取可用模型…" : "以下为启用账号实际可用模型的并集。"}</p>}
         {providerId === "codex" && codexCatalog.warning && <p role="status" className="text-xs text-red-500 mb-3 break-words">{codexCatalog.warning}</p>}
         {providerId === "kilocode" && kiloCatalog.warning && <p role="status" className="text-xs text-red-500 mb-3 break-words">{kiloCatalog.warning}</p>}
-        {(providerId === "zed" || providerId === "codebuddy-cn" || providerId === "kimi" || providerId === "openai" || liveCatalogOnly) && !!liveModelsError && (
+        {(useManagedCatalog || providerId === "zed" || providerId === "codebuddy-cn" || providerId === "kimi" || providerId === "openai" || liveCatalogOnly) && !!liveModelsError && (
           <p className="text-xs text-red-500 mb-3 break-words">{liveModelsError}</p>
         )}
         {renderModelsSection()}

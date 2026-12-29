@@ -14,11 +14,11 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("Codex GPT-6 Sol/Luna transport", () => {
   it.each([
-    ["gpt-6.2-sol", 500000, "gpt-6.2-sol"],
-    ["gpt-6.2-astra", 272000, "gpt-6.2-astra"],
-    ["gpt-6.3-astra", 272000, "gpt-6.3-astra"],
-    ["gpt-6.3-astra[1m]", 872000, "gpt-6.3-astra"],
-  ])("routes %s through Responses Lite", async (model, contextWindow, upstreamModel) => {
+    ["gpt-6.2-sol", 500000, "gpt-6.2-sol", "ultra"],
+    ["gpt-6.2-astra", 272000, "gpt-6.2-astra", "ultra"],
+    ["gpt-6.3-astra", 272000, "gpt-6.3-astra", "persistent"],
+    ["gpt-6.3-astra[1m]", 872000, "gpt-6.3-astra", "persistent"],
+  ])("routes %s through Responses Lite", async (model, contextWindow, upstreamModel, extraLevel) => {
     const fetchMock = vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockResolvedValue({ ok: true, status: 200, headers: new Map() });
     await new CodexExecutor().execute({
       model, body: { model, input: "hello", reasoning: { effort: "none" } }, stream: true, credentials,
@@ -30,7 +30,7 @@ describe("Codex GPT-6 Sol/Luna transport", () => {
     expect(options.headers["User-Agent"]).toBe("codex_cli_rs/0.177.1");
     expect(await getModelInfoCore(`cx/${model}`, {})).toEqual({ provider: "codex", model });
     expect(JSON.parse(options.body)).toMatchObject({ model: upstreamModel, reasoning: { effort: "low", context: "all_turns" } });
-    expect(getThinkingLevels("codex", model)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(getThinkingLevels("codex", model)).toEqual(["low", "medium", "high", "xhigh", "max", extraLevel]);
     expect(getCapabilitiesForModel("codex", model)).toMatchObject({ contextWindow, maxOutput: 128000 });
   });
 

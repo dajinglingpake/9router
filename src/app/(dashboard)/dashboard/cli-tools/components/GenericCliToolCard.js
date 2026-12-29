@@ -260,7 +260,7 @@ export default function GenericCliToolCard({
     };
 
     const [providersData, aliasData, customData, disabledData] = await Promise.all([
-      readJson("/api/providers"),
+      readJson("/api/providers?include=models"),
       readJson("/api/models/alias"),
       readJson("/api/models/custom"),
       readJson("/api/models/disabled"),
@@ -270,9 +270,11 @@ export default function GenericCliToolCard({
     const connections = allConnections.filter((conn) => conn && conn.isActive !== false);
 
     // Live per-account catalogs (cursor/cline/clinepass/zed) are not in the registry.
+    // Start from saved server catalogs, then overlay local account-scoped catalogs.
     let geminiFreeOnly = false;
     const disabledModels = { ...disabledData?.disabled };
     const liveModels = {
+      ...(providersData?.liveModels || {}),
       codex: codexCatalog.models.filter(model => model.connectionIds.some(id =>
         connections.some(connection => connection.provider === "codex" && connection.id === id))),
     };
@@ -287,7 +289,10 @@ export default function GenericCliToolCard({
         if (providerId === "opencode") disabledModels.opencode = [
           ...(disabledModels.opencode || []), ...(lists[0]?.hiddenModelIds || []),
         ];
-        liveModels[providerId] = lists.flatMap((data) => (Array.isArray(data?.models) ? data.models : []));
+        const fetched = lists.flatMap((data) => (Array.isArray(data?.models) ? data.models : []));
+        if (fetched.length || providerId === "gemini" || providerId === "opencode" || providerId === "kilocode") {
+          liveModels[providerId] = fetched;
+        }
       })
     );
 

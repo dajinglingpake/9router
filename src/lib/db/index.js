@@ -67,8 +67,8 @@ export {
 
 // Usage
 export {
-  statsEmitter, trackPendingRequest, updatePendingRequest, getActiveRequests,
-  saveRequestUsage, getUsageHistory, getUsageLatencyByBucket, getUsageStats, getChartData,
+  statsEmitter, trackPendingRequest, updatePendingRequest, getActiveRequests, getActiveProviders,
+  saveRequestUsage, getUsageHistory, getUsageLatencyByBucket, getUsageStats, getKeyUsage, getChartData,
   getDistinctUsageProviders, getDistinctUsageModels, getDistinctUsageClientIps,
   getUsageRequestDetails,
   appendRequestLog, getRuntimeRequestErrors, getRecentLogs,
@@ -133,7 +133,7 @@ export async function importDb(payload) {
     db.run(`DELETE FROM apiKeys`);
     db.run(`DELETE FROM combos`);
     db.run(`DELETE FROM clientIpAliases`);
-    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing', 'comboAccountOverrides', 'comboEnabled', 'comboAllowedApiKeys')`);
+    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing', 'comboAccountOverrides', 'comboEnabled', 'comboAllowedApiKeys', 'providerModels')`);
 
     // Settings
     if (payload.settings) {

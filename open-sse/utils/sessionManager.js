@@ -135,7 +135,7 @@ function extractAntigravitySession(body) {
     return m ? normalizeSessionId(m[1]) : null;
 }
 
-export function extractClientSessionId(headers, body, scope = "", stableOnly = false) {
+export function extractClientSessionId(headers, body, scope = "", conversationOnly = false) {
     // Claude Code sends the session in a header AND in metadata.user_id; the header
     // survives translation to formats that drop metadata (e.g. Responses API).
     const claude = extractClaudeCodeSession(body?.metadata?.user_id)
@@ -147,6 +147,8 @@ export function extractClientSessionId(headers, body, scope = "", stableOnly = f
         const v = headerValue(headers, key);
         if (v) return v;
     }
+    const stableOnly = conversationOnly === "stable";
+    if (conversationOnly === true) return normalizeSessionId(body?.session_id) || normalizeSessionId(body?.conversation_id);
     const requestId = stableOnly || scope === "kiro" ? null : headerValue(headers, "x-client-request-id");
     if (requestId) return requestId;
     const fromBody =

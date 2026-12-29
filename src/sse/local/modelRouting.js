@@ -298,10 +298,13 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
     log.info("ACCOUNT_ATTEMPT", `${provider}/${model}`, diagnosticContext);
     let result;
     try {
+      const { active, presets } = chatSettings.customPromptConfig || {};
+      const promptPreset = !trial && chatSettings.customPromptEnabled && presets?.find(p => p.name === active);
       result = await handleChatCore({
       retryCount,
       requestId,
       diagnosticContext,
+      accountChanged: excludedAccounts.size > 0,
       onUpstreamOverload: modelStats.onOverload,
       onUpstreamStatus: risk?.onUpstreamStatus,
       onRequestComplete: modelStats.onComplete,
@@ -324,7 +327,8 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       ponytailEnabled: !!chatSettings.ponytailEnabled,
       ponytailLevel: chatSettings.ponytailLevel || "full",
       customPromptEnabled: !trial && !!chatSettings.customPromptEnabled,
-      customPrompt: chatSettings.customPrompt || "",
+      customPrompt: promptPreset?.system ?? chatSettings.customPrompt ?? "",
+      customPromptPairs: promptPreset?.pairs,
       clientAbortSignal: stickyBinding ? AbortSignal.any([request?.signal, attemptTimeout.signal].filter(Boolean)) : request?.signal,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,

@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button } from "@/shared/components";
-import { getModelsByProviderId } from "@/shared/constants/models";
+import { selectCatalogAccount } from "@/shared/utils/selectableModels";
+import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers";
 
 const STORAGE_KEYS = {
@@ -113,6 +114,11 @@ function getProviderLabel(connection) {
   return connection?.name || humanize(connection?.provider || connection?.id || "provider");
 }
 
+function isChatModel(model) {
+  const kind = getModelKind(model);
+  return !kind || kind === "llm" || kind === "imageToText";
+}
+
 function normalizeStaticModel(model, connection) {
   if (!model?.id) return null;
   return {
@@ -136,7 +142,7 @@ function normalizeLiveModel(model, connection) {
   let requestModel = rawId;
   const isCompatible = isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider);
   // Kilo IDs already contain an upstream vendor (e.g. openai/gpt-4.1).
-  if (connection.provider === "kilocode" || ((isCompatible || connection.provider === "codex" || connection.provider === "gemini") && !rawId.includes("/"))) {
+  if (connection.provider === "kilocode" || ((isCompatible || connection.provider === "codex" || connection.provider === "gemini") && !rawId.includes("/")) || (!isCompatible && !rawId.startsWith(`${connection.provider}/`))) {
     requestModel = `${connection.provider}/${rawId}`;
   }
 
@@ -219,7 +225,7 @@ export default function BasicChatPageClient() {
       setLoadError("");
 
       try {
-        const providersRes = await fetch("/api/providers", { cache: "no-store" });
+        const providersRes = await fetch("/api/providers?include=models", { cache: "no-store" });
         const providersData = await providersRes.json().catch(() => ({}));
         const connections = Array.isArray(providersData.connections)
           ? providersData.connections.filter((connection) => connection?.isActive !== false)
@@ -259,15 +265,28 @@ export default function BasicChatPageClient() {
           group.providerType = group.providerType || providerType;
           group.connections.push(connection);
 
-          const staticModels = (["codex", "kilocode", "gemini"].includes(providerId) ? [] : getModelsByProviderId(providerId))
-            .map((model) => normalizeStaticModel(model, connection))
-            .filter(Boolean);
-          group.models.push(...staticModels);
+          if (group.connections.length > 1) continue;
+          if (!["codex", "kilocode", "gemini"].includes(providerId)) {
+            const saved = providersData.liveModels?.[providerId];
+            const normalize = saved?.length ? normalizeLiveModel : normalizeStaticModel;
+            group.models = (saved?.length ? saved : getModelsByProviderId(providerId))
+              .filter(isChatModel)
+              .map((model) => normalize(model, connection))
+              .filter(Boolean);
+          }
         }
 
-        // Gemini's endpoint already merges the active connections.
+        // Fetch live catalogs for compatible providers and custom account-scoped
+        // catalogs (codex/kilocode/gemini). Gemini's endpoint merges active connections.
         const firstGemini = connections.find(c => c.provider === "gemini");
-        const catalogConnections = connections.filter(c => c.provider !== "gemini" || c === firstGemini);
+        const localCatalogConnections = connections.filter(c =>
+          c.provider === "codex" || c.provider === "kilocode" || (c.provider === "gemini" && c === firstGemini)
+        );
+        const compatible = Array.from(providerMap.values())
+          .filter(({ providerId }) => isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId))
+          .map((group) => selectCatalogAccount(group.connections))
+          .filter(Boolean);
+        const catalogConnections = [...localCatalogConnections, ...compatible];
         const liveResults = await Promise.all(
           catalogConnections.map(async (connection) => {
             try {
@@ -277,6 +296,7 @@ export default function BasicChatPageClient() {
               const data = await response.json();
               const enabled = connection.providerSpecificData?.enabledModels;
               const models = parseProviderModelsPayload(data)
+                .filter(isChatModel)
                 .filter(model => connection.provider !== "codex" || !Array.isArray(enabled) || !enabled.length
                   || enabled.some(id => [model.id, `cx/${model.id}`, `codex/${model.id}`].includes(id)))
                 .map((model) => normalizeLiveModel(model, connection))

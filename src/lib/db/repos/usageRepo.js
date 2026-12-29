@@ -20,7 +20,11 @@ function apiKeyIdentity(key) {
   return createHash("sha256").update(key.trim()).digest("hex").slice(0, 16);
 }
 
+const PENDING_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const ERROR_HIGHLIGHT_MS = 10 * 1000;
 const RING_CAP = 50;
+const RECENT_REQUEST_LIMIT = 20;
+const IMAGE_GENERATION_ENDPOINT = /^\/(?:api\/)?v1\/images\/generations\/?$/;
 const CONN_CACHE_TTL_MS = 30 * 1000;
 const PERIOD_MS = { "24h": 86400000, "7d": 604800000, "30d": 2592000000, "60d": 5184000000 };
 
@@ -33,6 +37,7 @@ if (!global._statsEmitter) {
 }
 if (!global._pendingRequestStarts) global._pendingRequestStarts = {};
 if (!global._pendingRequestDetails) global._pendingRequestDetails = {};
+if (!global._pendingGroups) global._pendingGroups = new Map();
 if (!global._recentRing) global._recentRing = { items: [], initialized: false };
 if (!global._connectionMapCache) global._connectionMapCache = { map: {}, ts: 0 };
 if (!global._statsEmitTimers) global._statsEmitTimers = { pending: null, update: null };
@@ -42,6 +47,7 @@ const pendingRequests = global._pendingRequests;
 const lastErrorProvider = global._lastErrorProvider;
 const pendingRequestStarts = global._pendingRequestStarts;
 const pendingRequestDetails = global._pendingRequestDetails;
+const pendingGroups = global._pendingGroups;
 const recentRing = global._recentRing;
 const connCache = global._connectionMapCache;
 const statsEmitTimers = global._statsEmitTimers;
@@ -187,15 +193,18 @@ async function calculateCost(provider, model, tokens) {
   }
 }
 
-function updatePendingCount(modelKey, connectionId, delta) {
-  pendingRequests.byModel[modelKey] = Math.max(0, (pendingRequests.byModel[modelKey] || 0) + delta);
-  if (!pendingRequests.byModel[modelKey]) delete pendingRequests.byModel[modelKey];
-  if (connectionId) {
-    const models = pendingRequests.byAccount[connectionId] ||= {};
-    models[modelKey] = Math.max(0, (models[modelKey] || 0) + delta);
-    if (!models[modelKey]) delete models[modelKey];
-    if (!Object.keys(models).length) delete pendingRequests.byAccount[connectionId];
+function adjustPending(counts, key, delta) {
+  const count = (counts[key] || 0) + delta;
+  if (count > 0) counts[key] = count;
+  else delete counts[key];
+}
+
+export function getActiveProviders() {
+  const providers = new Set();
+  for (const group of pendingGroups.values()) {
+    if (group.provider) providers.add(group.provider);
   }
+  return [...providers];
 }
 
 function finishPendingRequest(modelKey, provider, connectionId, entry, error) {
@@ -210,10 +219,29 @@ function finishPendingRequest(modelKey, provider, connectionId, entry, error) {
     delete pendingRequestDetails[timerKey];
     delete pendingRequestStarts[timerKey];
   }
-  updatePendingCount(modelKey, connectionId, -1);
+  adjustPending(pendingRequests.byModel, modelKey, -1);
+  if (connectionId) {
+    const models = pendingRequests.byAccount[connectionId];
+    if (models) {
+      adjustPending(models, modelKey, -1);
+      if (!Object.keys(models).length) delete pendingRequests.byAccount[connectionId];
+    }
+  }
+  const groupKey = JSON.stringify([connectionId, entry.model, provider]);
+  const group = pendingGroups.get(groupKey);
+  if (group) {
+    group.requests.delete(entry);
+    if (!group.requests.size) {
+      pendingGroups.delete(groupKey);
+      statsEmitter.emit("activity");
+    }
+  }
   if (error && provider) {
     lastErrorProvider.provider = provider.toLowerCase();
     lastErrorProvider.ts = Date.now();
+    clearTimeout(lastErrorProvider.timer);
+    lastErrorProvider.timer = setTimeout(() => scheduleStatsEvent("pending"), ERROR_HIGHLIGHT_MS);
+    lastErrorProvider.timer.unref?.();
   }
   scheduleStatsEvent("pending");
 }
@@ -226,14 +254,33 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
     finishPendingRequest(modelKey, provider, connectionId, pendingRequestDetails[timerKey]?.[0], error);
     return;
   }
-  const entry = { ...details, startedAt: Date.now() };
+  const entry = { ...details, model, startedAt: Date.now() };
   (pendingRequestDetails[timerKey] ||= []).push(entry);
   (pendingRequestStarts[timerKey] ||= []).push(entry.startedAt);
-  updatePendingCount(modelKey, connectionId, 1);
+  adjustPending(pendingRequests.byModel, modelKey, 1);
+  if (connectionId) {
+    const models = pendingRequests.byAccount[connectionId] ??= {};
+    adjustPending(models, modelKey, 1);
+  }
+  const groupKey = JSON.stringify([connectionId, model, provider]);
+  let group = pendingGroups.get(groupKey);
+  if (!group) {
+    group = { provider, requests: new Set() };
+    pendingGroups.set(groupKey, group);
+  }
+  group.requests.add(entry);
+  if (group.requests.size === 1) statsEmitter.emit("activity");
   scheduleStatsEvent("pending");
   // Keep long-running requests visible until their actual lifecycle ends.
   // Capture this entry so out-of-order completion cannot remove another request.
-  const finish = (failed = false) => finishPendingRequest(modelKey, provider, connectionId, entry, failed);
+  const finish = (failed = false) => {
+    clearTimeout(timer);
+    finishPendingRequest(modelKey, provider, connectionId, entry, failed);
+  };
+  const timer = setTimeout(() => finish(false), PENDING_IDLE_TIMEOUT_MS);
+  timer.unref?.();
+  finish.finish = finish;
+  finish.touch = () => { if (group.requests.has(entry)) timer.refresh?.(); };
   finish.update = updates => Object.assign(entry, updates);
   return finish;
 }
@@ -288,30 +335,11 @@ export async function getActiveRequests() {
   }
 
   await ensureRingInitialized();
-  const seen = new Set();
-  const recentRequests = [...recentRing.items]
-    .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-    .map((e) => {
-      const t = e.tokens || {};
-      return {
-        timestamp: e.timestamp, model: e.model, provider: e.provider || "",
-        clientIp: e.clientIp || "unknown",
-        promptTokens: t.prompt_tokens || t.input_tokens || 0,
-        completionTokens: t.completion_tokens || t.output_tokens || 0,
-        status: e.status || "ok",
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
+  const recentRequests = buildRecentRequests(
+    [...recentRing.items].sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+  );
 
-  const errorProvider = (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "";
+  const errorProvider = (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "";
   return {
     activeRequests,
     recentRequests,
@@ -324,6 +352,35 @@ export async function getActiveRequests() {
       ),
     },
   };
+}
+
+function buildRecentRequests(rows) {
+  const seen = new Set();
+  const recent = [];
+  for (const row of rows) {
+    const { timestamp, model } = row;
+    const provider = row.provider || "";
+    const tokens = parseJson(row.tokens, {}) || {};
+    const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
+    const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
+
+    // Distinct image requests often have identical or missing token counts.
+    if (!IMAGE_GENERATION_ENDPOINT.test(row.endpoint)) {
+      if (promptTokens === 0 && completionTokens === 0) continue;
+      const minute = timestamp ? timestamp.slice(0, 16) : "";
+      const key = `${model}|${provider}|${promptTokens}|${completionTokens}|${minute}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+
+    recent.push({
+      timestamp, model, provider, clientIp: row.clientIp || "unknown", promptTokens, completionTokens,
+      cachedTokens: tokens.cached_tokens || tokens.cache_read_input_tokens || 0,
+      status: row.status || "ok",
+    });
+    if (recent.length === RECENT_REQUEST_LIMIT) break;
+  }
+  return recent;
 }
 
 export async function saveRequestUsage(entry) {
@@ -344,7 +401,8 @@ export async function saveRequestUsage(entry) {
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
     db.transaction(() => {
-      const existing = db.get(
+      // Each image completion is already reported once, even when two finish in the same millisecond.
+      const existing = !IMAGE_GENERATION_ENDPOINT.test(entry.endpoint) && db.get(
         `SELECT id, endpoint FROM usageHistory
          WHERE timestamp = ?
            AND COALESCE(provider, '') = COALESCE(?, '')
@@ -573,9 +631,39 @@ function loadDaysInRange(adapter, maxDays) {
   return adapter.all(`SELECT dateKey, data FROM usageDaily WHERE dateKey >= ? ORDER BY dateKey ASC`, [cutoffKey]);
 }
 
+// Match the dashboard's local calendar days, except for the rolling 24h window.
+function usageStart(period) {
+  if (period === "all") return "";
+  if (period === "24h") return new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
+  const days = { today: 1, "7d": 7, "30d": 30, "60d": 60 }[period];
+  if (!days) return "";
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - days + 1);
+  return start.toISOString();
+}
+
+export async function getKeyUsage(period = "7d", keyId = null) {
+  const db = await getAdapter();
+  // Keep the time predicate in the join so inactive keys still have a row.
+  return db.all(
+    `SELECT k.id AS keyId, k.name AS keyName, COUNT(h.id) AS requests,
+            COALESCE(SUM(h.promptTokens), 0) AS promptTokens,
+            COALESCE(SUM(h.completionTokens), 0) AS completionTokens,
+            COALESCE(SUM(h.cost), 0) AS cost, MAX(h.timestamp) AS lastUsed
+     FROM apiKeys k
+     LEFT JOIN usageHistory h ON h.apiKey = k.key AND h.timestamp >= ?
+     ${keyId !== null ? "WHERE k.id = ?" : ""}
+     GROUP BY k.id, k.name ORDER BY k.createdAt, k.id`,
+    keyId !== null ? [usageStart(period), keyId] : [usageStart(period)]
+  );
+}
+
 export async function getUsageStats(period = "all", filter = {}) {
   const db = await getAdapter();
-  const apiKeyFilter = typeof filter.apiKey === "string" ? filter.apiKey.trim() : "";
+  const opts = typeof filter === "string" ? { keyId: filter } : (filter || {});
+  const keyId = typeof opts.keyId === "string" ? opts.keyId : null;
+  const apiKeyFilter = typeof opts.apiKey === "string" ? opts.apiKey.trim() : "";
 
   const [{ getProviderConnections }, { getApiKeys }, { getProviderNodes }] = await Promise.all([
     import("./connectionsRepo.js"),
@@ -595,52 +683,40 @@ export async function getUsageStats(period = "all", filter = {}) {
   } catch {}
 
   let allApiKeys = [];
-  try { allApiKeys = await getApiKeys(); } catch {}
+  try { allApiKeys = await getApiKeys(); } catch (error) {
+    if (keyId !== null) throw error;
+  }
   const apiKeyMap = {};
   for (const k of allApiKeys) {
     if (k.key) apiKeyMap[k.key.trim()] = { name: k.name, id: k.id, createdAt: k.createdAt };
   }
   const clientIpAliasMap = await getClientIpAliasMapCached();
 
+  const selected = keyId === null ? null : allApiKeys.find((k) => k.id === keyId);
+  if (keyId !== null && !selected?.key) return null;
+  const effectiveApiKey = apiKeyFilter || selected?.key || "";
+  const keyParams = effectiveApiKey ? [effectiveApiKey] : [];
+  // Live pending/error state is global and cannot be attributed to one key.
+  const pending = selected ? { byAccount: {}, byModel: {} } : pendingRequests;
+
   // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = apiKeyFilter
-    ? db.all(`SELECT timestamp, provider, model, clientIp, tokens, status FROM usageHistory WHERE apiKey = ? ORDER BY id DESC LIMIT 100`, [apiKeyFilter])
-    : db.all(`SELECT timestamp, provider, model, clientIp, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100`);
-  const seen = new Set();
-  const recentRequests = recentRows
-    .map((r) => {
-      const t = parseJson(r.tokens, {}) || {};
-      return {
-        timestamp: r.timestamp, model: r.model, provider: r.provider || "", clientIp: r.clientIp || "unknown",
-        promptTokens: t.prompt_tokens || t.input_tokens || 0,
-        completionTokens: t.completion_tokens || t.output_tokens || 0,
-        cachedTokens: t.cached_tokens || t.cache_read_input_tokens || 0,
-        status: r.status || "ok",
-      };
-    })
-    .filter((e) => {
-      if (e.promptTokens === 0 && e.completionTokens === 0) return false;
-      const minute = e.timestamp ? e.timestamp.slice(0, 16) : "";
-      const key = `${e.model}|${e.provider}|${e.promptTokens}|${e.completionTokens}|${minute}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(0, 20);
+  const recentRows = db.all(`SELECT timestamp, provider, model, endpoint, ${selected ? "" : "clientIp, "}tokens, status FROM usageHistory
+    ${effectiveApiKey ? "WHERE apiKey = ?" : ""} ORDER BY id DESC LIMIT 100`, keyParams);
+  const recentRequests = buildRecentRequests(recentRows);
 
   const stats = {
     totalRequests: 0,
     totalPromptTokens: 0, totalCompletionTokens: 0, totalCachedTokens: 0, totalCost: 0,
     byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {}, byClientIp: {},
     last10Minutes: [],
-    pending: pendingRequests,
+    pending,
     activeRequests: [],
     recentRequests,
-    errorProvider: (Date.now() - lastErrorProvider.ts < 10000) ? lastErrorProvider.provider : "",
+    errorProvider: !selected && (Date.now() - lastErrorProvider.ts < ERROR_HIGHLIGHT_MS) ? lastErrorProvider.provider : "",
   };
 
   // Active requests
-  for (const [connectionId, models] of Object.entries(pendingRequests.byAccount)) {
+  for (const [connectionId, models] of Object.entries(pending.byAccount)) {
     for (const [modelKey, count] of Object.entries(models)) {
       if (count > 0) {
         const accountName = connectionMap[connectionId] || `Account ${connectionId.slice(0, 8)}...`;
@@ -664,15 +740,10 @@ export async function getUsageStats(period = "all", filter = {}) {
     bucketMap[ts] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 };
     stats.last10Minutes.push(bucketMap[ts]);
   }
-  const recent10 = apiKeyFilter
-    ? db.all(
-      `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? AND apiKey = ?`,
-      [tenMinutesAgo.toISOString(), now.toISOString(), apiKeyFilter]
-    )
-    : db.all(
-      `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ?`,
-      [tenMinutesAgo.toISOString(), now.toISOString()]
-    );
+  const recent10 = db.all(
+    `SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ? ${effectiveApiKey ? "AND apiKey = ?" : ""}`,
+    [tenMinutesAgo.toISOString(), now.toISOString(), ...keyParams]
+  );
   for (const r of recent10) {
     const tt = new Date(r.timestamp).getTime();
     const minuteStart = Math.floor(tt / 60000) * 60000;
@@ -837,24 +908,15 @@ export async function getUsageStats(period = "all", filter = {}) {
       if (stats.byEndpoint[endpointKey] && new Date(ts) > new Date(stats.byEndpoint[endpointKey].lastUsed)) stats.byEndpoint[endpointKey].lastUsed = ts;
     }
   } else {
-    // 24h / today: live history
-    let cutoff;
-    if (period === "today") {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
-      cutoff = startOfDay.toISOString();
-    } else if (PERIOD_MS[period]) {
-      cutoff = new Date(Date.now() - PERIOD_MS[period]).toISOString();
-    } else {
-      cutoff = null;
-    }
+    // Daily totals do not preserve the connection, endpoint, or clientIp per key.
+    const cutoff = usageStart(period);
     const conds = [];
     const params = [];
     if (cutoff) { conds.push("timestamp >= ?"); params.push(cutoff); }
-    if (apiKeyFilter) { conds.push("apiKey = ?"); params.push(apiKeyFilter); }
+    if (effectiveApiKey) { conds.push("apiKey = ?"); params.push(effectiveApiKey); }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
     const filtered = db.all(
-      `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, clientIp, promptTokens, completionTokens, cost, tokens FROM usageHistory ${where}`,
+      `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, ${selected ? "" : "clientIp, "}promptTokens, completionTokens, cost, tokens FROM usageHistory ${where}`,
       params
     );
 
@@ -908,7 +970,8 @@ export async function getUsageStats(period = "all", filter = {}) {
         const keyInfo = apiKeyMap[apiKeyVal];
         const apiKeyMasked = maskApiKey(apiKeyVal);
         const keyName = keyInfo?.name || apiKeyMasked || r.apiKey.slice(0, 8) + "...";
-        const apiKeyKey = apiKeyIdentity(apiKeyVal);
+        // Filtered reports by keyId use the public ID. Preserve hashed identity otherwise.
+        const apiKeyKey = selected?.id ?? apiKeyIdentity(apiKeyVal);
         const akKey = `${apiKeyKey}|${r.model}|${r.provider || "unknown"}`;
         if (!stats.byApiKey[akKey]) {
           stats.byApiKey[akKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0, rawModel: r.model, provider: providerDisplayName, apiKeyMasked, keyName, apiKeyKey, lastUsed: r.timestamp };
@@ -928,12 +991,12 @@ export async function getUsageStats(period = "all", filter = {}) {
 
       const clientIp = r.clientIp || "unknown";
       const ipApiKeyVal = r.apiKey && typeof r.apiKey === "string" ? r.apiKey : null;
-      const ipApiKeyKey = ipApiKeyVal || "local-no-key";
+      const ipApiKeyKey = selected?.id ?? (ipApiKeyVal || "local-no-key");
       const ipKey = `${clientIp}|${ipApiKeyKey}|${r.model}|${r.provider || "unknown"}`;
       const ipKeyInfo = ipApiKeyVal ? apiKeyMap[ipApiKeyVal] : null;
-      const ipKeyName = ipKeyInfo?.name || (ipApiKeyVal ? ipApiKeyVal.slice(0, 8) + "..." : "Local (No API Key)");
+      const ipKeyName = ipKeyInfo?.name || (ipApiKeyVal ? (selected ? maskApiKey(ipApiKeyVal) : ipApiKeyVal.slice(0, 8) + "...") : "Local (No API Key)");
       if (!stats.byClientIp[ipKey]) {
-        stats.byClientIp[ipKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0, clientIp, rawModel: r.model, provider: providerDisplayName, apiKey: ipApiKeyVal, keyName: ipKeyName, apiKeyKey: ipApiKeyKey, lastUsed: r.timestamp };
+        stats.byClientIp[ipKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0, clientIp, rawModel: r.model, provider: providerDisplayName, apiKey: selected ? null : ipApiKeyVal, keyName: ipKeyName, apiKeyKey: ipApiKeyKey, lastUsed: r.timestamp };
       }
       const ipe = stats.byClientIp[ipKey];
       ipe.requests++; ipe.promptTokens += promptTokens; ipe.completionTokens += completionTokens; ipe.cost += entryCost;

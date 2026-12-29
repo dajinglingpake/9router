@@ -17,7 +17,7 @@ function getTimeString() {
  * @param {string} options.provider - Provider name
  * @param {string} options.model - Model name
  */
-export function createStreamController({ onDisconnect, onError, onComplete, log, provider, model, reqTag = "", externalSignal = null } = {}) {
+export function createStreamController({ onDisconnect, onError, onComplete, onFinish, onActivity, log, provider, model, reqTag = "", externalSignal = null } = {}) {
   const abortController = new AbortController();
   const startTime = Date.now();
   let disconnected = false;
@@ -58,15 +58,25 @@ export function createStreamController({ onDisconnect, onError, onComplete, log,
     startTime,
 
     isConnected: () => !disconnected,
+    onActivity,
 
     // Call when client disconnects
-    handleDisconnect,
+    handleDisconnect: (reason = "client_closed") => {
+      if (disconnected) return;
+      disconnected = true;
+      cleanup();
+      onFinish?.();
+      dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
+      abortController.abort();
+      onDisconnect?.({ reason, duration: Date.now() - startTime });
+    },
 
     // Call when stream completes normally (no line here — "📊 done" is authoritative)
     handleComplete: () => {
       if (disconnected) return;
       disconnected = true;
       cleanup();
+      onFinish?.();
       onComplete?.();
     },
 
@@ -79,6 +89,7 @@ export function createStreamController({ onDisconnect, onError, onComplete, log,
       }
       disconnected = true;
       cleanup();
+      onFinish?.();
       logStream("✗", `ERROR: ${error.message}${error.stack ? `\n    ${error.stack}` : ""}`, true);
       onError?.(error);
       abortController.abort(error);
@@ -186,7 +197,8 @@ export function createDisconnectAwareStream(transformStream, streamController, o
         // Controller already closed = downstream ended; not an upstream error, skip noisy log.
         const msg0 = error?.message || "";
         const isControllerClosed = msg0.includes("already closed") || msg0.includes("Invalid state");
-        if (!isControllerClosed) streamController.handleError(error);
+        if (isControllerClosed) streamController.handleComplete();
+        else streamController.handleError(error);
         void cancelUpstream(error);
 
         // Treat network resets / socket hang up / abort as graceful close
@@ -280,6 +292,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
 
   const upstreamTap = new TransformStream({
     transform(chunk, controller) {
+      streamController.onActivity?.();
       chunkCount++;
       const sz = chunk?.byteLength || chunk?.length || 0;
       totalBytes += sz;
