@@ -663,7 +663,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     }
 
     // Streaming response
-    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+    const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx, providerResponse });
     return await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, onTerminal: trackDone, streamDetailId, credentials });
   } catch (error) {
     trackDone(true);

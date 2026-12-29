@@ -15,6 +15,7 @@ import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { RESPONSES_NAMESPACES } from "../../translator/schema/blocks.js";
 import { toResponsesCompletion } from "../../translator/concerns/finishReason.js";
+import { buildCodexRoutingMeta } from "@/shared/utils/codexRouting.js";
 
 function openAICompletionToResponses(responseBody, customToolNames, toolNameMap) {
   const choice = responseBody?.choices?.[0];
@@ -259,8 +260,16 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
 
   const usage = extractUsageFromResponse(responseBody);
   const totalLatency = Date.now() - requestStartTime;
+  const routing = provider === "codex"
+    ? buildCodexRoutingMeta({
+        requestedModel: finalBody?.model || model,
+        headers: providerResponse?.headers,
+        sseModel: responseBody?.model || null,
+        sseServiceTier: responseBody?.service_tier || null,
+      })
+    : null;
   appendLog({ tokens: usage, status: "200 OK" });
-  saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency: { ttft: totalLatency, total: totalLatency }, silent: true });
+  saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency: { ttft: totalLatency, total: totalLatency }, routing, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: totalLatency } }));
 
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
@@ -325,6 +334,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
       finish_reason: translatedResponse?.choices?.[0]?.finish_reason || "unknown"
     },
     pxpipe,
+    routing,
     status: "success"
   }, { endpoint: clientRawRequest?.endpoint || null })).catch(err => {
     console.error("[RequestDetail] Failed to save:", err.message);

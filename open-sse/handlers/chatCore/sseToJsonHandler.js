@@ -15,6 +15,7 @@ import { toResponsesCompletion } from "../../translator/concerns/finishReason.js
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
 import { saveRequestDetail, appendRequestLog } from "@/lib/usageDb.js";
+import { buildCodexRoutingMeta } from "@/shared/utils/codexRouting.js";
 
 function textFromResponsesMessageItem(item) {
   if (!item?.content || !Array.isArray(item.content)) return "";
@@ -186,13 +187,25 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
   const isCodexResponsesApi = isResponsesProvider(provider) || targetFormat === FORMATS.OPENAI_RESPONSES;
   if (isCodexResponsesApi) {
     try {
-      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body);
+      let sseRouting = null;
+      const jsonResponse = await convertResponsesStreamToJson(providerResponse.body, {
+        onRouting: (meta) => { sseRouting = meta; },
+      });
       if (onRequestSuccess) await onRequestSuccess();
 
       const usage = jsonResponse.usage || {};
       const totalLatency = Date.now() - requestStartTime;
+      const routing = provider === "codex"
+        ? buildCodexRoutingMeta({
+            requestedModel: finalBody?.model || model,
+            headers: providerResponse?.headers,
+            sseModel: sseRouting?.model || jsonResponse.model || null,
+            sseSafetyBuffering: sseRouting?.safetyBuffering,
+            sseServiceTier: sseRouting?.serviceTier || jsonResponse.service_tier || null,
+          })
+        : null;
       appendLog({ tokens: usage, status: "200 OK" });
-      saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency: { ttft: totalLatency, total: totalLatency }, silent: true });
+      saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency: { ttft: totalLatency, total: totalLatency }, routing, silent: true });
       if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: totalLatency } }));
 
       // Same cache-inclusive total for the recorded detail, so the DB and the
@@ -206,6 +219,7 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
         latency: { ttft: totalLatency, total: totalLatency },
         tokens: { prompt_tokens: inTokensForLog, completion_tokens: usage.output_tokens || 0 },
         response: { content: textContent, thinking: null, finish_reason: jsonResponse.status || "unknown" },
+        routing,
         status: "success"
       }, { endpoint: clientRawRequest?.endpoint || null })).catch(() => {});
 

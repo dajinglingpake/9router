@@ -11,6 +11,7 @@ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLin
 import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
+import { buildCodexRoutingMeta, extractCodexRoutingHeaders } from "@/shared/utils/codexRouting.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -127,8 +128,9 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, geminiQuotaRecorded, pxpipe, reqTag, log, onRequestComplete }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, geminiQuotaRecorded, pxpipe, reqTag, log, onRequestComplete, providerResponse }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+  const routingHeaders = provider === "codex" ? extractCodexRoutingHeaders(providerResponse?.headers) : null;
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
     if (contentObj?.successful) onRequestComplete?.(usage);
@@ -139,6 +141,15 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     const safeContent = contentObj?.content || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
     const completion = contentObj?.finishReason ? toResponsesCompletion(contentObj.finishReason) : null;
+    const routing = provider === "codex"
+      ? buildCodexRoutingMeta({
+          requestedModel: finalBody?.model || model,
+          headers: routingHeaders,
+          sseModel: contentObj?.observedModel || null,
+          sseSafetyBuffering: contentObj?.observedSafetyBuffering,
+          sseServiceTier: contentObj?.observedServiceTier || null,
+        })
+      : null;
 
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, apiKey, clientIp: clientRawRequest?.clientIp,
@@ -152,13 +163,14 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
         content: safeContent, thinking: safeThinking, type: "streaming"
       },
       pxpipe,
+      routing,
       status: contentObj?.successful === false ? "error" : "success"
     }, { id: streamDetailId, endpoint: clientRawRequest?.endpoint || null })).catch(err => {
       console.error("[RequestDetail] Failed to update streaming content:", err.message);
     });
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
-    saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency, label: "STREAM USAGE", silent: true });
+    saveUsageStats({ provider, model, tokens: usage, geminiQuotaRecorded, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, clientIp: clientRawRequest?.clientIp, latency, routing, label: "STREAM USAGE", silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency }));
   };
 

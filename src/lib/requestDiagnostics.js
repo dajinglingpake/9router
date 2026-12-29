@@ -9,6 +9,7 @@ import { DIAGNOSTIC_TOKEN_COLUMNS, extractDiagnosticTokenUsage } from "./diagnos
 import { ACCOUNT_QUALITY_MAX_LENGTH, getAccountQualityMetadata, isAccountQualityColor } from "@/shared/utils/accountQuality.js";
 import { getAccountPlan } from "./accountPlan.js";
 import { getCodexTrialIdentity } from "@/shared/utils/codexTrialIdentity.js";
+import { sanitizeRoutingMeta } from "@/shared/utils/codexRouting.js";
 import { safeDiagnosticMessage } from "open-sse/utils/upstreamDiagnostics.js";
 
 const MAX_ROWS = 20000;
@@ -84,6 +85,7 @@ export async function getRequestDiagnostics(options) {
   const usage = db.all(`SELECT id, timestamp, provider, model, connectionId, apiKey, endpoint, clientIp, status, promptTokens, completionTokens,
     CASE WHEN json_valid(meta) THEN json_extract(meta, '$.latency.total') END AS latencyMs,
     CASE WHEN json_valid(meta) THEN json_extract(meta, '$.latency.ttft') END AS ttftMs,
+    CASE WHEN json_valid(meta) THEN json_extract(meta, '$.routing') END AS routing,
     ${DIAGNOSTIC_TOKEN_COLUMNS}
     FROM usageHistory INDEXED BY idx_uh_ts WHERE timestamp >= ? AND timestamp < ?${providerClause}${detailClause} ORDER BY timestamp DESC, id DESC LIMIT ?`, [start, end, ...providerParams, ...detailParams, MAX_ROWS + 1]);
   const errors = db.all(`SELECT id, timestamp, connectionId, provider, model, requestId, retryCount, recovered, data
@@ -99,11 +101,13 @@ export async function getRequestDiagnostics(options) {
     const latencyMs = valueOrNull(r.latencyMs), rawTtft = valueOrNull(r.ttftMs);
     // Legacy full-response and missing-first-chunk timings equal total; exclude them from first-packet statistics.
     const ttftMs = rawTtft !== null && latencyMs !== null && rawTtft < latencyMs ? rawTtft : null;
+    const routing = r.routing ? sanitizeRoutingMeta(parseJson(r.routing, null)) : null;
     return { id: `usage-${r.id}`, timestamp: new Date(r.timestamp).getTime(), provider: r.provider || "unknown", model: r.model || "—",
       ...identity(r.connectionId, key), kind: info ? info.category === "cancelled" ? "cancelled" : "error" : "success",
       latencyMs, ttftMs, ...extractDiagnosticTokenUsage(r), firstPacketTiming: ttftMs === null ? "unavailable" : "legacy_first_chunk",
       statusCode: info?.statusCode || null, message: info?.summary || "请求成功完成", source: "upstream",
-      recovered: false, retryCount: 0, requestId: null, endpoint: r.endpoint, clientIp: r.clientIp };
+      recovered: false, retryCount: 0, requestId: routing?.requestId || null, endpoint: r.endpoint, clientIp: r.clientIp,
+      ...(routing ? { routing } : {}) };
   });
   const attempts = new Map();
   for (const r of errors.slice(0, MAX_ROWS)) {

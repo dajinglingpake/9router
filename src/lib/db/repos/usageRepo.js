@@ -396,7 +396,11 @@ export async function saveRequestUsage(entry) {
 
     let inserted = false;
     let rowId = null;
-    const meta = { latency: entry.latency || null, ...(entry.geminiQuotaRecorded && { geminiQuotaRecorded: true }) };
+    const meta = {
+      latency: entry.latency || null,
+      ...(entry.geminiQuotaRecorded && { geminiQuotaRecorded: true }),
+      ...(entry.routing && { routing: entry.routing }),
+    };
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
@@ -507,6 +511,7 @@ function mapUsageHistoryRow(row) {
     timestamp: row.timestamp, provider: row.provider, model: row.model,
     connectionId: row.connectionId, apiKey: row.apiKey, apiKeyMasked: maskApiKey(row.apiKey), endpoint: row.endpoint, clientIp: row.clientIp,
     cost: row.cost, status: row.status, tokens: parseJson(row.tokens, {}), latency: meta.latency || {},
+    ...(meta.routing ? { routing: meta.routing } : {}),
   };
 }
 

@@ -27,11 +27,16 @@ function processSSEMessage(msg, state) {
   if (eventType === "response.created") {
     state.responseId = parsed.response?.id || state.responseId;
     state.created = parsed.response?.created_at || state.created;
+    if (typeof parsed.response?.model === "string" && parsed.response.model.trim()) state.model = parsed.response.model.trim();
+    if (typeof parsed.response?.service_tier === "string" && parsed.response.service_tier.trim()) state.serviceTier = parsed.response.service_tier.trim();
+    if (Object.prototype.hasOwnProperty.call(parsed, "safety_buffering")) state.safetyBuffering = parsed.safety_buffering;
   } else if (eventType === "response.output_item.done") {
     state.items.set(parsed.output_index ?? 0, parsed.item);
   } else if (["response.completed", "response.done", "response.incomplete", "response.failed"].includes(eventType)) {
     state.status = parsed.response?.status || (eventType === "response.done" ? "completed" : eventType.slice("response.".length));
     state.responseId = parsed.response?.id || state.responseId;
+    if (typeof parsed.response?.model === "string" && parsed.response.model.trim()) state.model = parsed.response.model.trim();
+    if (typeof parsed.response?.service_tier === "string" && parsed.response.service_tier.trim()) state.serviceTier = parsed.response.service_tier.trim();
     state.incompleteDetails = parsed.response?.incomplete_details;
     state.error = parsed.response?.error;
     if (Array.isArray(parsed.response?.output)) {
@@ -50,7 +55,7 @@ const EMPTY_RESPONSE = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
  * @param {ReadableStream} stream - SSE stream from provider
  * @returns {Promise<Object>} Final JSON response in Responses API format
  */
-export async function convertResponsesStreamToJson(stream) {
+export async function convertResponsesStreamToJson(stream, { onRouting } = {}) {
   if (!stream || typeof stream.getReader !== "function") {
     return { id: `resp_${Date.now()}`, object: "response", created_at: Math.floor(Date.now() / 1000), status: "failed", output: [], usage: { ...EMPTY_RESPONSE } };
   }
@@ -96,11 +101,25 @@ export async function convertResponsesStreamToJson(stream) {
     output.push(state.items.get(i) || { type: "message", content: [], role: "assistant" });
   }
 
+  // Emit non-standard Codex routing telemetry through sidecar callback so the
+  // OpenAI Responses JSON returned to downstream clients stays strictly standard.
+  if (typeof onRouting === "function" && (state.model || state.serviceTier || state.safetyBuffering !== undefined)) {
+    try {
+      onRouting({
+        model: state.model || null,
+        serviceTier: state.serviceTier || null,
+        ...(state.safetyBuffering !== undefined ? { safetyBuffering: state.safetyBuffering } : {}),
+      });
+    } catch { /* fail-open */ }
+  }
+
   return {
     id: state.responseId || `resp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     object: "response",
     created_at: state.created,
     status: state.status || "completed",
+    ...(state.model ? { model: state.model } : {}),
+    ...(state.serviceTier ? { service_tier: state.serviceTier } : {}),
     ...(state.incompleteDetails ? { incomplete_details: state.incompleteDetails } : {}),
     ...(state.error ? { error: state.error } : {}),
     output,

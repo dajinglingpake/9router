@@ -1637,5 +1637,19 @@
   "Session digest": "会话摘要",
   "Minimum interval": "最短请求间隔",
   "ms": "毫秒",
-  "Select an option": "请选择"
+  "Select an option": "请选择",
+  "Codex Routing": "Codex 路由信息",
+  "Model Mismatch": "模型不一致",
+  "Matched · No Safety Buffering": "模型一致 · 无安全缓冲",
+  "No Safety Buffering": "无安全缓冲",
+  "Matched": "模型一致",
+  "Requested Model": "请求模型",
+  "Actual Model (SSE / Header)": "实际响应模型（SSE / 响应头）",
+  "turn-state Length": "turn-state 长度",
+  "Safety Buffering": "安全缓冲信号",
+  "Absent": "未返回",
+  "Request ID": "请求 ID",
+  "CF-Ray": "CF-Ray",
+  "Service Tier": "服务层级",
+  "Model matched, no safety buffering signal returned": "响应模型一致，但未返回安全缓冲信号"
 }

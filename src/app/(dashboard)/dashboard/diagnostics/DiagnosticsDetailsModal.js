@@ -7,6 +7,7 @@ import { clock, duration, formatNumber, throughput, tokenCount, Icon } from "./f
 import { getOutputThroughput } from "@/shared/utils/outputThroughput.js";
 import { isReportedOverload } from "@/shared/utils/diagnosticStatistics";
 import { isSlowResponse } from "@/shared/utils/requestDiagnostics";
+import { hasSafetyBufferingSignal } from "@/shared/utils/codexRouting.js";
 import AccountQualityBadge from "@/shared/components/AccountQualityBadge";
 import AccountPlanBadge from "@/shared/components/AccountPlanBadge";
 import DiagnosticsRawError from "./DiagnosticsRawError";
@@ -64,7 +65,10 @@ function RequestRow({ record, expanded, onToggle, slowMs }) {
     <tr className="border-t border-border-subtle hover:bg-surface-2/40">
       <td className="whitespace-nowrap px-5 py-4 font-mono text-xs"><button onClick={onToggle} aria-expanded={expanded} aria-label={`查看 ${clock(record.timestamp)} 的请求详情`} className="flex min-h-9 cursor-pointer items-center gap-1.5 hover:text-primary"><Icon className={`text-[16px] ${expanded ? "rotate-90" : ""}`}>chevron_right</Icon>{clock(record.timestamp)}</button><span className="ml-5 text-[11px] text-text-muted">{new Date(record.timestamp).toLocaleDateString("zh-CN")}</span></td>
       <td className="max-w-64 px-5 py-4"><p className="select-text font-medium">{record.apiKeyName}</p><p className="mt-1 select-text break-all text-xs text-text-muted">{record.accountName}</p><div className="flex flex-wrap items-center gap-x-2"><AccountPlanBadge connection={record} /><AccountQualityBadge connection={record} /></div></td>
-      <td className="px-5 py-4"><p className="whitespace-nowrap font-mono text-xs">{record.model}</p><p className="mt-1 text-xs text-text-muted">{record.provider}</p></td>
+      <td className="px-5 py-4"><p className="whitespace-nowrap font-mono text-xs">{record.model}</p><p className="mt-1 text-xs text-text-muted">{record.provider}</p>
+        {record.routing?.mismatch && <span className="mt-1 inline-block rounded bg-red-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-red-700 dark:text-red-300">实际: {record.routing.actualModel}</span>}
+        {record.routing && !record.routing.mismatch && !hasSafetyBufferingSignal(record.routing) && <span className="mt-1 inline-block rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">无安全缓冲</span>}
+      </td>
       <td className="px-5 py-4"><Status record={record} /></td>
       <td className="whitespace-nowrap px-5 py-4 font-mono text-xs"><span className="text-text-muted">{duration(record.ttftMs)}</span><span className="mx-1.5 text-text-muted">/</span><span className={slow ? "text-amber-700 dark:text-amber-300" : ""}>{duration(record.latencyMs)}</span>{slow && <span className="ml-2 rounded bg-warning/10 px-1.5 py-0.5 font-sans text-amber-700 dark:text-amber-300">长响应</span>}</td>
       <td className="max-w-60 px-5 py-4 text-xs leading-5 text-text-muted">{record.kind === "success" ? slow ? "响应耗时偏高" : "—" : <>
@@ -75,7 +79,13 @@ function RequestRow({ record, expanded, onToggle, slowMs }) {
     {expanded && <tr className="border-t border-border-subtle bg-surface-2/40"><td colSpan={6} className="px-7 py-4">
       {record.kind !== "success" && <DiagnosticsRawError message={record.rawMessage} />}
       <dl className="grid gap-x-8 gap-y-2 text-xs sm:grid-cols-2 xl:grid-cols-3">
-      {[["请求 ID", record.requestId || "未记录"], ["来源", ({ upstream: "上游", router: "路由 / 排队", client: "客户端" })[record.source] || record.source], ["客户端 IP", record.clientIp || "未记录"], ["端点", record.endpoint || "未记录"],
+      {[["请求 ID", record.requestId || record.routing?.requestId || "未记录"], ["来源", ({ upstream: "上游", router: "路由 / 排队", client: "客户端" })[record.source] || record.source], ["客户端 IP", record.clientIp || "未记录"], ["端点", record.endpoint || "未记录"],
+        ...(record.routing ? [
+          ["实际路由模型", `${record.routing.actualModel || "未返回"}${record.routing.mismatch ? "（与请求不一致）" : ""}`],
+          ["安全缓冲信号", [record.routing.safetyBufferingEnabled != null ? `enabled=${record.routing.safetyBufferingEnabled}` : null, record.routing.safetyBufferingFasterModel ? `faster=${record.routing.safetyBufferingFasterModel}` : null, record.routing.sseSafetyBuffering != null ? `sse=${String(record.routing.sseSafetyBuffering)}` : null].filter(Boolean).join(" · ") || "未返回"],
+          ["turn-state 长度", typeof record.routing.turnStateLength === "number" ? `${record.routing.turnStateLength} 字符` : "未返回"],
+          ...(record.routing.cfRay ? [["CF-Ray", record.routing.cfRay]] : []),
+        ] : []),
         ...(record.kind === "success" ? [["全程输出吞吐（含执行内等待）", throughput(rates?.totalTps)], ["非思考全程吞吐", throughput(rates?.nonReasoningTps)], ["输入 token", tokenCount(record.inputTokens)], ["总输出 token", tokenCount(record.outputTokens)], ["思考 token", tokenCount(record.reasoningTokens)]]
           : [["重试次数", record.retryCount], ["上游 HTTP 状态", record.upstreamStatus ?? "未记录"], ["本地排队耗时", duration(record.queueWaitMs)]])
       ].map(([label, value]) => <div key={label} className="min-w-0"><dt className="mb-1 text-text-muted">{label}</dt><dd className="break-all font-medium text-text-main">{value}</dd></div>)}

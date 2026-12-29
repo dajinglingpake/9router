@@ -8,6 +8,7 @@ import Pagination from "@/shared/components/Pagination";
 import { cn } from "@/shared/utils/cn";
 import { AI_PROVIDERS, getProviderByAlias } from "@/shared/constants/providers";
 import { getInputTokens, getOutputTokens, getCachedTokens, getCacheCreationTokens } from "./tokenDisplay";
+import { hasSafetyBufferingSignal } from "@/shared/utils/codexRouting.js";
 
 let providerNameCache = null;
 let providerNodesCache = null;
@@ -381,8 +382,18 @@ export default function RequestDetailsTab() {
                     <td className="whitespace-nowrap p-4 text-sm text-text-main">
                       {formatDashboardDate(detail.timestamp)}
                     </td>
-                    <td className="max-w-[260px] truncate p-4 font-mono text-sm text-text-main">
-                      {detail.model}
+                    <td className="max-w-[260px] p-4 font-mono text-sm text-text-main">
+                      <div className="truncate">{detail.model}</div>
+                      {detail.routing?.actualModel && detail.routing.mismatch && (
+                        <div className="mt-1 inline-flex items-center gap-1 whitespace-nowrap rounded bg-red-500/10 px-1.5 py-0.5 font-sans text-[11px] font-medium text-red-700 dark:text-red-300" title={`Requested ${detail.routing.requestedModel || detail.model}, upstream returned ${detail.routing.actualModel}`}>
+                          → <span className="font-mono">{detail.routing.actualModel}</span>
+                        </div>
+                      )}
+                      {detail.routing?.actualModel && !detail.routing.mismatch && !hasSafetyBufferingSignal(detail.routing) && (
+                        <div className="mt-1 inline-flex items-center gap-1 whitespace-nowrap rounded bg-amber-500/10 px-1.5 py-0.5 font-sans text-[11px] font-medium text-amber-800 dark:text-amber-300" title="Model matched, no safety buffering signal returned">
+                          <span>No Safety Buffering</span> · <span className="font-mono">{detail.routing.actualModel}</span>
+                        </div>
+                      )}
                     </td>
                     <td className="max-w-[180px] truncate p-4 text-sm text-text-main">
                        <span className="font-medium">
@@ -512,6 +523,73 @@ export default function RequestDetailsTab() {
                 </span>
               </div>
             </div>
+
+            {selectedDetail.routing && (
+              <div className="rounded-lg border border-black/5 dark:border-white/5 p-4" data-routing-detail>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="material-symbols-outlined text-[18px] text-text-muted">query_stats</span>
+                    <span className="font-semibold text-sm text-text-main">Codex Routing</span>
+                  </div>
+                  <span className={cn(
+                    "text-xs px-2 py-0.5 rounded font-medium",
+                    selectedDetail.routing.mismatch
+                      ? "bg-red-500/15 text-red-600 dark:text-red-300"
+                      : !hasSafetyBufferingSignal(selectedDetail.routing)
+                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  )}>
+                    {selectedDetail.routing.mismatch
+                      ? "Model Mismatch"
+                      : !hasSafetyBufferingSignal(selectedDetail.routing)
+                        ? "Matched · No Safety Buffering"
+                        : "Matched"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                  <div>
+                    <span className="text-text-muted block">Requested Model</span>
+                    <span className="font-mono text-text-main">{selectedDetail.routing.requestedModel || selectedDetail.model || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-text-muted block">Actual Model (SSE / Header)</span>
+                    <span className={cn("font-mono", selectedDetail.routing.mismatch ? "text-red-600 dark:text-red-300 font-semibold" : "text-text-main")}>
+                      {selectedDetail.routing.sseModel || "—"} / {selectedDetail.routing.headerModel || "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-text-muted block">turn-state Length</span>
+                    <span className="font-mono text-text-main">
+                      {typeof selectedDetail.routing.turnStateLength === "number" ? `${selectedDetail.routing.turnStateLength} chars` : "—"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-text-muted block">Safety Buffering</span>
+                    <span className="font-mono text-text-main">
+                      {[
+                        selectedDetail.routing.safetyBufferingEnabled != null ? `enabled=${selectedDetail.routing.safetyBufferingEnabled}` : null,
+                        selectedDetail.routing.safetyBufferingFasterModel ? `faster=${selectedDetail.routing.safetyBufferingFasterModel}` : null,
+                        selectedDetail.routing.sseSafetyBuffering != null ? `sse=${String(selectedDetail.routing.sseSafetyBuffering)}` : null,
+                      ].filter(Boolean).join(" · ") || "Absent"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-text-muted block">Request ID</span>
+                    <span className="font-mono break-all text-text-main">{selectedDetail.routing.requestId || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-text-muted block">CF-Ray</span>
+                    <span className="font-mono break-all text-text-main">{selectedDetail.routing.cfRay || "—"}</span>
+                  </div>
+                  {selectedDetail.routing.serviceTier && (
+                    <div>
+                      <span className="text-text-muted block">Service Tier</span>
+                      <span className="font-mono text-text-main">{selectedDetail.routing.serviceTier}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {selectedDetail.pxpipe && (
               <div className="rounded-lg border border-black/5 dark:border-white/5 p-4">

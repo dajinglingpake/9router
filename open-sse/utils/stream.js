@@ -9,6 +9,7 @@ import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
 import { createLocalStreamMonitor } from "./localStreamMonitor.js";
+import { parseCodexSseRoutingSnapshot } from "@/shared/utils/codexRouting.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
 
@@ -96,6 +97,21 @@ export function createSSEStream(options = {}) {
   let sseLineCount = 0;
   let sseEmittedCount = 0;
   const eventTypeCounts = {};
+  let observedModel = null;
+  let observedSafetyBuffering = undefined;
+  let observedServiceTier = null;
+  const captureRouting = (parsed) => {
+    if (provider !== "codex") return;
+    try {
+      const snap = parseCodexSseRoutingSnapshot(parsed);
+      if (!snap) return;
+      if (snap.model) observedModel = snap.model;
+      if (Object.prototype.hasOwnProperty.call(snap, "safetyBuffering") && observedSafetyBuffering === undefined) {
+        observedSafetyBuffering = snap.safetyBuffering;
+      }
+      if (snap.serviceTier) observedServiceTier = snap.serviceTier;
+    } catch { /* fail-open */ }
+  };
 
   // Track Responses API event framing for same-format passthrough (codex)
   let currentOpenAIResponsesEvent = null;
@@ -143,6 +159,9 @@ export function createSSEStream(options = {}) {
         thinking: accumulatedThinking,
         successful: monitor.isSuccessful(),
         finishReason: state?.responsesFinishReason,
+        ...(observedModel ? { observedModel } : {}),
+        ...(observedSafetyBuffering !== undefined ? { observedSafetyBuffering } : {}),
+        ...(observedServiceTier ? { observedServiceTier } : {}),
       }, finalUsage, ttftAt);
     }
   };
@@ -204,6 +223,7 @@ export function createSSEStream(options = {}) {
             try {
               let parsed = JSON.parse(trimmed.slice(5).trim());
               observeOutcome(parsed, currentOpenAIResponsesEvent);
+              captureRouting(parsed);
 
               const idFixed = fixInvalidId(parsed);
 
@@ -343,6 +363,7 @@ export function createSSEStream(options = {}) {
         const parsed = parseSSELine(trimmed, targetFormat);
         if (!parsed) continue;
         observeOutcome(parsed, currentOpenAIResponsesEvent);
+        captureRouting(parsed);
 
         // Responses API same-format passthrough: preserve event framing + track terminal state
         const isOpenAIResponsesStream = targetFormat === FORMATS.OPENAI_RESPONSES;
@@ -521,7 +542,10 @@ export function createSSEStream(options = {}) {
           const tailIsDone = tail.startsWith("data:") && tail.slice(5).trim() === "[DONE]";
           if (!tailIsDone && buffer) {
             const parsed = parseSSELine(tail, targetFormat);
-            if (parsed) observeOutcome(parsed, currentOpenAIResponsesEvent);
+            if (parsed) {
+              observeOutcome(parsed, currentOpenAIResponsesEvent);
+              captureRouting(parsed);
+            }
             let output = buffer;
             if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
               output = "data: " + buffer.slice(5);
@@ -551,7 +575,10 @@ export function createSSEStream(options = {}) {
           // accepts "data: " lines, so an NDJSON provider (Ollama) lost whatever
           // arrived without its closing newline.
           const parsed = parseSSELine(buffer.trim(), targetFormat);
-          if (parsed) observeOutcome(parsed, currentOpenAIResponsesEvent);
+          if (parsed) {
+            observeOutcome(parsed, currentOpenAIResponsesEvent);
+            captureRouting(parsed);
+          }
           // parseSSELine turns the SSE sentinel "data: [DONE]" into { done: true },
           // which must not be translated. An Ollama chunk also carries done:true,
           // but it is the real final chunk — it holds finish_reason and the token
