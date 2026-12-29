@@ -174,6 +174,13 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
         { "Retry-After": String(seconds), "x-9router-risk-rule": risk.blocked.rule }, { retryAfterSeconds: seconds });
     }
 
+    // Pace API Key / session cooldowns before holding any account concurrency slot
+    // so one throttled caller cannot block innocent users on a shared account.
+    if (risk?.ctx && await waitForRiskInterval(risk.ctx, request?.signal, deadline, "preSlot")) {
+      if (request?.signal?.aborted) return rejectChatRequest(499, "请求已取消。", clientRawRequest, "router");
+      if (Date.now() >= deadline) return rejectChatRequest(503, "账号繁忙，排队等待超时，请稍后重试。", clientRawRequest, "router");
+    }
+
     const modelStats = trackModelRequest(request, { connectionId: credentials.connectionId, provider, model, requestId, endpoint: clientRawRequest?.endpoint, caller: clientRawRequest });
     // API Key limits are a backstop, not a hard admission gate. Let requests
     // fill the account slots first; only once this provider's account slots are
@@ -229,7 +236,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       throw error;
     }
 
-    if (risk?.ctx && await waitForRiskInterval(risk.ctx, request?.signal, deadline)) {
+    if (risk?.ctx && await waitForRiskInterval(risk.ctx, request?.signal, deadline, "postSlot")) {
       if (request?.signal?.aborted) return rejectChatRequest(499, "请求已取消。", clientRawRequest, "router");
       if (Date.now() >= deadline) return rejectChatRequest(503, "账号繁忙，排队等待超时，请稍后重试。", clientRawRequest, "router");
     }

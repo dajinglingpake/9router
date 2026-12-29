@@ -35,6 +35,8 @@ export function parseCommandCodeModels(data) {
     });
 }
 
+const FETCH_TIMEOUT_MS = 5000;
+
 /**
  * Fetch the live catalog. Returns null when the vendor endpoint is unreachable
  * or answers non-2xx so callers can fall back to their static list.
@@ -43,7 +45,8 @@ export async function resolveCommandCodeModels(fetchImpl = fetch) {
   try {
     const response = await fetchImpl(COMMANDCODE_MODELS_URL, {
       method: "GET",
-      headers: { ...commandcodeProvider.transport.headers }
+      headers: { ...commandcodeProvider.transport.headers },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!response?.ok) return null;
     const models = parseCommandCodeModels(await response.json());

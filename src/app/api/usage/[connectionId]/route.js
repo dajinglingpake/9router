@@ -8,6 +8,7 @@ import { getSavedCodexQuotaEstimates } from "@/lib/local/loadCodexQuotaEstimates
 import { getCodexQuotaDollars } from "@/lib/local/codexQuotaSummary.js";
 
 import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
+import { CODEX_QUOTA_LOCK_PREFIX } from "@/sse/local/quotaRouting.js";
 
 export { refreshAndUpdateCredentials } from "@/lib/providerUsage";
 
@@ -26,11 +27,13 @@ export async function GET(request, { params }) {
     const connection = await getProviderConnectionById(connectionId);
     if (!connection) return Response.json({ error: "Connection not found" }, { status: 404 });
     const force = new URL(request.url).searchParams.get("force") === "1";
-    const isRateLimited = Number(connection.errorCode) === 429;
     const readStartedAt = Date.now();
-    const usage = await loadConnectionUsage(connection, { force: force || isRateLimited, signal: request.signal });
+    const hasActiveCodexQuotaLock = connection.provider === "codex"
+      && Object.entries(connection).some(([key, value]) => key.startsWith(CODEX_QUOTA_LOCK_PREFIX) && Date.parse(value) > readStartedAt);
+    const shouldCheckRelease = Number(connection.errorCode) === 429 || hasActiveCodexQuotaLock;
+    const usage = await loadConnectionUsage(connection, { force: force || shouldCheckRelease, signal: request.signal });
     request.signal.throwIfAborted();
-    if (isRateLimited) {
+    if (shouldCheckRelease) {
       await releaseRateLimitFromUsage(connection.id, usage, readStartedAt)
         .catch(error => console.warn(`[Usage] ${connection.provider}: failed to release 429 lock: ${error.message}`));
     }

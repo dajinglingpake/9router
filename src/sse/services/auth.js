@@ -7,7 +7,7 @@ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
-import { invalidateCodexQuotaSnapshot, isCodexQuotaLockReleased, quotaLockKey } from "../local/quotaRouting.js";
+import { CODEX_QUOTA_LOCK_PREFIX, invalidateCodexQuotaSnapshot, isCodexQuotaLockReleased, quotaLockKey } from "../local/quotaRouting.js";
 import { markAccountUnavailable as markCodexUnavailable, clearAccountError as clearCodexError } from "../local/accountHealth.js";
 import * as log from "../utils/logger.js";
 import { filterAccountPoolForRequest } from "./accountApiKeyAccess.js";
@@ -445,15 +445,22 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
   if (!usage?.quotas || usage.message) return false;
   // Re-read: a fresh 429 may have landed while usage was in flight.
   const conn = await getProviderConnectionById(connectionId);
-  if (!conn || Number(conn.errorCode) !== RATE_LIMIT_STATUS) return false;
-  if (new Date(conn.lastErrorAt).getTime() > readStartedAt) return false;
-
+  if (!conn) return false;
+  const isRateLimit = Number(conn.errorCode) === RATE_LIMIT_STATUS;
   const now = Date.now();
   const lockKeys = Object.keys(conn).filter((k) => k.startsWith(MODEL_LOCK_PREFIX) && conn[k]);
   const activeLocks = lockKeys.filter((k) => new Date(conn[k]).getTime() > now);
+  const hasActiveCodexQuotaLock = conn.provider === "codex"
+    && activeLocks.some((k) => k.startsWith(CODEX_QUOTA_LOCK_PREFIX));
+  if (!isRateLimit && !hasActiveCodexQuotaLock) return false;
+  const errorBeforeRead = !(new Date(conn.lastErrorAt).getTime() > readStartedAt);
+  if (isRateLimit && !errorBeforeRead) return false;
+
   let released;
   if (activeLocks.length) {
-    released = activeLocks.filter((k) => isLockReleasedByUsage(conn.provider, usage, k));
+    released = activeLocks.filter((k) =>
+      (isRateLimit || k.startsWith(CODEX_QUOTA_LOCK_PREFIX)) && isLockReleasedByUsage(conn.provider, usage, k)
+    );
     if (released.length === 0) return false;
   } else {
     // Locks already expired but the 429 status stayed: clear it only when usage proves capacity.
@@ -464,15 +471,18 @@ export async function releaseRateLimitFromUsage(connectionId, usage, readStarted
 
   // Clear the released locks plus any expired ones.
   const update = Object.fromEntries(lockKeys
-    .filter((k) => released.includes(k) || !activeLocks.includes(k))
+    .filter((k) => released.includes(k) || (!activeLocks.includes(k) && (isRateLimit || k.startsWith(CODEX_QUOTA_LOCK_PREFIX))))
     .map((k) => [k, null]));
-  if (released.length === activeLocks.length) {
+  if (released.length === activeLocks.length && (isRateLimit || errorBeforeRead)) {
     Object.assign(update, { testStatus: "active", lastError: null, errorCode: null, lastErrorAt: null, backoffLevel: 0 });
   }
   const saved = await updateProviderConnection(conn.id, update, {
     resetHealthState: false,
     expectedModelLocks: Object.fromEntries(Object.keys(update).filter(key => key.startsWith(MODEL_LOCK_PREFIX)).map(key => [key, conn[key]])),
-    matches: current => current.lastErrorAt === conn.lastErrorAt && Number(current.errorCode) === RATE_LIMIT_STATUS,
+    matches: current => current.lastErrorAt === conn.lastErrorAt
+      && (isRateLimit
+        ? Number(current.errorCode) === RATE_LIMIT_STATUS
+        : (current.errorCode ?? null) === (conn.errorCode ?? null)),
   });
   if (!saved) return false;
   if (conn.provider === "codex") invalidateCodexQuotaSnapshot(conn.id);

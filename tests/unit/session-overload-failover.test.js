@@ -633,6 +633,58 @@ describe("stable account bindings during overload", () => {
     }
   });
 
+  it("does not block other users on a shared maxConcurrency=1 account during apiKey cooldown wait", async () => {
+    const a = await account("shared-risk", 1);
+    await db.updateSettings({ accountRisk: {
+      frequency: { mode: "protect", scope: "apiKey", hourlyRequests: 2, intervalMs: 5000, durationMinutes: 1 },
+    } });
+    const sendFor = (keyId, sessionId, signal) => {
+      const body = { model: `cx/${MODEL}`, input: "hello", stream: false };
+      const request = new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-session-id": sessionId },
+        body: JSON.stringify(body),
+        signal,
+      });
+      const caller = { headers: Object.fromEntries(request.headers), body, endpoint: "/v1/responses", apiKeyRecordId: keyId, clientIp: "192.0.2.1" };
+      return routing.handleSingleModelChat(body, body.model, caller, request, null, new Set(), new Set(), Date.now() + 6000);
+    };
+
+    upstream.mockResolvedValue(success());
+    expect((await sendFor("key-bad", "s1")).status).toBe(200);
+
+    // Second request from key-bad triggers the apiKey frequency cooldown guard and
+    // enters preSlot cooldown wait without acquiring the shared account slot.
+    const abort = new AbortController();
+    const slowPromise = sendFor("key-bad", "s2", abort.signal);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(loads.getAccountActiveCount(a.id)).toBe(0);
+
+    // Normal user on the same maxConcurrency=1 shared account finishes immediately.
+    const normalStart = Date.now();
+    const normalResponse = await sendFor("key-good", "s-good");
+    expect(normalResponse.status).toBe(200);
+    expect(Date.now() - normalStart).toBeLessThan(1000);
+
+    // Aborting the waiting caller returns 499 promptly with zero slot leak.
+    abort.abort();
+    expect((await slowPromise).status).toBe(499);
+    expect(loads.getAccountActiveCount(a.id)).toBe(0);
+    expect(limiter.getConcurrencySnapshot().filter(item => item.scope === "account")).toEqual([]);
+  });
+
+  it("caps abnormal Codex 429 Retry-After deadlines at 24 hours", async () => {
+    const a = await account("cap-test");
+    const { markAccountUnavailable } = await import("@/sse/local/accountHealth.js");
+    const { MAX_CODEX_RETRY_AFTER_MS } = await import("open-sse/config/errorConfig.js");
+    const tenDaysLater = Date.now() + 10 * 24 * 60 * 60 * 1000;
+    const { cooldownMs } = await markAccountUnavailable(a.id, 429, "Rate limit exceeded", "codex", MODEL, tenDaysLater);
+    expect(cooldownMs).toBeLessThanOrEqual(MAX_CODEX_RETRY_AFTER_MS);
+    expect(cooldownMs).toBeGreaterThan(MAX_CODEX_RETRY_AFTER_MS - 10_000);
+    const saved = await db.getProviderConnectionById(a.id);
+    expect(Date.parse(saved[`modelLock_${MODEL}`]) - Date.now()).toBeLessThanOrEqual(MAX_CODEX_RETRY_AFTER_MS);
+  });
+
   it("releases a recovered quota window without dropping a simultaneous model throttle", async () => {
     const a = await account("a");
     const shared = await import("@/sse/services/auth.js");

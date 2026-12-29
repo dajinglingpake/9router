@@ -16,7 +16,8 @@ function normalizeClientIp(value) {
     if (ipv4WithPort) ip = ipv4WithPort[1];
   }
 
-  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (/^::ffff:/i.test(ip)) ip = ip.slice(7);
+  else if (ip.includes(":")) ip = ip.toLowerCase();
   return ip;
 }
 

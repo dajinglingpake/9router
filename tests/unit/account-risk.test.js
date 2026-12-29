@@ -217,14 +217,84 @@ describe("temporary protection", () => {
     expect(getRiskGuards()).toMatchObject([{ rule: "frequency", scope: "apiKey" }]);
   });
 
-  it("evaluates account and key IP windows independently when both are enabled", () => {
+  it("evaluates account and key IP windows independently without cross-scope pollution", () => {
     db.settings.wecomAlerts.enabled = false;
     configure({ multiIp: { mode: "protect", threshold: 2, scope: "both" } });
     visit();
     expect(visit({ ip: ip2, id: "B" }).blocked.scope).toBe("apiKey");
-    expect(visit({ ip: ip3, key: "K2" }).blocked.scope).toBe("account");
+    // K1 was rejected and never reached account B, so ip2 must not pollute account B's window.
+    expect(visit({ ip: ip3, key: "K2", id: "B" }).blocked).toBeUndefined();
+    expect(visit({ ip: ip2, key: "K3", id: "B" }).blocked.scope).toBe("account");
     expect(visit({ ip: ip1, id: "A" }).blocked).toBeUndefined();
     expect(getRiskGuards()).toHaveLength(2);
+  });
+
+  it("prevents an already-blocked or newly-blocked key from poisoning a shared account window", () => {
+    db.settings.wecomAlerts.enabled = false;
+    configure({ multiIp: { mode: "protect", threshold: 3, scope: "both" } });
+    // Shared account B already has two normal keys on ip1 and ip2.
+    expect(visit({ id: "B", key: "K2", ip: ip1 }).blocked).toBeUndefined();
+    expect(visit({ id: "B", key: "K3", ip: ip2 }).blocked).toBeUndefined();
+    // Abusive K1 reaches threshold 3 on ip3 while also targeting account B.
+    expect(visit({ id: "C", key: "K1", ip: ip1 }).blocked).toBeUndefined();
+    expect(visit({ id: "D", key: "K1", ip: ip2 }).blocked).toBeUndefined();
+    expect(visit({ id: "B", key: "K1", ip: ip3 }).blocked.scope).toBe("apiKey");
+    // Account B must still not be guarded; an already-blocked K1 retry with another IP also must not poison B.
+    expect(getRiskGuards().map(g => `${g.scope}:${g.rule}`)).toEqual(["apiKey:multiIp"]);
+    expect(visit({ id: "B", key: "K1", ip: "192.0.2.4" }).blocked.scope).toBe("apiKey");
+    expect(getRiskGuards()).toHaveLength(1);
+    expect(visit({ id: "B", key: "K4", ip: ip1 }).blocked).toBeUndefined();
+    expect(visit({ id: "B", key: "K4", ip: ip3 }).blocked.scope).toBe("account");
+  });
+
+  it("continues evaluating drift and frequency when multiIp reaches MAX_GUARDS_PER_RULE", () => {
+    db.settings.wecomAlerts.enabled = false;
+    configure({
+      multiIp: { mode: "protect", threshold: 2, durationMinutes: 1 },
+      drift: { mode: "protect", durationMinutes: 1 },
+      frequency: { mode: "protect", scope: "apiKey", hourlyRequests: 2, durationMinutes: 1 },
+    });
+    for (let i = 0; i < 256; i++) {
+      visit({ id: `acc-${i}`, key: `fill-${i}`, ip: ip1, session: `s-${i}` });
+      visit({ id: `acc-${i}`, key: `fill-${i}`, ip: ip2, session: `s-${i}` });
+    }
+    expect(getRiskGuards().filter(g => g.rule === "multiIp")).toHaveLength(256);
+
+    // Seed an overflow account and session, then trigger multiIp (at capacity -> fail open)
+    // and verify drift is not skipped.
+    visit({ id: "ov-a", key: "ov-k", ip: ip1, session: "ov-s" });
+    const res = visit({ id: "ov-b", key: "ov-k", ip: ip2, session: "ov-s" });
+    expect(res.blocked).toMatchObject({ rule: "drift", scope: "session" });
+
+    // Without drift blocking, verify frequency also still runs when multiIp is at capacity.
+    visit({ id: "ov-a", key: "ov-k2", ip: ip1, session: "ov-s2" });
+    visit({ id: "ov-a", key: "ov-k2", ip: ip2, session: "ov-s2" });
+    expect(getRiskGuards().some(g => g.rule === "frequency" && g.scope === "apiKey")).toBe(true);
+  });
+
+  it("splits waitForRiskInterval into preSlot (apiKey/session) and postSlot (account)", async () => {
+    db.settings.wecomAlerts.enabled = false;
+    configure({
+      frequency: { mode: "protect", scope: "apiKey", hourlyRequests: 2, intervalMs: 1000 },
+      upstream: { mode: "protect", threshold: 1, intervalMs: 1000 },
+    });
+    visit();
+    const { ctx } = visit();
+    recordRiskResponse(ctx, { status: 429 });
+    // postSlot ignores apiKey cooldown; preSlot ignores account upstream cooldown.
+    const preDone = vi.fn();
+    const preWait = waitForRiskInterval(ctx, null, Date.now() + 10000, "preSlot").then(preDone);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(preDone).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await preWait;
+    expect(preDone).toHaveBeenCalledOnce();
+
+    const postDone = vi.fn();
+    const postWait = waitForRiskInterval(ctx, null, Date.now() + 10000, "postSlot").then(postDone);
+    await vi.advanceTimersByTimeAsync(1000);
+    await postWait;
+    expect(postDone).toHaveBeenCalledOnce();
   });
 
   it("keeps the same expiry through blocked retries, then admits and starts from a clean window", () => {
@@ -308,11 +378,15 @@ describe("temporary protection", () => {
     expect(db.post).not.toHaveBeenCalled();
   });
 
-  it("uses the server-stamped peer IP when available", () => {
+  it("uses the server-stamped peer IP when available and normalizes ::FFFF: and IPv6 case", () => {
     vi.stubEnv("NINEROUTER_PEER_TOKEN", "test-peer");
-    const request = new Request(url, { headers: { "x-9r-peer-token": "test-peer", "x-9r-real-ip": "::ffff:" + ip1 } });
     configure({ multiIp: { mode: "alert" } });
-    expect(visit({ request, ip: ip2 }).ctx.ip).toBe(ip1);
+    const lower = new Request(url, { headers: { "x-9r-peer-token": "test-peer", "x-9r-real-ip": "::ffff:" + ip1 } });
+    const upper = new Request(url, { headers: { "x-9r-peer-token": "test-peer", "x-9r-real-ip": "::FFFF:" + ip1 } });
+    const ipv6 = new Request(url, { headers: { "x-9r-peer-token": "test-peer", "x-9r-real-ip": "2001:DB8::1" } });
+    expect(visit({ request: lower, ip: ip2 }).ctx.ip).toBe(ip1);
+    expect(visit({ request: upper, ip: ip2 }).ctx.ip).toBe(ip1);
+    expect(visit({ request: ipv6, ip: ip2 }).ctx.ip).toBe("2001:db8::1");
   });
 });
 

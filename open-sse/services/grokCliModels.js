@@ -9,6 +9,7 @@ import { refreshProviderCredentials } from "./oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 
 const MODELS_URL = `${GROK_CLI_BASE_URL}/models`;
+const FETCH_TIMEOUT_MS = 5000;
 
 function modelEntries(data) {
   const value = Array.isArray(data) ? data : data?.data ?? data?.models ?? data?.results ?? [];
@@ -85,6 +86,7 @@ export async function resolveGrokCliModels(credentials, options = {}) {
     {
       method: "GET",
       headers: buildHeaders(token, credentials?.providerSpecificData),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     },
     proxyOptions,
   );

@@ -188,14 +188,52 @@ function checkDistinct(ctx, rule, scope, id, source, name, now) {
   if (guard?.info.action === "block" && !guard.allowed.has(source)) return guard.info;
 }
 
+function wouldReachDistinct(rule, key, source, now) {
+  const { policy, windows } = state.rules.get(rule);
+  const entry = windows.get(key);
+  if (!entry || entry.until <= now) return policy.threshold <= 1;
+  const cutoff = now - policy.windowSeconds * 1000;
+  let distinct = entry.sources.has(source) && entry.sources.get(source).time > cutoff ? 0 : 1;
+  for (const item of entry.sources.values()) {
+    if (item.time > cutoff) distinct++;
+  }
+  return distinct >= policy.threshold;
+}
+
 function inspect(ctx, request, now) {
   const { policy: multiIp } = state.rules.get("multiIp");
-  let conflict;
-  for (const [scope, id] of subjects(ctx, multiIp.scope)) {
-    const blocked = checkDistinct(ctx, "multiIp", scope, id, ctx.ip, ctx.ip, now);
-    if (blocked && (!conflict || blocked.expiresAt > conflict.expiresAt)) conflict = blocked;
+  if (ctx.ip && multiIp.mode !== "off") {
+    const targets = subjects(ctx, multiIp.scope);
+    // Check apiKey before account so a multi-device Key cannot poison a shared account.
+    if (multiIp.scope === "both") targets.reverse();
+    if (multiIp.mode === "protect") {
+      let blocked;
+      for (const [scope, id] of targets) {
+        const guard = liveGuard("multiIp", `${scope}:${id}`, now);
+        if (guard?.info.action === "block" && !guard.allowed.has(ctx.ip)
+          && (!blocked || guard.info.expiresAt > blocked.expiresAt)) {
+          blocked = guard.info;
+        }
+      }
+      if (blocked) return blocked;
+      const pending = targets.filter(([scope, id]) => !liveGuard("multiIp", `${scope}:${id}`, now));
+      const triggered = pending.find(([scope, id]) => wouldReachDistinct("multiIp", `${scope}:${id}`, ctx.ip, now));
+      if (triggered) {
+        const [scope, id] = triggered;
+        const guard = checkDistinct(ctx, "multiIp", scope, id, ctx.ip, ctx.ip, now);
+        if (guard) return guard;
+        // At MAX_GUARDS_PER_RULE capacity this rule fails open; continue checking other rules.
+      } else {
+        for (const [scope, id] of pending) {
+          checkDistinct(ctx, "multiIp", scope, id, ctx.ip, ctx.ip, now);
+        }
+      }
+    } else {
+      for (const [scope, id] of targets) {
+        checkDistinct(ctx, "multiIp", scope, id, ctx.ip, ctx.ip, now);
+      }
+    }
   }
-  if (conflict) return conflict;
   if (ctx.session) {
     const blocked = checkDistinct(ctx, "drift", "session", ctx.session, ctx.accountId, ctx.account, now);
     if (blocked) return blocked;
@@ -278,14 +316,19 @@ export function inspectAccountRisk(settings, input) {
 
 // Compose concurrent protections by waiting for the latest deadline, then
 // reserving all matching subjects together. A release wakes sleepers immediately.
-export async function waitForRiskInterval(ctx, signal, deadline) {
+export async function waitForRiskInterval(ctx, signal, deadline, phase = "all") {
   try {
     if (!ctx) return;
-    const account = "account:" + ctx.accountId;
-    const keys = [
-      ["frequency", account], ["frequency", "apiKey:" + ctx.keyId],
-      ["upstream", account], ["drift", "session:" + ctx.session],
-    ];
+    const keys = [];
+    if (phase !== "postSlot") {
+      if (ctx.keyId) keys.push(["frequency", "apiKey:" + ctx.keyId]);
+      if (ctx.session) keys.push(["drift", "session:" + ctx.session]);
+    }
+    if (phase !== "preSlot" && ctx.accountId) {
+      const account = "account:" + ctx.accountId;
+      keys.push(["frequency", account], ["upstream", account]);
+    }
+    if (!keys.length) return false;
     let waited = false;
     while (!signal?.aborted && Date.now() < deadline) {
       const now = Date.now();

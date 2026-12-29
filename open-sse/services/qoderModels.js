@@ -37,6 +37,7 @@ import {
 } from "../shared/qoder/constants.js";
 
 const FETCH_TIMEOUT_MS = 15_000;
+const PAT_FETCH_TIMEOUT_MS = 5_000;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1h, same as the Kiro catalog
 
 const PAT_PREFIX = "pt-";
@@ -137,8 +138,11 @@ async function resolvePatCredential(pat, proxyOptions = null, signal = null, reg
   const cached = patJobCache.get(cacheKey);
   if (cached && cached.expiresAt - Date.now() > PAT_REFRESH_BUFFER_MS) return cached;
 
-  const { jobToken, expiresAt } = await exchangeJobToken(pat, proxyOptions, signal, region);
-  const userId = await fetchUserIdForJobToken(jobToken, proxyOptions, signal, region);
+  const patSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(PAT_FETCH_TIMEOUT_MS)])
+    : AbortSignal.timeout(PAT_FETCH_TIMEOUT_MS);
+  const { jobToken, expiresAt } = await exchangeJobToken(pat, proxyOptions, patSignal, region);
+  const userId = await fetchUserIdForJobToken(jobToken, proxyOptions, patSignal, region);
   const resolved = { accessToken: jobToken, userId, expiresAt };
   patJobCache.set(cacheKey, resolved);
   return resolved;

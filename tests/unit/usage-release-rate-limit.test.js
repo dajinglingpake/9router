@@ -124,6 +124,55 @@ describe("releaseRateLimitFromUsage", () => {
     expect(await releaseRateLimitFromUsage("acc-1", { ...usage, limitReached: true }, READ_STARTED)).toBe(false);
   });
 
+  it.each([503, 502])("releases an active Codex quota lock even when errorCode was overwritten by %s", async errorCode => {
+    // Coexists with an active overload lock: release only the quota lock and keep the 503/502 status.
+    const withOverload = limited({
+      provider: "codex", errorCode, lastError: `upstream ${errorCode}`,
+      "modelLock_glm-5": undefined,
+      "modelLock_codex-quota-normal": at(60 * MIN),
+      modelLock___all: at(MIN),
+    });
+    mocks.getProviderConnectionById.mockResolvedValue(withOverload);
+    const usage = { limitReached: false, quotas: { session: { used: 10, total: 100 } } };
+    expect(await releaseRateLimitFromUsage("acc-1", usage, READ_STARTED)).toBe(true);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith(
+      "acc-1",
+      { "modelLock_codex-quota-normal": null },
+      expect.objectContaining({
+        resetHealthState: false,
+        expectedModelLocks: { "modelLock_codex-quota-normal": withOverload["modelLock_codex-quota-normal"] },
+        matches: expect.any(Function),
+      }),
+    );
+    const firstMatches = mocks.updateProviderConnection.mock.calls[0][2].matches;
+    expect(firstMatches(withOverload)).toBe(true);
+    expect(firstMatches({ ...withOverload, errorCode: 401 })).toBe(false);
+    expect(firstMatches({ ...withOverload, lastErrorAt: at(MIN) })).toBe(false);
+
+    // Once the overload lock has expired, clearing the quota lock restores healthy status.
+    mocks.updateProviderConnection.mockClear();
+    const expiredOverload = { ...withOverload, modelLock___all: at(-MIN) };
+    mocks.getProviderConnectionById.mockResolvedValue(expiredOverload);
+    expect(await releaseRateLimitFromUsage("acc-1", usage, READ_STARTED)).toBe(true);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith(
+      "acc-1",
+      { "modelLock_codex-quota-normal": null, ...CLEARED_STATUS },
+      expect.objectContaining({ resetHealthState: false, matches: expect.any(Function) }),
+    );
+    const secondMatches = mocks.updateProviderConnection.mock.calls[0][2].matches;
+    expect(secondMatches(expiredOverload)).toBe(true);
+    expect(secondMatches({ ...expiredOverload, errorCode: 429 })).toBe(false);
+    expect(secondMatches({ ...expiredOverload, lastErrorAt: at(MIN) })).toBe(false);
+  });
+
+  it("does not clear a Codex non-429 error when no active quota lock exists", async () => {
+    mocks.getProviderConnectionById.mockResolvedValue(limited({
+      provider: "codex", errorCode: 503, "modelLock_glm-5": undefined, modelLock___all: at(MIN),
+    }));
+    expect(await releaseRateLimitFromUsage("acc-1", { limitReached: false, quotas: { session: { used: 10, total: 100 } } }, READ_STARTED)).toBe(false);
+    expect(mocks.updateProviderConnection).not.toHaveBeenCalled();
+  });
+
   it("releases only the Claude model locks whose windows have capacity", async () => {
     const claude = limited({
       provider: "claude",

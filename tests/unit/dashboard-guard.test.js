@@ -65,6 +65,29 @@ describe("dashboard guard public LLM API access", () => {
     expect(await proxy(request("/api/providers/account/session-export"))).toBe(mocks.nextResponse);
   });
 
+  it("requires dashboard authentication for account-risk settings and system metrics", async () => {
+    for (const [pathname, method] of [
+      ["/api/settings/account-risk", "GET"],
+      ["/api/settings/account-risk", "PATCH"],
+      ["/api/settings/account-risk", "DELETE"],
+      ["/api/system/metrics", "GET"],
+    ]) {
+      const req = { ...request(pathname), method };
+      mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+      mocks.getSettings.mockResolvedValue({ requireLogin: true });
+      expect((await proxy(req)).status).toBe(401);
+
+      mocks.verifyDashboardAuthToken.mockResolvedValue(true);
+      expect(await proxy(req)).toBe(mocks.nextResponse);
+
+      mocks.verifyDashboardAuthToken.mockResolvedValue(false);
+      expect(await proxy({ ...request(pathname, { "x-9r-cli-token": "cli-token" }), method })).toBe(mocks.nextResponse);
+
+      mocks.getSettings.mockResolvedValue({ requireLogin: false });
+      expect(await proxy(req)).toBe(mocks.nextResponse);
+    }
+  });
+
   it("requires dashboard authentication to clear error logs even with login disabled", async () => {
     mocks.getSettings.mockResolvedValue({ requireLogin: false });
     const req = { ...request("/api/system/errors"), method: "DELETE" };

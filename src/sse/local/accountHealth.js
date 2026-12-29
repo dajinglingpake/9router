@@ -1,6 +1,6 @@
 import { getProviderConnections, getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { checkFallbackError, buildModelLockUpdate } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS, DEFAULT_ACCOUNT_COOLDOWN_MIN_MS, DEFAULT_ACCOUNT_COOLDOWN_MAX_MS } from "open-sse/config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, MAX_CODEX_RETRY_AFTER_MS, DEFAULT_ACCOUNT_COOLDOWN_MIN_MS, DEFAULT_ACCOUNT_COOLDOWN_MAX_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId } from "@/shared/constants/providers.js";
 import { pauseAccountQueue } from "../services/concurrencyLimiter.js";
 import * as log from "../utils/logger.js";
@@ -56,11 +56,14 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
-    // Explicit Codex Retry-After deadlines must not be shortened by the generic cap.
+    // Preserve explicit Codex Retry-After deadlines beyond the 30m cap, with a 24h safety ceiling.
     const providerId = resolveProviderId(provider);
-    cooldownMs = providerId === "antigravity" || providerId === "claude" || (providerId === "codex" && status === 429)
-      ? resetsAtMs - Date.now()
-      : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
+    const rawCooldownMs = resetsAtMs - Date.now();
+    cooldownMs = providerId === "antigravity" || providerId === "claude"
+      ? rawCooldownMs
+      : providerId === "codex" && status === 429
+        ? Math.min(rawCooldownMs, MAX_CODEX_RETRY_AFTER_MS)
+        : Math.min(rawCooldownMs, MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
   } else {
     ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));

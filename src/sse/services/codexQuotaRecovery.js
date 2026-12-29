@@ -33,7 +33,7 @@ function buildProxyOptions(config) {
   };
 }
 
-async function probeConnection(conn, key) {
+async function probeConnection(conn, key, probedAt) {
   let connection = conn;
   try {
     const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
@@ -58,10 +58,14 @@ async function probeConnection(conn, key) {
     }, {
       resetHealthState: false,
       expectedModelLocks: Object.fromEntries(keys.map(k => [k, conn[k]])),
-      matches: current => current.accessToken === connection.accessToken && current.lastErrorAt === conn.lastErrorAt
-        && Number(current.errorCode) === 429,
+      matches: current => current.accessToken === connection.accessToken && current.lastErrorAt === conn.lastErrorAt,
     });
-    if (!saved) return false;
+    if (!saved) {
+      // Upstream confirmed recovery, but a concurrent update rejected the CAS write.
+      // Release the probe slot so the next request retries instead of waiting 3 minutes.
+      if (probeTimes.get(conn.id) === probedAt) probeTimes.delete(conn.id);
+      return false;
+    }
     invalidateCodexQuotaSnapshot(connection.id);
     log.info("AUTH", `codex | upstream usage reset detected, cleared locks for ${connection.id?.slice(0, 8)}`);
     return true;
@@ -92,11 +96,11 @@ export async function recoverCodexRateLimitLocks(providerId, model, candidates) 
     for (const conn of connections) {
       const requestedModel = typeof model === "function" ? model(conn) : model;
       const key = quotaLockKey(requestedModel);
-      if (Number(conn.errorCode) !== 429 || !(Date.parse(conn[key]) > now)) continue;
+      if (!(Date.parse(conn[key]) > now)) continue;
       if (now - (probeTimes.get(conn.id) || 0) < PROBE_TTL_MS) continue;
       // Claim the slot before awaiting so concurrent requests share one probe.
       probeTimes.set(conn.id, now);
-      if (await probeConnection(conn, key)) recovered = true;
+      if (await probeConnection(conn, key, now)) recovered = true;
     }
     return recovered;
   } catch (error) {

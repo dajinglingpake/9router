@@ -113,6 +113,42 @@ describe("Codex usage lock recovery", () => {
     expect(mocks.updateProviderConnection.mock.calls[0][1]).not.toHaveProperty(`modelLock_${MODEL}`);
   });
 
+  it.each([503, 502])("recovers an active quota lock even after errorCode was overwritten by %s", async errorCode => {
+    const locked = lockedConnection({
+      errorCode,
+      lastError: `upstream ${errorCode}`,
+      modelLock___all: new Date(Date.now() - 1000).toISOString(),
+    });
+    mocks.getProviderConnections.mockResolvedValue([locked]);
+    mocks.getCodexUsage.mockResolvedValue({ limitReached: false });
+
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(true);
+    expect(mocks.updateProviderConnection).toHaveBeenCalledWith("codex-1", expect.objectContaining({
+      testStatus: "active",
+      [QUOTA_LOCK]: null,
+    }), expect.objectContaining({
+      resetHealthState: false,
+      expectedModelLocks: { [QUOTA_LOCK]: LOCK_UNTIL },
+    }));
+    const matches = mocks.updateProviderConnection.mock.calls[0][2].matches;
+    expect(matches(locked)).toBe(true);
+  });
+
+  it("rolls back probeTimes when CAS update fails so recovery retries promptly", async () => {
+    const locked = lockedConnection();
+    mocks.getProviderConnections.mockResolvedValue([locked]);
+    mocks.getCodexUsage.mockResolvedValue({ limitReached: false });
+    mocks.updateProviderConnection
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: "codex-1" });
+
+    const { recoverCodexRateLimitLocks } = await import("@/sse/services/codexQuotaRecovery.js");
+    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(false);
+    await expect(recoverCodexRateLimitLocks("codex", MODEL)).resolves.toBe(true);
+    expect(mocks.getCodexUsage).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the lock while upstream still reports the limit", async () => {
     mocks.getProviderConnections.mockResolvedValue([lockedConnection()]);
     mocks.getCodexUsage.mockResolvedValue({ limitReached: true });
