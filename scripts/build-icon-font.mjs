@@ -32,7 +32,7 @@ function extractCandidates(source) {
   const quotePattern = /["'`]([a-z][a-z0-9_]*)["'`]/g;
 
   for (const line of source.split("\n")) {
-    if (/\bicon\b/i.test(line)) {
+    if (/\bicons?\b/i.test(line)) {
       for (const match of line.matchAll(quotePattern)) candidates.add(match[1]);
     }
   }
@@ -42,6 +42,13 @@ function extractCandidates(source) {
     const text = tail.match(/>\s*([a-z][a-z0-9_]*)\s*</);
     if (text) candidates.add(text[1]);
     for (const quoted of tail.matchAll(quotePattern)) candidates.add(quoted[1]);
+  }
+
+  for (const match of source.matchAll(/<Icon\b[^>]*>([\s\S]{0,320}?)<\/Icon>/g)) {
+    const inner = match[1];
+    const trimmed = inner.trim();
+    if (/^[a-z][a-z0-9_]*$/.test(trimmed)) candidates.add(trimmed);
+    for (const quoted of inner.matchAll(quotePattern)) candidates.add(quoted[1]);
   }
 
   return candidates;
