@@ -1,6 +1,5 @@
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
-import { collectResponsesToolNamespaces } from "../translator/formats/responsesApi.js";
 import { PROVIDERS } from "../config/providers.js";
 import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
 import { appendRequestLog } from "@/lib/usageDb.js";
@@ -82,7 +81,6 @@ export function createSSEStream(options = {}) {
         ...initState(sourceFormat),
         provider,
         toolNameMap,
-        toolNamespaces: collectResponsesToolNamespaces(body),
         customToolNames: new Set(customToolNames || []),
         model,
         sessionId: credentials?._clientSessionId || null,

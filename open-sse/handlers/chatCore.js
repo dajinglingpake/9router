@@ -424,7 +424,6 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     },
     onError: () => trackDone(true),
     onComplete: () => trackDone(),
-    onFinish: () => trackDone(),
     onActivity: pending?.touch,
     log, provider, model, reqTag,
     externalSignal: clientAbortSignal

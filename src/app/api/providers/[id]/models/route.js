@@ -8,6 +8,7 @@ import { resolveOpenAIModels } from "@/lib/openaiModels";
 import { resolveKiloCatalog } from "@/lib/kiloModels";
 import { resolveNvidiaModels } from "@/lib/nvidiaModels";
 import { resolveGeminiModels } from "@/lib/geminiModels";
+import { resolveCodebuddyModels } from "@/lib/codebuddyModels";
 import { supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { withModelCapabilities, discoverConnectionModels } from "@/lib/modelCatalog/discovery";
 import { getProviderCatalog } from "@/lib/modelCatalog/sync";
@@ -23,14 +24,18 @@ const getStaticProviderModels = (providerId) =>
 // the shared discovery/sync pipeline.
 const LOCAL_PROVIDER_RESOLVERS = {
   kilocode: (connection) => resolveKiloCatalog([connection], { respectEnabledModels: true }),
-  kimi: async (connection, forceRefresh) => {
-    const result = await resolveKimiModels(connection, { forceRefresh });
+  "codebuddy-cn": async (connection) => {
+    const result = await resolveCodebuddyModels(connection, { forceRefresh: true });
+    return result.models.length ? result : { ...result, models: getStaticProviderModels("codebuddy-cn") };
+  },
+  kimi: async (connection) => {
+    const result = await resolveKimiModels(connection, { forceRefresh: true });
     return result.models.length ? result : { ...result, models: getStaticProviderModels("kimi") };
   },
   gemini: (connection, forceRefresh) => resolveGeminiModels(connection, { forceRefresh }),
-  codex: (connection, forceRefresh) => resolveCodexModels(connection, { forceRefresh }),
-  openai: async (connection, forceRefresh) => {
-    const result = await resolveOpenAIModels(connection, { forceRefresh });
+  codex: (connection, forceRefresh) => (forceRefresh ? resolveCodexModels(connection, { forceRefresh: true }) : resolveCodexModels(connection)),
+  openai: async (connection) => {
+    const result = await resolveOpenAIModels(connection, { forceRefresh: true });
     return result.models.length ? result : { ...result, models: getStaticProviderModels("openai") };
   },
   nvidia: (connection, forceRefresh) => resolveNvidiaModels(connection, { forceRefresh }),

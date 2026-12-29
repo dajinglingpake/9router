@@ -6,6 +6,7 @@ const db = vi.hoisted(() => ({
   getModelAliases: vi.fn(async () => ({})),
   getCustomModels: vi.fn(async () => []),
   getCombos: vi.fn(async () => []),
+  getSettings: vi.fn(async () => ({})),
   setModelAlias: vi.fn(),
 }));
 vi.mock("@/models", () => db);

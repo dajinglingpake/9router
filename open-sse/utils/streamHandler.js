@@ -44,10 +44,11 @@ export function createStreamController({ onDisconnect, onError, onComplete, onFi
     else console.log(`[${getTimeString()}] ${symbol} ${provider}/${model} · ${status} · ${duration}ms`);
   };
 
-  const handleDisconnect = (reason = "client_closed") => {
+  const disconnect = (reason = "client_closed") => {
     if (disconnected) return;
     disconnected = true;
     cleanup();
+    onFinish?.();
     dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
     abortController.abort();
     onDisconnect?.({ reason, duration: Date.now() - startTime });
@@ -61,15 +62,7 @@ export function createStreamController({ onDisconnect, onError, onComplete, onFi
     onActivity,
 
     // Call when client disconnects
-    handleDisconnect: (reason = "client_closed") => {
-      if (disconnected) return;
-      disconnected = true;
-      cleanup();
-      onFinish?.();
-      dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
-      abortController.abort();
-      onDisconnect?.({ reason, duration: Date.now() - startTime });
-    },
+    handleDisconnect: disconnect,
 
     // Call when stream completes normally (no line here — "📊 done" is authoritative)
     handleComplete: () => {
@@ -84,14 +77,14 @@ export function createStreamController({ onDisconnect, onError, onComplete, onFi
     handleError: (error) => {
       if (disconnected) return;
       if (isAbortError(error)) {
-        handleDisconnect(error.name);
+        disconnect(error.name);
         return;
       }
       disconnected = true;
       cleanup();
-      onFinish?.();
       logStream("✗", `ERROR: ${error.message}${error.stack ? `\n    ${error.stack}` : ""}`, true);
       onError?.(error);
+      onFinish?.();
       abortController.abort(error);
     },
 

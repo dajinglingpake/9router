@@ -74,6 +74,22 @@ export function supportsLiveCatalog(connection) {
   return LIVE_CATALOG_PROVIDERS.includes(connection.provider) && connection.isActive !== false;
 }
 
+// Providers whose live catalogs are resolved by local account-aware resolvers
+// (per-key isolation, freeOnly filtering, hidden-model filtering, or static fallback).
+// Background single-account sync must not probe these or overwrite their catalogs.
+export const SELF_MANAGED_CATALOG_PROVIDERS = new Set([
+  "codex",
+  "gemini",
+  "kilocode",
+  "nvidia",
+  "opencode",
+  "codebuddy-cn",
+]);
+
+export function supportsManagedCatalogSync(connection) {
+  return supportsLiveCatalog(connection) && !SELF_MANAGED_CATALOG_PROVIDERS.has(connection.provider);
+}
+
 export function mergeCatalogModels(provider, models) {
   const byId = new Map(models.map((model) => [model.id, model]));
   if (!byId.size) return [];

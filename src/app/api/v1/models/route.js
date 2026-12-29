@@ -10,7 +10,7 @@ import {
 } from "@/shared/constants/providers";
 import { getProviderConnections, getCombos, getCustomModels, getModelAliases } from "@/lib/localDb";
 import { readProviderCatalogs } from "@/lib/db/repos/connectionsRepo.js";
-import { activeCatalogProviders, catalogModelsByProvider, selectCatalogAccount, supportsLiveCatalog } from "@/shared/utils/selectableModels";
+import { activeCatalogProviders, catalogModelsByProvider, selectCatalogAccount, SELF_MANAGED_CATALOG_PROVIDERS, supportsLiveCatalog } from "@/shared/utils/selectableModels";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { getKeyAccessContext, filterModelsListForKey } from "@/sse/services/keyAccess.js";
 import { filterAccountPoolForRequest, getRequestKeyId } from "@/sse/services/accountApiKeyAccess.js";
@@ -30,6 +30,7 @@ import { resolveCodeBuddyModels } from "open-sse/services/codebuddyModels.js";
 import { installCodeBuddyMetadataSource } from "open-sse/providers/codebuddyMetadataOverride.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { resolveCodebuddyModels } from "@/lib/codebuddyModels";
 import { resolveKimiModels } from "@/lib/kimiModels";
 import { resolveKiloCatalog } from "@/lib/kiloModels";
 import { resolveOpenCodeCatalog, resetOpenCodeCatalogCache, withOpenCodeChatModels } from "@/lib/opencodeModels";
@@ -112,7 +113,7 @@ const LIVE_MODEL_RESOLVERS = {
   nvidia: resolveNvidiaModels,
   openai: resolveOpenAIModels,
   kimi: resolveKimiModels,
-  "codebuddy-cn": codeBuddyLiveResolver("codebuddy-cn"),
+  "codebuddy-cn": resolveCodebuddyModels,
   "codebuddy-intl": codeBuddyLiveResolver("codebuddy-intl"),
   minimax: (conn) => resolveMiniMaxModels(conn),
   kiro: async (conn) => {
@@ -447,7 +448,10 @@ export async function buildModelsList(kindFilter, options = {}) {
 
   let savedModels = {};
   try {
-    const catalogs = await readProviderCatalogs(activeCatalogProviders(connections));
+    const managedProviders = new Set(
+      [...activeCatalogProviders(connections)].filter((provider) => !SELF_MANAGED_CATALOG_PROVIDERS.has(provider))
+    );
+    const catalogs = await readProviderCatalogs(managedProviders);
     for (const entry of catalogs.values()) {
       if (entry.routable?.length) {
         const visible = new Set(entry.models.map((m) => m.id));
@@ -651,9 +655,10 @@ export async function buildModelsList(kindFilter, options = {}) {
       // -thinking/-agentic variants per account). On failure, fall back to
       // whatever rawModelIds already holds.
       // The scheduler owns initial discovery and retries for active accounts.
-      const scheduled = globalThis.__routerModelSync && supportsLiveCatalog(conn);
+      const selfManaged = SELF_MANAGED_CATALOG_PROVIDERS.has(providerId);
+      const scheduled = !selfManaged && globalThis.__routerModelSync && supportsLiveCatalog(conn);
       const liveResolver = scheduled ? null : LIVE_MODEL_RESOLVERS[providerId];
-      const saved = savedModels[providerId];
+      const saved = selfManaged ? null : savedModels[providerId];
       if ((saved?.length || liveResolver) && !hasExplicitEnabledModels && (providerId !== "nvidia" || kindFilter.includes(LLM_KIND))) {
         try {
           const live = saved?.length ? { models: saved } : await liveResolver(conn);
