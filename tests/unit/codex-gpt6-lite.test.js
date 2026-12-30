@@ -27,7 +27,7 @@ describe("Codex GPT-6 Sol/Luna transport", () => {
     expect(await getModelInfoCore(model, {})).toEqual({ provider: "codex", model });
     expect(options.headers["x-openai-internal-codex-responses-lite"]).toBe("true");
     expect(options.headers.version).toBe(CODEX_CLI_VERSION);
-    expect(options.headers["User-Agent"]).toBe("codex_cli_rs/0.177.1");
+    expect(options.headers["User-Agent"]).toBe("codex_cli_rs/0.180.0");
     expect(await getModelInfoCore(`cx/${model}`, {})).toEqual({ provider: "codex", model });
     expect(JSON.parse(options.body)).toMatchObject({ model: upstreamModel, reasoning: { effort: "low", context: "all_turns" } });
     expect(getThinkingLevels("codex", model)).toEqual(["low", "medium", "high", "xhigh", "max", extraLevel]);

@@ -42,7 +42,11 @@ export async function DELETE(request) {
       return Response.json({ error: "请求必须使用 JSON。" }, { status: 415 });
     }
     const input = await request.json();
-    return Response.json(deleteCodexRoutingChecks({ id: input?.id || null, all: input?.all === true }), {
+    return Response.json(deleteCodexRoutingChecks({
+      id: input?.id || null,
+      ids: Array.isArray(input?.ids) ? input.ids : null,
+      all: input?.all === true,
+    }), {
       headers: { "Cache-Control": "no-store" },
     });
   } catch (error) {

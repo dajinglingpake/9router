@@ -12,7 +12,10 @@ import {
   hasSafetyBufferingSignal,
   isCodexModelMismatch,
   normalizeCodexModelId,
+  normalizeProbeUsage,
+  normalizeRoutingModelId,
   parseCodexSseRoutingSnapshot,
+  parseSseRoutingSnapshot,
   resolveActualCodexModel,
   resolveCodexOutputTokPerSec,
   sanitizeRoutingMeta,
@@ -853,6 +856,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
       if (name === "@/shared/components/AccountQualityBadge") return "quality-badge";
       if (name === "@/shared/components/AccountPlanBadge") return "plan-badge";
       if (name === "@/shared/utils/codexRouting.js") return { resolveCodexOutputTokPerSec };
+      if (name === "open-sse/providers/thinkingLevels.js") return { getThinkingLevels: () => ["low", "medium", "high"] };
       if (name === "@/i18n/preference") return { getPreferredLocale: () => locale };
       if (name === "@/i18n/runtime") return { onLocaleChange: () => () => {} };
       return name;
@@ -1026,7 +1030,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(techDrawer).toBeTruthy();
     const techText = ui.textOf(techDrawer);
     expect(techText).toContain("openai-model");
-    expect(techText).toContain("SSE model");
+    expect(techText).toContain("SSE / 响应体 model");
     expect(techText).toContain("x-codex-turn-state");
     expect(techText).toContain("req-fp-99");
     expect(techText).toContain("abc123-KIX");
@@ -1035,7 +1039,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(techText).toContain("原始响应头（2）");
 
     // Single-card delete calls DELETE /api/codex-routing-check with { id }
-    const deleteBtn = expandedNodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除结果 Pro Verified");
+    const deleteBtn = expandedNodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除结果 codex Pro Verified");
     expect(deleteBtn).toBeTruthy();
     await deleteBtn.props.onClick();
     const deleteCall = ui.fetchMock.mock.calls.find(([, opts]) => opts?.method === "DELETE");
@@ -1053,5 +1057,600 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(enText).toContain("Checked");
     expect(enText).toContain("Technical Details");
     expect(enText).toContain("Delete");
+  });
+
+  it("supports multi-provider filtering, non-Codex card rendering without false safety warnings, and batch delete", async () => {
+    const data = {
+      fingerprintBank: { available: true, modelCount: 90, builtAt: "2026-12-20T00:00:00Z" },
+      defaultProvider: "codex",
+      providers: [
+        { id: "codex", name: "OpenAI Codex", defaultModel: "gpt-6.3-astra", models: [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", efforts: ["low", "high"] }] },
+        { id: "deepseek", name: "DeepSeek", defaultModel: "deepseek-chat", models: [{ id: "deepseek-chat", name: "DeepSeek Chat", efforts: [] }] },
+        { id: "claude", name: "Claude Code", defaultModel: "claude-sonnet-4-5", models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", efforts: ["low", "high"] }] },
+      ],
+      accounts: [
+        {
+          id: "cx-1",
+          name: "Codex Account",
+          email: "cx@example.com",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          result: {
+            connectionId: "cx-1",
+            provider: "codex",
+            probeMode: "protocol",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            actualModel: "gpt-6.3-astra",
+            effort: "low",
+            status: 200,
+            ttfbMs: 300,
+            elapsedMs: 420,
+            checkedAt: "2026-12-30T01:22:00.000Z",
+            verdict: "no_safety_buffering",
+          },
+        },
+        {
+          id: "ds-1",
+          name: "DeepSeek Main",
+          email: "",
+          enabled: true,
+          provider: "deepseek",
+          providerName: "DeepSeek",
+          result: {
+            connectionId: "ds-1",
+            provider: "deepseek",
+            providerName: "DeepSeek",
+            probeMode: "protocol",
+            requestedModel: "deepseek-chat",
+            expectedModel: "deepseek-chat",
+            actualModel: "deepseek-chat",
+            effort: "",
+            status: 200,
+            ttfbMs: 210,
+            elapsedMs: 380,
+            requestId: "req-ds-42",
+            checkedAt: "2026-12-30T01:23:00.000Z",
+            verdict: "matched",
+            rawHeaders: { "x-request-id": "req-ds-42" },
+          },
+        },
+        {
+          id: "cl-1",
+          name: "Claude Key",
+          email: "",
+          enabled: false,
+          provider: "claude",
+          providerName: "Claude Code",
+          result: {
+            connectionId: "cl-1",
+            provider: "claude",
+            providerName: "Claude Code",
+            probeMode: "fingerprint",
+            requestedModel: "claude-sonnet-4-5",
+            expectedModel: "claude-sonnet-4-5",
+            actualModel: "claude-sonnet-4-5",
+            effort: "low",
+            status: 200,
+            ttfbMs: 400,
+            elapsedMs: 2100,
+            outputTokPerSec: 65.2,
+            usage: { input_tokens: 90, output_tokens: 240, reasoning_tokens: 0 },
+            fingerprint: {
+              decision: "scored",
+              prediction: "claude-sonnet-4-5",
+              probability: 0.912,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [{ model: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", probability: 0.912 }],
+            },
+            checkedAt: "2026-12-30T01:24:00.000Z",
+            verdict: "matched",
+            rawHeaders: { "anthropic-request-id": "req-cl-77" },
+          },
+        },
+      ],
+    };
+
+    const ui = mountPanel(data, "zh-CN");
+    const nodes = ui.renderNodes();
+    const providerSelect = nodes.find((n) => n.type === "select" && n.props?.["aria-label"] === "供应商");
+    expect(providerSelect).toBeTruthy();
+    expect(ui.textOf(providerSelect)).toContain("OpenAI Codex");
+    expect(ui.textOf(providerSelect)).toContain("DeepSeek");
+    expect(ui.textOf(providerSelect)).toContain("Claude Code");
+
+    // Non-Codex protocol card must NOT display "无安全缓冲" or amber warning text
+    const dsCard = nodes.find((n) => n.props?.["data-routing-card"] === "ds-1");
+    expect(dsCard.props["data-provider"]).toBe("deepseek");
+    expect(dsCard.props["data-verdict"]).toBe("matched");
+    const dsText = ui.textOf(dsCard);
+    expect(dsText).toContain("DeepSeek");
+    expect(dsText).toContain("已核验上游返回模型");
+    expect(dsText).toContain("非 Codex 供应商不检测安全缓冲头");
+    expect(dsText).not.toContain("未返回安全缓冲信号");
+    expect(dsText).not.toContain("无安全缓冲");
+
+    // Technical details for non-Codex shows non-Codex protocol note instead of turn-state
+    const dsToggle = nodes
+      .filter((n) => n.type === "button" && n.props?.["aria-expanded"] === false)[1];
+    dsToggle.props.onClick();
+    const expandedDs = ui.renderNodes().find((n) => n.props?.["data-routing-tech-details"]);
+    expect(ui.textOf(expandedDs)).toContain("非 Codex 供应商，不检查 x-codex-safety-buffering / turn-state");
+    expect(ui.textOf(expandedDs)).not.toContain("x-codex-turn-state");
+
+    // Filter results to deepseek only and verify visible cards + batch delete button count
+    const filterProviderSelect = ui.renderNodes().find((n) => n.type === "select" && n.props?.["aria-label"] === "筛选供应商");
+    filterProviderSelect.props.onChange({ target: { value: "deepseek" } });
+    const filteredNodes = ui.renderNodes();
+    const visibleCards = filteredNodes.filter((n) => n.props?.["data-routing-card"]);
+    expect(visibleCards.map((c) => c.props["data-routing-card"])).toEqual(["ds-1"]);
+
+    const batchDeleteBtn = filteredNodes.find((n) => n.type === "button" && ui.textOf(n).includes("删除筛选结果（1）"));
+    expect(batchDeleteBtn).toBeTruthy();
+    batchDeleteBtn.props.onClick();
+    const confirmModal = ui.renderNodes().find((n) => n.type === "confirm-modal" && n.props?.isOpen === true);
+    expect(confirmModal).toBeTruthy();
+    await confirmModal.props.onConfirm();
+    const batchDeleteCall = ui.fetchMock.mock.calls.find(([, opts]) => opts?.method === "DELETE");
+    expect(batchDeleteCall).toBeTruthy();
+    expect(JSON.parse(batchDeleteCall[1].body)).toEqual({ ids: ["ds-1"] });
+  });
+});
+
+describe("multi-provider routing utilities and store", () => {
+  it("normalizes non-codex model ids without stripping effort-like model suffixes", () => {
+    expect(normalizeRoutingModelId("codex", "cx/gpt-6.2-sol-xhigh")).toBe("gpt-6.2-sol");
+    expect(normalizeRoutingModelId("qwen", "qwen/qwen3-max")).toBe("qwen3-max");
+    expect(normalizeRoutingModelId("deepseek", "deepseek/deepseek-chat")).toBe("deepseek-chat");
+    expect(normalizeRoutingModelId("openai", "openai/gpt-4o[1m]")).toBe("gpt-4o");
+  });
+
+  it("extracts non-codex diagnostic headers while dropping secrets", () => {
+    const headers = new Headers({
+      "Authorization": "Bearer secret-1",
+      "X-Api-Key": "sk-secret-2",
+      "Anthropic-Auth-Token": "tok-secret-3",
+      "Anthropic-Request-Id": "req_ant_01",
+      "Anthropic-Ratelimit-Requests-Remaining": "99",
+      "X-Upstream-Model": "deepseek-chat",
+      "X-Deepseek-Trace": "tr-123",
+      "X-Codex-Turn-State": FAKE_TURN_STATE,
+    });
+    const extracted = extractCodexRoutingHeaders(headers);
+    expect(extracted.requestId).toBe("req_ant_01");
+    expect(extracted.headerModel).toBe("deepseek-chat");
+    expect(extracted.rawHeaders["anthropic-ratelimit-requests-remaining"]).toBe("99");
+    expect(extracted.rawHeaders["x-deepseek-trace"]).toBe("tr-123");
+    const serialized = JSON.stringify(extracted);
+    expect(serialized).not.toContain("secret-1");
+    expect(serialized).not.toContain("sk-secret-2");
+    expect(serialized).not.toContain("tok-secret-3");
+    expect(serialized).not.toContain(FAKE_TURN_STATE);
+  });
+
+  it("never flags non-codex providers as no_safety_buffering", () => {
+    const nonCodex = evaluateCodexRoutingCheck({
+      provider: "deepseek",
+      requestedModel: "deepseek-chat",
+      status: 200,
+      sseModels: ["deepseek-chat"],
+      safetyBufferingEnabled: null,
+      safetyBufferingFasterModel: null,
+      sseSafetyBuffering: undefined,
+    });
+    expect(nonCodex.verdict).toBe("matched");
+    expect(nonCodex.reasons).toContain("non_codex_protocol");
+
+    const codex = evaluateCodexRoutingCheck({
+      provider: "codex",
+      requestedModel: "gpt-6.3-astra",
+      status: 200,
+      sseModels: ["gpt-6.3-astra"],
+      safetyBufferingEnabled: null,
+      safetyBufferingFasterModel: null,
+      sseSafetyBuffering: undefined,
+    });
+    expect(codex.verdict).toBe("no_safety_buffering");
+  });
+
+  it("parses SSE routing snapshots and normalizes usage across OpenAI Chat, Anthropic, and Gemini", () => {
+    expect(parseSseRoutingSnapshot({
+      object: "chat.completion.chunk",
+      model: "deepseek-chat",
+      choices: [{ delta: { content: "12" } }],
+    })).toMatchObject({ model: "deepseek-chat" });
+
+    expect(parseSseRoutingSnapshot({
+      type: "message_start",
+      message: { model: "claude-sonnet-4-5-20250929" },
+    })).toMatchObject({ model: "claude-sonnet-4-5-20250929" });
+
+    expect(parseSseRoutingSnapshot({
+      modelVersion: "gemini-2.5-pro",
+      candidates: [{ content: { parts: [{ text: "1 2 3" }] } }],
+    })).toMatchObject({ model: "gemini-2.5-pro" });
+
+    expect(normalizeProbeUsage({ prompt_tokens: 10, completion_tokens: 25, completion_tokens_details: { reasoning_tokens: 5 } }))
+      .toEqual({ input_tokens: 10, output_tokens: 25, reasoning_tokens: 5 });
+    expect(normalizeProbeUsage({ promptTokenCount: 11, candidatesTokenCount: 22, thoughtsTokenCount: 7 }))
+      .toEqual({ input_tokens: 11, output_tokens: 22, reasoning_tokens: 7 });
+    expect(normalizeProbeUsage({ input_tokens: 12, output_tokens: 30 }))
+      .toEqual({ input_tokens: 12, output_tokens: 30, reasoning_tokens: 0 });
+  });
+
+  it("probes non-codex API-key providers with fingerprint scoring, reads legacy codex records, and supports batch delete by ids", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-multi-routing-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const dsConn = await db.createProviderConnection({
+        provider: "deepseek",
+        authType: "apikey",
+        name: "DS Key",
+        apiKey: "sk-ds-test-secret",
+        isActive: true,
+      });
+      const cxConn = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "CX Legacy",
+        accessToken: "cx-tok-secret",
+        isActive: true,
+      });
+      const clConn = await db.createProviderConnection({
+        provider: "claude",
+        authType: "apikey",
+        name: "Claude Key",
+        apiKey: "sk-ant-test-secret",
+        isActive: true,
+      });
+
+      // Seed a legacy persisted result without `provider` field
+      fs.writeFileSync(path.join(tmpDir, "codex-routing-checks.json"), JSON.stringify({
+        [cxConn.id]: {
+          connectionId: cxConn.id,
+          requestedModel: "gpt-6.3-astra",
+          expectedModel: "gpt-6.3-astra",
+          actualModel: "gpt-6.3-astra",
+          status: 200,
+          ttfbMs: 300,
+          elapsedMs: 1200,
+          verdict: "matched",
+          checkedAt: "2026-12-29T00:00:00.000Z",
+        },
+      }));
+
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      // 1. DeepSeek fingerprint check via OpenAI Chat SSE
+      const dsFetch = vi.fn(async () => new Response(
+        'data: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"delta":{"content":"1 2 3"}}]}\n\n' +
+        'data: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":30}}\n\n' +
+        'data: [DONE]\n\n',
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "x-request-id": "ds-req-1" },
+        }
+      ));
+
+      const dsResult = await store.probeCodexAccountRouting({
+        connectionId: dsConn.id,
+        model: "deepseek-chat",
+        effort: "",
+        fingerprint: true,
+        fetchImpl: dsFetch,
+        challengeGenerator: async () => [{ prompt: "pick 3", expected_count: 3 }],
+        fingerprintScorer: async () => ({
+          decision: "scored",
+          prediction: "deepseek-chat",
+          probability: 0.94,
+          probabilityStatus: "reference_calibrated",
+          usedOutputs: 1,
+          expectedOutputs: 1,
+          candidates: [{ model: "deepseek-chat", displayName: "DeepSeek Chat", probability: 0.94 }],
+        }),
+      });
+
+      expect(dsResult.provider).toBe("deepseek");
+      expect(dsResult.verdict).toBe("matched");
+      expect(dsResult.actualModel).toBe("deepseek-chat");
+      expect(dsResult.requestId).toBe("ds-req-1");
+      expect(dsResult.usage).toEqual({ input_tokens: 15, output_tokens: 30, reasoning_tokens: 0 });
+      expect(dsResult.reasons).toContain("non_codex_protocol");
+      expect(JSON.stringify(dsResult)).not.toContain("sk-ds-test-secret");
+
+      // 2. Claude protocol check via Anthropic Messages SSE
+      const clFetch = vi.fn(async () => new Response(
+        'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":12}}}\n\n' +
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "anthropic-request-id": "ant-req-9" },
+        }
+      ));
+
+      const clResult = await store.probeCodexAccountRouting({
+        connectionId: clConn.id,
+        model: "claude-sonnet-4-5",
+        effort: "low",
+        fingerprint: false,
+        fetchImpl: clFetch,
+      });
+
+      expect(clResult.provider).toBe("claude");
+      expect(clResult.verdict).toBe("matched");
+      expect(clResult.actualModel).toBe("claude-sonnet-4-5");
+      expect(clResult.requestId).toBe("ant-req-9");
+      expect(JSON.stringify(clResult)).not.toContain("sk-ant-test-secret");
+
+      // 3. listCodexRoutingChecks exposes all providers and normalizes legacy record
+      const listed = await store.listCodexRoutingChecks();
+      expect(listed.providers.map((p) => p.id).sort()).toEqual(["claude", "codex", "deepseek"]);
+      const legacyEntry = listed.accounts.find((a) => a.id === cxConn.id);
+      expect(legacyEntry.result.provider).toBe("codex");
+
+      // 4. runCodexRoutingChecks scopes by provider and batch delete by ids deletes only targeted records
+      await store.runCodexRoutingChecks(
+        { provider: "deepseek", model: "deepseek-chat", fingerprint: false, all: true },
+        { probeFn: async () => dsResult }
+      );
+      await store.runCodexRoutingChecks(
+        { provider: "claude", model: "claude-sonnet-4-5", fingerprint: false, all: true },
+        { probeFn: async () => clResult }
+      );
+
+      const deletedBatch = store.deleteCodexRoutingChecks({ ids: [dsConn.id] });
+      expect(deletedBatch).toEqual({ deleted: 1 });
+
+      const afterDelete = await store.listCodexRoutingChecks();
+      expect(afterDelete.accounts.find((a) => a.id === dsConn.id).result).toBeNull();
+      expect(afterDelete.accounts.find((a) => a.id === cxConn.id).result).not.toBeNull();
+      expect(afterDelete.accounts.find((a) => a.id === clConn.id).result).not.toBeNull();
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards discoverModels accurately and preserves non-codex -max suffixes in resolveActualCodexModel", async () => {
+    expect(resolveActualCodexModel({
+      provider: "qwen",
+      requestedModel: "qwen3-max",
+      sseModel: "qwen3-max",
+    })).toEqual({
+      actualModel: "qwen3-max",
+      mismatch: false,
+      mismatchSource: null,
+    });
+    expect(resolveActualCodexModel({
+      provider: "codex",
+      requestedModel: "gpt-6.2-sol-high",
+      sseModel: "gpt-6.2-sol",
+    })).toEqual({
+      actualModel: "gpt-6.2-sol",
+      mismatch: false,
+      mismatchSource: null,
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-p1-fixes-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const catalogMod = await import("@/lib/codexTrials/catalog");
+      const spy = vi.spyOn(catalogMod, "getTrialProviders").mockResolvedValue([]);
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      await store.listCodexRoutingChecks({ discoverModels: true });
+      expect(spy).toHaveBeenLastCalledWith(expect.any(Array), { discoverModels: true });
+
+      await store.listCodexRoutingChecks({ discoverModels: false });
+      expect(spy).toHaveBeenLastCalledWith(expect.any(Array), { discoverModels: false });
+      spy.mockRestore();
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles protocol SSE errors, stream_options include_usage, Bedrock profile auth, Copilot token, and Vertex SA refresh", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-p1-auth-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      // 1. OpenAI fingerprint probe sends stream_options.include_usage = true
+      const oaiConn = await db.createProviderConnection({
+        provider: "openai",
+        authType: "apikey",
+        name: "OpenAI Key",
+        apiKey: "sk-oai-test",
+        isActive: true,
+      });
+      const oaiBodies = [];
+      const oaiFetch = vi.fn(async (_url, init) => {
+        oaiBodies.push(JSON.parse(init.body));
+        return new Response(
+          'data: {"object":"chat.completion.chunk","model":"gpt-4o","choices":[{"delta":{"content":"1 2 3"}}]}\n\n' +
+          'data: {"object":"chat.completion.chunk","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}\n\n' +
+          'data: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      });
+      const oaiRes = await store.probeCodexAccountRouting({
+        connectionId: oaiConn.id,
+        model: "gpt-4o",
+        effort: "ultra",
+        fingerprint: true,
+        fetchImpl: oaiFetch,
+        challengeGenerator: async () => [{ prompt: "pick 3", expected_count: 3 }],
+        fingerprintScorer: async () => ({
+          decision: "scored",
+          prediction: "gpt-4o",
+          probability: 0.9,
+          probabilityStatus: "reference_calibrated",
+          usedOutputs: 1,
+          expectedOutputs: 1,
+          candidates: [{ model: "gpt-4o", probability: 0.9 }],
+        }),
+      });
+      expect(oaiRes.verdict).toBe("matched");
+      expect(oaiBodies[0].stream_options).toEqual({ include_usage: true });
+
+      // 2. Protocol-only SSE error is surfaced instead of dropped
+      const errFetch = vi.fn(async () => new Response(
+        'data: {"error":{"message":"upstream overloaded"}}\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } }
+      ));
+      const errRes = await store.probeCodexAccountRouting({
+        connectionId: oaiConn.id,
+        model: "gpt-4o",
+        fingerprint: false,
+        fetchImpl: errFetch,
+      });
+      expect(errRes.verdict).toBe("error");
+      expect(errRes.okSamples).toBe(0);
+      expect(errRes.error).toContain("upstream overloaded");
+
+      // 3. Multi-endpoint model targetFormat (opencode-zen gpt-6.3-astra -> Responses)
+      const ozConn = await db.createProviderConnection({
+        provider: "opencode-zen",
+        authType: "apikey",
+        name: "OpenCode Zen",
+        apiKey: "oc-key-test",
+        isActive: true,
+      });
+      const ozUrls = [];
+      const ozBodies = [];
+      const ozFetch = vi.fn(async (url, init) => {
+        ozUrls.push(String(url));
+        ozBodies.push(JSON.parse(init.body));
+        return new Response(
+          'data: {"type":"response.created","response":{"model":"gpt-6.3-astra"}}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      });
+      const ozRes = await store.probeCodexAccountRouting({
+        connectionId: ozConn.id,
+        model: "gpt-6.3-astra",
+        effort: "persistent",
+        fingerprint: false,
+        fetchImpl: ozFetch,
+      });
+      expect(ozRes.verdict).toBe("matched");
+      expect(ozUrls[0]).toContain("/responses");
+      expect(ozBodies[0].input).toBeDefined();
+
+      // 4. Bedrock profile auth passes credential gate without apiKey
+      const brConn = await db.createProviderConnection({
+        provider: "bedrock",
+        authType: "apikey",
+        name: "Bedrock SSO",
+        providerSpecificData: { profile: "dev-sso", region: "us-east-1" },
+        isActive: true,
+      });
+      const brFetch = vi.fn(async () => new Response(
+        'data: {"type":"message_start","message":{"model":"anthropic.claude-3-5-sonnet-20241022-v2:0"}}\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } }
+      ));
+      const brRes = await store.probeCodexAccountRouting({
+        connectionId: brConn.id,
+        model: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        fingerprint: false,
+        fetchImpl: brFetch,
+      });
+      expect(brRes.reasons).not.toContain("missing_credentials");
+      expect(brRes.verdict).toBe("matched");
+
+      // 5. GitHub Copilot promotes copilotToken and preserves providerSpecificData on refresh
+      const ghConn = await db.createProviderConnection({
+        provider: "github",
+        authType: "oauth",
+        name: "Copilot Account",
+        accessToken: "",
+        refreshToken: "gh-ref-1",
+        providerSpecificData: { copilotToken: "old-copilot-tok", customTag: "keep-me" },
+        isActive: true,
+      });
+      const ghHeadersSeen = [];
+      const ghRefresh = vi.fn(async () => ({
+        accessToken: "gh-acc-new",
+        copilotToken: "new-copilot-tok",
+        copilotTokenExpiresAt: 1900000000,
+        lastRefreshAt: "2026-12-30T01:00:00.000Z",
+      }));
+      const ghFetch = vi.fn(async (_url, init) => {
+        ghHeadersSeen.push(init.headers);
+        return new Response(
+          'data: {"object":"chat.completion.chunk","model":"gpt-4o","choices":[{"delta":{"content":"OK"}}]}\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      });
+      const ghRes = await store.probeCodexAccountRouting({
+        connectionId: ghConn.id,
+        model: "gpt-4o",
+        fingerprint: false,
+        refreshImpl: ghRefresh,
+        fetchImpl: ghFetch,
+      });
+      expect(ghRes.verdict).toBe("matched");
+      expect(ghHeadersSeen[0].Authorization || ghHeadersSeen[0].authorization).toBe("Bearer new-copilot-tok");
+      const persistedGh = await db.getProviderConnectionById(ghConn.id);
+      expect(persistedGh.providerSpecificData.customTag).toBe("keep-me");
+      expect(persistedGh.providerSpecificData.copilotToken).toBe("new-copilot-tok");
+
+      // 6. Vertex Service Account JSON refreshes without refreshToken
+      const fakeSa = JSON.stringify({
+        type: "service_account",
+        client_email: "qa@test.iam.gserviceaccount.com",
+        private_key: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+        project_id: "test-proj",
+      });
+      const vxConn = await db.createProviderConnection({
+        provider: "vertex",
+        authType: "apikey",
+        name: "Vertex SA",
+        apiKey: fakeSa,
+        isActive: true,
+      });
+      const vxRefresh = vi.fn(async () => ({
+        accessToken: "vx-minted-tok",
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        lastRefreshAt: "2026-12-30T01:00:00.000Z",
+      }));
+      const vxFetch = vi.fn(async () => new Response(
+        JSON.stringify({ modelVersion: "gemini-2.5-pro", candidates: [{ content: { parts: [{ text: "OK" }] } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ));
+      const vxRes = await store.probeCodexAccountRouting({
+        connectionId: vxConn.id,
+        model: "gemini-2.5-pro",
+        fingerprint: false,
+        refreshImpl: vxRefresh,
+        fetchImpl: vxFetch,
+      });
+      expect(vxRefresh).toHaveBeenCalledTimes(1);
+      expect(vxRes.verdict).toBe("matched");
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

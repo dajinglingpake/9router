@@ -36,7 +36,7 @@ describe("Codex account catalog", () => {
   it("uses the account workspace and proxy when reading the live API", async () => {
     const result = await resolveCodexModels(account());
     expect(result.models.map(model => model.id)).toEqual(["gpt-6-luna"]);
-    expect(mocks.fetch).toHaveBeenCalledWith(expect.stringContaining("/backend-api/codex/models?client_version=0.177.1"), expect.objectContaining({
+    expect(mocks.fetch).toHaveBeenCalledWith(expect.stringContaining("/backend-api/codex/models?client_version=0.180.0"), expect.objectContaining({
       headers: expect.objectContaining({ Authorization: "Bearer token-free", "ChatGPT-Account-ID": "workspace-free" }),
     }), expect.objectContaining({ connectionProxyUrl: "http://proxy.test", strictProxy: true }));
     expect(JSON.stringify(result)).not.toContain("token-free");

@@ -2,16 +2,30 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DATA_DIR } from "@/lib/dataDir";
-import { getProviderConnectionById, getProviderConnections, updateProviderConnection } from "@/lib/localDb";
+import { getProviderConnectionById, getProviderConnections, getProviderNodes, updateProviderConnection } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { resolveCodexCatalog } from "@/lib/codexModels";
 import { getAccountPlan } from "@/lib/accountPlan";
 import { getAccountQualityMetadata } from "@/shared/utils/accountQuality.js";
 import { getAppealSummaries } from "@/lib/accountAppeals/history";
+import { getTrialProviders } from "@/lib/codexTrials/catalog";
+import { resolveCodexCatalog } from "@/lib/codexModels";
+import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { PROVIDERS } from "open-sse/config/providers.js";
+import { CODEX_CLI_VERSION } from "open-sse/providers/registry/codex.js";
 import { CODEX_DEFAULT_INSTRUCTIONS } from "open-sse/config/codexInstructions.js";
-import { getModelUpstreamId, getProviderModels } from "open-sse/config/providerModels.js";
+import {
+  getModelSupportedFormats,
+  getModelTargetFormat,
+  getModelUpstreamId,
+  getProviderModels,
+  PROVIDER_ID_TO_ALIAS,
+} from "open-sse/config/providerModels.js";
 import { isCodexSparkModel } from "open-sse/config/codexConstants.js";
+import { getExecutor, hasSpecializedExecutor } from "open-sse/executors/index.js";
+import { getTargetFormat, resolveTransport } from "open-sse/services/provider.js";
+import { parseVertexSaJson } from "open-sse/services/tokenRefresh.js";
+import { translateRequest } from "open-sse/translator/index.js";
+import { FORMATS } from "open-sse/translator/formats.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { refreshProviderCredentials, shouldRefreshCredentials } from "open-sse/services/oauthCredentialManager.js";
 import {
@@ -19,7 +33,10 @@ import {
   evaluateCodexRoutingCheck,
   extractCodexRoutingHeaders,
   normalizeCodexModelId,
+  normalizeProbeUsage,
+  normalizeRoutingModelId,
   parseCodexSseRoutingSnapshot,
+  parseSseRoutingSnapshot,
   resolveActualCodexModel,
   resolveCodexOutputTokPerSec,
 } from "@/shared/utils/codexRouting.js";
@@ -37,7 +54,7 @@ const FINGERPRINT_CHALLENGE_TIMEOUT_MS = 65000;
 const FINGERPRINT_CHALLENGE_COUNT = 3;
 const MAX_SSE_EVENTS = 4;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
-const ALLOWED_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const ALLOWED_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 const state = globalThis.__ninerouterCodexRoutingChecks ||= {
   results: new Map(),
@@ -127,8 +144,8 @@ function buildProbeHeaders(connection, accessToken, sessionId) {
     Accept: "text/event-stream",
     Authorization: `Bearer ${accessToken}`,
     originator: PROVIDERS.codex.headers?.originator || "codex_cli_rs",
-    "User-Agent": PROVIDERS.codex.headers?.["User-Agent"] || "codex_cli_rs/0.177.1",
-    version: PROVIDERS.codex.headers?.version || "0.177.1",
+    "User-Agent": PROVIDERS.codex.headers?.["User-Agent"] || `codex_cli_rs/${CODEX_CLI_VERSION}`,
+    version: PROVIDERS.codex.headers?.version || CODEX_CLI_VERSION,
     session_id: sessionId,
   };
   if (typeof accountId === "string" && accountId) {
@@ -294,6 +311,255 @@ function summarizeErrorBody(text, status) {
   return text.trim().slice(0, 300);
 }
 
+function resolveProviderName(provider, nodes = []) {
+  const node = nodes.find((item) => item.id === provider);
+  return node?.name || AI_PROVIDERS[provider]?.name || provider;
+}
+
+function extractUnifiedTextAndUsage(payload) {
+  if (!payload || typeof payload !== "object") return { text: "", usage: null };
+  let text = "";
+  if (typeof payload.delta === "string" && payload.type === "response.output_text.delta") {
+    text = payload.delta;
+  } else if (payload.type === "content_block_delta" && payload.delta?.type === "text_delta" && typeof payload.delta.text === "string") {
+    text = payload.delta.text;
+  } else if (typeof payload.choices?.[0]?.delta?.content === "string") {
+    text = payload.choices[0].delta.content;
+  } else if (typeof payload.choices?.[0]?.message?.content === "string") {
+    text = payload.choices[0].message.content;
+  } else if (Array.isArray(payload.content)) {
+    text = payload.content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("");
+  } else if (typeof payload.output_text === "string") {
+    text = payload.output_text;
+  } else if (Array.isArray(payload.output)) {
+    text = payload.output
+      .flatMap((item) => (Array.isArray(item?.content) ? item.content : []))
+      .filter((part) => part?.type === "output_text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("");
+  } else {
+    const parts = (payload.candidates || payload.response?.candidates)?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      text = parts.filter((part) => !part?.thought && typeof part?.text === "string").map((part) => part.text).join("");
+    }
+  }
+  const rawUsage = payload.response?.usage || payload.message?.usage || payload.usage || payload.usageMetadata || payload.response?.usageMetadata || null;
+  return { text, usage: rawUsage };
+}
+
+function mergeRawUsage(target, raw) {
+  if (!raw || typeof raw !== "object") return target;
+  const norm = normalizeProbeUsage(raw);
+  if (!norm) return target;
+  return {
+    input_tokens: norm.input_tokens || target?.input_tokens || 0,
+    output_tokens: norm.output_tokens || target?.output_tokens || 0,
+    reasoning_tokens: norm.reasoning_tokens || target?.reasoning_tokens || 0,
+  };
+}
+
+async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) {
+  const sseModels = new Set();
+  let sseSafetyBuffering = undefined;
+  let serviceTier = null;
+  let sseReasoning = null;
+  let text = "";
+  let usage = null;
+  let streamError = null;
+  let eventsRead = 0;
+
+  const contentType = (response?.headers?.get?.("content-type") || "").toLowerCase();
+  if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
+    try {
+      const payload = await response.json();
+      const snapshot = parseSseRoutingSnapshot(payload);
+      if (snapshot?.model) sseModels.add(snapshot.model);
+      if (snapshot?.serviceTier) serviceTier = snapshot.serviceTier;
+      if (snapshot?.reasoning) sseReasoning = snapshot.reasoning;
+      if (Object.prototype.hasOwnProperty.call(snapshot || {}, "safetyBuffering")) {
+        sseSafetyBuffering = snapshot.safetyBuffering;
+      }
+      if (payload?.error) {
+        streamError = (payload.error?.message || JSON.stringify(payload.error)).slice(0, 300);
+      }
+      const extracted = extractUnifiedTextAndUsage(payload);
+      text = extracted.text || "";
+      usage = mergeRawUsage(usage, extracted.usage);
+      eventsRead = 1;
+    } catch (error) {
+      streamError = `解析响应 JSON 失败：${error.message}`.slice(0, 300);
+    }
+    return { sseModels: [...sseModels], sseSafetyBuffering, serviceTier, sseReasoning, text, usage, error: streamError, eventsRead };
+  }
+
+  if (!response?.body) {
+    return { sseModels: [], sseSafetyBuffering, serviceTier, sseReasoning, text, usage, error: null, eventsRead };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (Date.now() < deadlineMs && (full || eventsRead < MAX_SSE_EVENTS)) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+        buffer = buffer.slice(-MAX_SSE_BUFFER_BYTES);
+        break;
+      }
+      let boundary;
+      let shouldStop = false;
+      while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const dataStr = frame
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n")
+          .trim();
+        if (!dataStr) continue;
+        if (dataStr === "[DONE]") {
+          shouldStop = true;
+          break;
+        }
+        let payload;
+        try {
+          payload = JSON.parse(dataStr);
+        } catch {
+          continue;
+        }
+        eventsRead++;
+        const snapshot = parseSseRoutingSnapshot(payload);
+        if (snapshot) {
+          if (snapshot.model) sseModels.add(snapshot.model);
+          if (Object.prototype.hasOwnProperty.call(snapshot, "safetyBuffering") && sseSafetyBuffering === undefined) {
+            sseSafetyBuffering = snapshot.safetyBuffering;
+          }
+          if (snapshot.serviceTier && !serviceTier) serviceTier = snapshot.serviceTier;
+          if (snapshot.reasoning && !sseReasoning) sseReasoning = snapshot.reasoning;
+        }
+        const extracted = extractUnifiedTextAndUsage(payload);
+        if (extracted.text) text += extracted.text;
+        if (extracted.usage) usage = mergeRawUsage(usage, extracted.usage);
+
+        if (payload.type === "error" || payload.type === "response.failed" || payload.error) {
+          const errObj = payload.error || payload.response?.error;
+          streamError = (errObj?.message || JSON.stringify(errObj || payload)).slice(0, 300);
+          shouldStop = true;
+          break;
+        }
+        if (payload.type === "response.completed" || payload.type === "response.done" || payload.type === "message_stop") {
+          shouldStop = true;
+          break;
+        }
+        if (!full && (sseModels.size > 0 || eventsRead >= MAX_SSE_EVENTS)) {
+          shouldStop = true;
+          break;
+        }
+      }
+      if (shouldStop) break;
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* best effort close */ }
+    try { reader.releaseLock(); } catch { /* already released */ }
+  }
+
+  return {
+    sseModels: [...sseModels],
+    sseSafetyBuffering,
+    serviceTier,
+    sseReasoning,
+    text,
+    usage,
+    error: streamError,
+    eventsRead,
+  };
+}
+
+function buildUnifiedProbeRequest({
+  connection,
+  accessToken,
+  provider,
+  requestedModel,
+  upstreamModel,
+  effort,
+  promptText,
+  maxTokens = null,
+  includeUsage = false,
+}) {
+  const credentials = {
+    ...connection,
+    connectionId: connection.id,
+    accessToken: accessToken || connection.accessToken || "",
+    apiKey: connection.apiKey || "",
+    copilotToken: connection.providerSpecificData?.copilotToken,
+    providerSpecificData: connection.providerSpecificData || {},
+  };
+  const sourceBody = {
+    model: upstreamModel,
+    stream: true,
+    messages: [{ role: "user", content: promptText }],
+    ...(effort && effort !== "none" && ALLOWED_EFFORTS.has(effort) ? { reasoning_effort: effort } : {}),
+    ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
+  };
+  const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
+  const modelLookup = requestedModel || upstreamModel;
+  const modelTargetFormat = getModelTargetFormat(alias, modelLookup);
+  const modelSupportedFormats = getModelSupportedFormats(alias, modelLookup);
+  const runtimeTransport = resolveTransport(provider, FORMATS.OPENAI, sourceBody);
+  const modelTargetTransport = modelTargetFormat ? resolveTransport(provider, modelTargetFormat) : null;
+  const useTransport = (!modelSupportedFormats || modelSupportedFormats.includes(runtimeTransport?.format || FORMATS.OPENAI))
+    ? runtimeTransport
+    : modelTargetTransport;
+  const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
+  if (useTransport) credentials.runtimeTransport = useTransport;
+
+  if (includeUsage && targetFormat === FORMATS.OPENAI && !String(provider).startsWith("bedrock")) {
+    sourceBody.stream_options = { include_usage: true };
+  }
+
+  const executor = getExecutor(provider);
+  let translatedBody = translateRequest(FORMATS.OPENAI, targetFormat, upstreamModel, sourceBody, true, credentials, provider);
+  if (!translatedBody || typeof translatedBody !== "object") translatedBody = sourceBody;
+  if (includeUsage && targetFormat === FORMATS.OPENAI && !String(provider).startsWith("bedrock") && !translatedBody.stream_options) {
+    translatedBody.stream_options = { include_usage: true };
+  }
+  delete translatedBody._toolNameMap;
+  delete translatedBody._customToolNames;
+  translatedBody.model = upstreamModel;
+  return { executor, credentials, targetFormat, translatedBody };
+}
+
+async function sendUnifiedProbe({ executor, credentials, provider, upstreamModel, translatedBody, signal, proxyOptions, fetchImpl }) {
+  if (fetchImpl === proxyAwareFetch && hasSpecializedExecutor(provider) && typeof executor.execute === "function") {
+    const execResult = await executor.execute({
+      model: upstreamModel,
+      body: translatedBody,
+      stream: true,
+      credentials,
+      signal,
+      proxyOptions,
+    });
+    return execResult.response;
+  }
+  const transformedBody = executor.transformRequest(upstreamModel, translatedBody, true, credentials);
+  const url = executor.buildUrl(upstreamModel, true, 0, credentials);
+  const headers = executor.buildHeaders(credentials, true, url, upstreamModel, transformedBody);
+  return fetchImpl(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(transformedBody),
+      signal,
+    },
+    proxyOptions
+  );
+}
+
 export async function probeCodexAccountRouting({
   connectionId,
   model,
@@ -308,10 +574,12 @@ export async function probeCodexAccountRouting({
   const checkedAt = new Date().toISOString();
   const startedAt = Date.now();
   const connection = await getProviderConnectionById(connectionId);
-  if (!connection || connection.provider !== "codex") {
+  if (!connection) {
     return {
       connectionId,
       accountName: connectionId,
+      provider: "codex",
+      providerName: "OpenAI Codex",
       requestedModel: model,
       expectedModel: normalizeCodexModelId(model),
       effort,
@@ -322,13 +590,23 @@ export async function probeCodexAccountRouting({
       checkedAt,
       verdict: "error",
       reasons: ["account_not_found"],
-      error: "账号不存在或不是 Codex 账号。",
+      error: "账号不存在。",
     };
   }
 
+  const provider = connection.provider || "codex";
+  const isCodex = provider === "codex";
+  const nodes = isCodex ? [] : await getProviderNodes().catch(() => []);
+  const providerName = resolveProviderName(provider, nodes);
   const accountName = connection.displayName || connection.name || connection.email || connection.id;
-  const basePayload = buildProbePayload(model, effort, randomUUID());
-  const { upstreamModel, effort: normalizedEffort } = basePayload;
+  const executor = isCodex ? null : getExecutor(provider);
+  const codexBasePayload = isCodex ? buildProbePayload(model, effort, randomUUID()) : null;
+  const upstreamModel = isCodex
+    ? codexBasePayload.upstreamModel
+    : normalizeRoutingModelId(provider, getModelUpstreamId(provider, model));
+  const normalizedEffort = isCodex
+    ? codexBasePayload.effort
+    : (effort && ALLOWED_EFFORTS.has(effort) ? effort : "");
   const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
   const timeoutMs = fingerprint ? FINGERPRINT_CHALLENGE_TIMEOUT_MS : PROBE_TIMEOUT_MS;
   const refreshSignal = signal
@@ -345,19 +623,39 @@ export async function probeCodexAccountRouting({
   };
 
   let accessToken = connection.accessToken;
+  let effectiveConnection = connection;
+  const isVertexSa = (provider === "vertex" || provider === "vertex-partner") && Boolean(parseVertexSaJson(connection.apiKey));
   try {
-    if ((!accessToken || shouldRefreshCredentials("codex", connection)) && connection.refreshToken) {
-      const refreshed = await refreshImpl("codex", connection, null, proxyOptions);
-      if (refreshed?.accessToken) {
-        accessToken = refreshed.accessToken;
-        // Persist refreshed OAuth tokens + lastRefreshAt so accounts do not rotate on every probe.
-        await updateProviderConnection(connection.id, {
-          accessToken: refreshed.accessToken,
+    if ((!accessToken || shouldRefreshCredentials(provider, connection)) && (connection.refreshToken || isVertexSa)) {
+      const refreshed = await refreshImpl(provider, connection, null, proxyOptions);
+      if (refreshed?.accessToken || refreshed?.apiKey || refreshed?.copilotToken || refreshed?.providerSpecificData) {
+        if (refreshed.accessToken) accessToken = refreshed.accessToken;
+        const mergedPsd = {
+          ...(connection.providerSpecificData || {}),
+          ...(refreshed.providerSpecificData || {}),
+          ...(refreshed.copilotToken ? { copilotToken: refreshed.copilotToken } : {}),
+          ...(refreshed.copilotTokenExpiresAt ? { copilotTokenExpiresAt: refreshed.copilotTokenExpiresAt } : {}),
+        };
+        const patch = {
+          ...(refreshed.accessToken ? { accessToken: refreshed.accessToken } : {}),
           ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
           ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}),
+          ...(refreshed.expiresIn ? { expiresIn: refreshed.expiresIn } : {}),
           ...(refreshed.idToken ? { idToken: refreshed.idToken } : {}),
+          ...(refreshed.apiKey ? { apiKey: refreshed.apiKey } : {}),
+          ...(refreshed.projectId ? { projectId: refreshed.projectId } : {}),
           ...(refreshed.lastRefreshAt ? { lastRefreshAt: refreshed.lastRefreshAt } : {}),
-        }).catch(() => {});
+          ...((refreshed.providerSpecificData || refreshed.copilotToken || refreshed.copilotTokenExpiresAt)
+            ? { providerSpecificData: mergedPsd }
+            : {}),
+        };
+        effectiveConnection = {
+          ...connection,
+          ...patch,
+          ...(patch.providerSpecificData ? { providerSpecificData: mergedPsd } : {}),
+        };
+        // Persist refreshed OAuth tokens + lastRefreshAt + extended metadata without dropping providerSpecificData.
+        await updateProviderConnection(connection.id, patch).catch(() => {});
       }
     }
   } catch (error) {
@@ -365,6 +663,8 @@ export async function probeCodexAccountRouting({
     return {
       connectionId,
       accountName,
+      provider,
+      providerName,
       email: connection.email || "",
       enabled: connection.isActive !== false,
       requestedModel: model,
@@ -383,10 +683,19 @@ export async function probeCodexAccountRouting({
     };
   }
 
-  if (!accessToken) {
+  const optionalCredField = AI_PROVIDERS[provider]?.apiKeyOptionalWith || PROVIDERS[provider]?.apiKeyOptionalWith;
+  const hasOptionalAuth = Boolean(optionalCredField && effectiveConnection.providerSpecificData?.[optionalCredField]);
+  const hasCopilotToken = Boolean(effectiveConnection.providerSpecificData?.copilotToken);
+  const hasCredential = Boolean(
+    accessToken ||
+    (!isCodex && (effectiveConnection.apiKey || hasOptionalAuth || hasCopilotToken || executor?.noAuth))
+  );
+  if (!hasCredential) {
     return {
       connectionId,
       accountName,
+      provider,
+      providerName,
       email: connection.email || "",
       enabled: connection.isActive !== false,
       requestedModel: model,
@@ -399,7 +708,7 @@ export async function probeCodexAccountRouting({
       checkedAt,
       verdict: "error",
       reasons: ["missing_credentials"],
-      error: "账号缺少可用的 accessToken。",
+      error: isCodex ? "账号缺少可用的 accessToken。" : "账号缺少可用的凭据（accessToken / apiKey）。",
     };
   }
 
@@ -409,27 +718,53 @@ export async function probeCodexAccountRouting({
       ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : AbortSignal.timeout(timeoutMs);
     const reqProxyOptions = { ...proxyOptions, signal: probeSignal };
-    const sessionId = randomUUID();
-    const headers = buildProbeHeaders(connection, accessToken, sessionId);
-    const body = { ...basePayload.body, prompt_cache_key: sessionId };
 
     try {
-      const response = await fetchImpl(
-        PROVIDERS.codex.baseUrl,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
+      let response;
+      if (isCodex) {
+        const sessionId = randomUUID();
+        const headers = buildProbeHeaders(connection, accessToken, sessionId);
+        const body = { ...codexBasePayload.body, prompt_cache_key: sessionId };
+        response = await fetchImpl(
+          PROVIDERS.codex.baseUrl,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal: probeSignal,
+          },
+          reqProxyOptions
+        );
+      } else {
+        const req = buildUnifiedProbeRequest({
+          connection: effectiveConnection,
+          accessToken,
+          provider,
+          requestedModel: model,
+          upstreamModel,
+          effort: normalizedEffort,
+          promptText: "Reply OK",
+          maxTokens: 32,
+          includeUsage: false,
+        });
+        response = await sendUnifiedProbe({
+          executor: req.executor,
+          credentials: req.credentials,
+          provider,
+          upstreamModel,
+          translatedBody: req.translatedBody,
           signal: probeSignal,
-        },
-        reqProxyOptions
-      );
+          proxyOptions: reqProxyOptions,
+          fetchImpl,
+        });
+      }
       const ttfbMs = Date.now() - startedAt;
       const headerInfo = extractCodexRoutingHeaders(response.headers);
 
       if (!response.ok) {
         const errorText = await response.text().catch(() => "");
         const evaluation = evaluateCodexRoutingCheck({
+          provider,
           requestedModel: model,
           expectedModel: upstreamModel,
           status: response.status,
@@ -439,6 +774,8 @@ export async function probeCodexAccountRouting({
         return {
           connectionId,
           accountName,
+          provider,
+          providerName,
           email: connection.email || "",
           enabled: connection.isActive !== false,
           requestedModel: model,
@@ -467,14 +804,19 @@ export async function probeCodexAccountRouting({
         };
       }
 
-      const sse = await readFirstSseEvents(response, startedAt + timeoutMs);
+      const sse = isCodex
+        ? await readFirstSseEvents(response, startedAt + timeoutMs)
+        : await readUnifiedResponse(response, startedAt + timeoutMs, { full: false });
+      const sseError = sse.error || null;
       const mismatchedSseModel = sse.sseModels.find((m) => m !== upstreamModel) || null;
       const { actualModel, mismatchSource } = resolveActualCodexModel({
+        provider,
         requestedModel: upstreamModel,
         headerModel: headerInfo.headerModel,
         sseModel: mismatchedSseModel || sse.sseModels[0] || null,
       });
       const evaluation = evaluateCodexRoutingCheck({
+        provider,
         requestedModel: model,
         expectedModel: upstreamModel,
         status: response.status,
@@ -483,11 +825,14 @@ export async function probeCodexAccountRouting({
         safetyBufferingEnabled: headerInfo.safetyBufferingEnabled,
         safetyBufferingFasterModel: headerInfo.safetyBufferingFasterModel,
         sseSafetyBuffering: sse.sseSafetyBuffering,
+        error: sseError,
       });
 
       return {
         connectionId,
         accountName,
+        provider,
+        providerName,
         email: connection.email || "",
         enabled: connection.isActive !== false,
         requestedModel: model,
@@ -499,7 +844,7 @@ export async function probeCodexAccountRouting({
         elapsedMs: Date.now() - startedAt,
         generationMs: null,
         outputTokPerSec: null,
-        okSamples: 1,
+        okSamples: sseError ? 0 : 1,
         totalSamples: 1,
         checkedAt,
         ...headerInfo,
@@ -510,10 +855,10 @@ export async function probeCodexAccountRouting({
         serviceTier: sse.serviceTier,
         sseReasoning: sse.sseReasoning,
         fingerprint: null,
-        usage: null,
+        usage: sse.usage || null,
         verdict: evaluation.verdict,
         reasons: evaluation.reasons,
-        error: null,
+        error: sseError,
       };
     } catch (error) {
       const isCancelled = Boolean(signal?.aborted);
@@ -521,6 +866,8 @@ export async function probeCodexAccountRouting({
       return {
         connectionId,
         accountName,
+        provider,
+        providerName,
         email: connection.email || "",
         enabled: connection.isActive !== false,
         requestedModel: model,
@@ -546,6 +893,8 @@ export async function probeCodexAccountRouting({
     return {
       connectionId,
       accountName,
+      provider,
+      providerName,
       email: connection.email || "",
       enabled: connection.isActive !== false,
       requestedModel: model,
@@ -569,21 +918,45 @@ export async function probeCodexAccountRouting({
         ? AbortSignal.any([signal, AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS)])
         : AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS);
       const cProxyOptions = { ...proxyOptions, signal: challengeSignal };
-      const sessionId = randomUUID();
-      const headers = buildProbeHeaders(connection, accessToken, sessionId);
-      const { body } = buildProbePayload(model, effort, sessionId, challenge.prompt);
 
       try {
-        const response = await fetchImpl(
-          PROVIDERS.codex.baseUrl,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
+        let response;
+        if (isCodex) {
+          const sessionId = randomUUID();
+          const headers = buildProbeHeaders(connection, accessToken, sessionId);
+          const { body } = buildProbePayload(model, effort, sessionId, challenge.prompt);
+          response = await fetchImpl(
+            PROVIDERS.codex.baseUrl,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+              signal: challengeSignal,
+            },
+            cProxyOptions
+          );
+        } else {
+          const req = buildUnifiedProbeRequest({
+            connection: effectiveConnection,
+            accessToken,
+            provider,
+            requestedModel: model,
+            upstreamModel,
+            effort: normalizedEffort,
+            promptText: challenge.prompt,
+            includeUsage: true,
+          });
+          response = await sendUnifiedProbe({
+            executor: req.executor,
+            credentials: req.credentials,
+            provider,
+            upstreamModel,
+            translatedBody: req.translatedBody,
             signal: challengeSignal,
-          },
-          cProxyOptions
-        );
+            proxyOptions: cProxyOptions,
+            fetchImpl,
+          });
+        }
         const ttfbMs = Date.now() - cStart;
         const headerInfo = extractCodexRoutingHeaders(response.headers);
         if (!response.ok) {
@@ -603,7 +976,9 @@ export async function probeCodexAccountRouting({
             error: summarizeErrorBody(errorText, response.status),
           };
         }
-        const sse = await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS);
+        const sse = isCodex
+          ? await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS)
+          : await readUnifiedResponse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { full: true });
         return {
           expected_count: challenge.expected_count,
           status: response.status,
@@ -644,10 +1019,11 @@ export async function probeCodexAccountRouting({
   const ttfbMs = ttfbs.length ? Math.min(...ttfbs) : null;
 
   const usage = sampleResults.reduce((acc, s) => {
-    if (!s.usage) return acc;
-    acc.input_tokens += s.usage.input_tokens || 0;
-    acc.output_tokens += s.usage.output_tokens || 0;
-    acc.reasoning_tokens += s.usage.output_tokens_details?.reasoning_tokens || 0;
+    const norm = normalizeProbeUsage(s.usage);
+    if (!norm) return acc;
+    acc.input_tokens += norm.input_tokens;
+    acc.output_tokens += norm.output_tokens;
+    acc.reasoning_tokens += norm.reasoning_tokens;
     return acc;
   }, { input_tokens: 0, output_tokens: 0, reasoning_tokens: 0 });
   const hasUsage = usage.input_tokens > 0 || usage.output_tokens > 0;
@@ -672,13 +1048,14 @@ export async function probeCodexAccountRouting({
 
   const mismatchedSseModel = allSseModels.find((m) => m !== upstreamModel) || null;
   const protocolResolved = resolveActualCodexModel({
+    provider,
     requestedModel: upstreamModel,
     headerModel: headerInfo.headerModel,
     sseModel: mismatchedSseModel || allSseModels[0] || null,
   });
 
   const fpHasPrediction = fingerprintResult && ["scored", "partial"].includes(fingerprintResult.decision) && fingerprintResult.prediction;
-  const fpMismatch = Boolean(fpHasPrediction && normalizeCodexModelId(fingerprintResult.prediction) !== upstreamModel);
+  const fpMismatch = Boolean(fpHasPrediction && normalizeRoutingModelId(provider, fingerprintResult.prediction) !== upstreamModel);
 
   const actualModel = fpHasPrediction
     ? fingerprintResult.prediction
@@ -690,6 +1067,7 @@ export async function probeCodexAccountRouting({
       : protocolResolved.mismatchSource;
 
   const evaluation = evaluateCodexRoutingCheck({
+    provider,
     requestedModel: model,
     expectedModel: upstreamModel,
     status,
@@ -704,11 +1082,14 @@ export async function probeCodexAccountRouting({
 
   const okSamples = sampleResults.filter((s) => s.status >= 200 && s.status < 300).length;
   const totalSamples = challenges.length;
-  const throughput = computeCodexOutputTokPerSecFromSamples(sampleResults);
+  const normalizedSamples = sampleResults.map((s) => ({ ...s, usage: normalizeProbeUsage(s.usage) }));
+  const throughput = computeCodexOutputTokPerSecFromSamples(normalizedSamples);
 
   return {
     connectionId,
     accountName,
+    provider,
+    providerName,
     email: connection.email || "",
     enabled: connection.isActive !== false,
     requestedModel: model,
@@ -741,10 +1122,16 @@ export async function probeCodexAccountRouting({
 
 export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
   initialize();
-  const connections = (await getProviderConnections()).filter((c) => c.provider === "codex");
+  const initialConnections = await getProviderConnections();
+  const providers = await getTrialProviders(initialConnections, { discoverModels });
+  // Re-read the live connection snapshot after async discovery so a newly added
+  // account's result is never pruned due to a stale pre-await list.
+  const allConnections = await getProviderConnections();
+  const providerMap = new Map(providers.map((item) => [item.id, item]));
+  const connections = allConnections.filter((c) => providerMap.has(c.provider));
   // Prune stale results belonging to deleted accounts so the store stays hygienic.
   if (!state.running) {
-    const liveIds = new Set(connections.map((c) => c.id));
+    const liveIds = new Set(allConnections.map((c) => c.id));
     let pruned = false;
     for (const storedId of state.results.keys()) {
       if (!liveIds.has(storedId)) {
@@ -754,46 +1141,52 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
     }
     if (pruned) persist();
   }
-  const catalog = await resolveCodexCatalog(connections, { cachedOnly: !discoverModels });
   const appeals = await getAppealSummaries();
-  const models = (catalog?.models || [])
-    .filter((m) => (m.kind || m.type || "llm") === "llm" && m.quotaFamily !== "review" && !m.id.endsWith("-review") && !m.id.endsWith("[1m]"))
-    .map((m) => ({
-      id: m.id,
-      name: m.name || m.id,
-      efforts: Array.isArray(m.supportedEffortLevels) ? m.supportedEffortLevels : [],
-      connectionIds: m.connectionIds || connections.map((c) => c.id),
-    }));
+  const codexProvider = providerMap.get("codex") || providers[0] || null;
+  const models = codexProvider?.models || [];
+  const defaultModel =
+    models.find((m) => m.id === "gpt-6.3-astra")?.id ||
+    models.find((m) => m.id === "gpt-6.2-sol")?.id ||
+    models.find((m) => m.id === "gpt-6.1-sol")?.id ||
+    codexProvider?.defaultModel ||
+    models[0]?.id ||
+    "";
 
   return {
     serverNow: Date.now(),
     running: state.running,
     fingerprintBank: getFingerprintBankInfo(),
+    providers,
+    defaultProvider: codexProvider?.id || "",
     models,
-    defaultModel:
-      models.find((m) => m.id === "gpt-6.3-astra")?.id ||
-      models.find((m) => m.id === "gpt-6.2-sol")?.id ||
-      models.find((m) => m.id === "gpt-6.1-sol")?.id ||
-      models[0]?.id ||
-      "gpt-6.3-astra",
+    defaultModel,
     accounts: connections.map((connection) => {
-      const accountPlan = getAccountPlan(connection);
+      const providerId = connection.provider || "codex";
+      const providerInfo = providerMap.get(providerId);
+      const accountPlan = providerId === "codex" ? getAccountPlan(connection) : null;
       return {
         id: connection.id,
         name: connection.displayName || connection.name || connection.email || connection.id,
         email: connection.email || "",
         enabled: connection.isActive !== false,
-        provider: "codex",
+        provider: providerId,
+        providerName: providerInfo?.name || providerId,
         ...(accountPlan ? { accountPlan } : {}),
         ...getAccountQualityMetadata(connection),
-        appealHistory: appeals[connection.id] || null,
+        appealHistory: providerId === "codex" ? appeals[connection.id] || null : null,
         result: (() => {
           const stored = state.results.get(connection.id);
           if (!stored) return null;
-          if (stored.outputTokPerSec !== undefined) return stored;
-          const computed = resolveCodexOutputTokPerSec(stored);
-          return {
+          // Legacy records without provider default to codex (or the live connection's provider).
+          const normalized = {
             ...stored,
+            provider: stored.provider || providerId || "codex",
+            providerName: stored.providerName || providerInfo?.name || stored.provider || providerId || "codex",
+          };
+          if (normalized.outputTokPerSec !== undefined) return normalized;
+          const computed = resolveCodexOutputTokPerSec(normalized);
+          return {
+            ...normalized,
             outputTokPerSec: computed,
             ...(computed !== null ? { outputTokPerSecEstimated: true } : {}),
           };
@@ -815,10 +1208,11 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
     throw Object.assign(new Error("路由检测正在执行，请等待本轮完成。"), { status: 409 });
   }
   const model = typeof input.model === "string" ? input.model.trim() : "";
-  if (!model || !/^[^\s()[\]\x00-\x1f\x7f]{1,128}$/.test(model)) {
-    throw Object.assign(new Error("请选择有效的 Codex 模型。"), { status: 400 });
+  if (!model || !/^[^\s()[\]\x00-\x1f\x7f]{1,256}$/.test(model)) {
+    throw Object.assign(new Error("请选择有效的模型。"), { status: 400 });
   }
-  const effort = typeof input.effort === "string" && ALLOWED_EFFORTS.has(input.effort) ? input.effort : "low";
+  const requestedProvider = typeof input.provider === "string" && input.provider.trim() ? input.provider.trim() : null;
+  const effort = typeof input.effort === "string" && ALLOWED_EFFORTS.has(input.effort) ? input.effort : "";
   const fingerprint = input.fingerprint !== false;
   const parallel = Number(input.parallel ?? DEFAULT_PARALLEL);
   if (!Number.isInteger(parallel) || parallel < 1 || parallel > MAX_PARALLEL) {
@@ -833,12 +1227,25 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
   const results = [];
   let cursor = 0;
   try {
-    const connections = (await getProviderConnections()).filter((c) => c.provider === "codex");
-    const targetIds = input.all === true
-      ? connections.map((c) => c.id)
-      : [...new Set(Array.isArray(input.ids) ? input.ids : [])].filter((id) => connections.some((c) => c.id === id));
+    const allConnections = await getProviderConnections();
+    const connections = requestedProvider
+      ? allConnections.filter((c) => c.provider === requestedProvider)
+      : allConnections;
+    let targetIds;
+    if (input.all === true) {
+      if (requestedProvider === "codex") {
+        const codexCatalog = await resolveCodexCatalog(connections, { cachedOnly: true }).catch(() => null);
+        const modelMeta = codexCatalog?.models?.find((m) => m.id === model);
+        const allowedSet = modelMeta?.connectionIds?.length ? new Set(modelMeta.connectionIds) : null;
+        targetIds = (allowedSet ? connections.filter((c) => allowedSet.has(c.id)) : connections).map((c) => c.id);
+      } else {
+        targetIds = connections.map((c) => c.id);
+      }
+    } else {
+      targetIds = [...new Set(Array.isArray(input.ids) ? input.ids : [])].filter((id) => connections.some((c) => c.id === id));
+    }
     if (!targetIds.length) {
-      throw Object.assign(new Error("请选择至少一个 Codex 账号。"), { status: 400 });
+      throw Object.assign(new Error("请选择至少一个匹配的账号。"), { status: 400 });
     }
     const workers = Array.from({ length: Math.min(parallel, targetIds.length) }, async () => {
       while (cursor < targetIds.length && !batchSignal.aborted) {
@@ -858,16 +1265,26 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
   return { count: results.length, aborted: batchSignal.aborted, results };
 }
 
-export function deleteCodexRoutingChecks({ id = null, all = false } = {}) {
+export function deleteCodexRoutingChecks({ id = null, ids = null, all = false } = {}) {
   initialize();
   if (state.running) {
-    throw Object.assign(new Error("路由检测正在执行，请等待完成或停止后再清空。"), { status: 409 });
+    throw Object.assign(new Error("路由检测正在执行，请等待完成或停止后再删除。"), { status: 409 });
   }
   if (all) {
     const count = state.results.size;
     state.results.clear();
     persist();
     return { deleted: count };
+  }
+  if (Array.isArray(ids)) {
+    let deleted = 0;
+    for (const item of new Set(ids)) {
+      if (typeof item === "string" && item && state.results.delete(item)) {
+        deleted += 1;
+      }
+    }
+    if (deleted > 0) persist();
+    return { deleted };
   }
   if (id && state.results.delete(id)) {
     persist();

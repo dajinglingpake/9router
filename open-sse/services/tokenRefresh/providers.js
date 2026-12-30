@@ -5,8 +5,16 @@ import { dedupRefresh } from "./dedup.js";
 import { buildExternalIdpRefreshParams } from "../../../src/lib/oauth/kiroExternalIdp.js";
 import { buildKiroIdentityHeaders } from "../../shared/kiroIdentity.js";
 
+function fetchRefresh(url, init = {}, proxyOptions = null) {
+  if (!proxyOptions) return fetch(url, init);
+  const signal = proxyOptions.signal && init.signal
+    ? AbortSignal.any([proxyOptions.signal, init.signal])
+    : proxyOptions.signal || init.signal;
+  return proxyAwareFetch(url, { ...init, redirect: init.redirect || "error", ...(signal ? { signal } : {}) }, proxyOptions);
+}
+
 let _xaiServiceSingleton = null;
-export async function refreshXaiToken(refreshToken, log) {
+export async function refreshXaiToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("xai", refreshToken, async () => {
     try {
@@ -14,7 +22,7 @@ export async function refreshXaiToken(refreshToken, log) {
         const mod = await import("../../../src/lib/oauth/services/xai.js");
         _xaiServiceSingleton = new mod.XaiService();
       }
-      const tokens = await _xaiServiceSingleton.refreshAccessToken(refreshToken);
+      const tokens = await _xaiServiceSingleton.refreshAccessToken(refreshToken, proxyOptions);
       return {
         accessToken: tokens.access_token,
         refreshToken: tokens.refresh_token || refreshToken,
@@ -83,7 +91,7 @@ function buildRefreshBody(profile, config, refreshToken) {
   return { format: "form", body: new URLSearchParams(payload) };
 }
 
-export async function refreshAccessToken(provider, refreshToken, credentials, log) {
+export async function refreshAccessToken(provider, refreshToken, credentials, log, proxyOptions = null) {
   const config = PROVIDERS[provider];
   const profile = REFRESH_PROFILES[provider] || {};
   const url = resolveRefreshUrl(provider, config, profile);
@@ -108,7 +116,7 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
       Accept: "application/json",
       ...(profile.extraHeaders ? (profile.extraHeaders(credentials, config) || {}) : {}),
     };
-    const response = await fetch(url, { method: "POST", headers, body });
+    const response = await fetchRefresh(url, { method: "POST", headers, body }, proxyOptions);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -144,16 +152,16 @@ export async function refreshAccessToken(provider, refreshToken, credentials, lo
 
 // CLIProxyAPI DeviceFlowClient.RefreshToken: form body (no client_secret) + X-Msh-* headers
 // Delegate to refreshAccessToken("kimi", ...) — profile carries the X-Msh headers.
-export async function refreshKimiToken(refreshToken, credentials, log) {
-  return refreshAccessToken("kimi", refreshToken, credentials, log);
+export async function refreshKimiToken(refreshToken, credentials, log, proxyOptions = null) {
+  return refreshAccessToken("kimi", refreshToken, credentials, log, proxyOptions);
 }
 
-export async function refreshClineToken(refreshToken, log) {
+export async function refreshClineToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
 
   return dedupRefresh("cline", refreshToken, async () => {
     try {
-      const response = await fetch(PROVIDERS.cline?.refreshUrl, {
+      const response = await fetchRefresh(PROVIDERS.cline?.refreshUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -164,7 +172,7 @@ export async function refreshClineToken(refreshToken, log) {
           grantType: "refresh_token",
           clientType: "extension",
         }),
-      });
+      }, proxyOptions);
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -196,15 +204,15 @@ export async function refreshClineToken(refreshToken, log) {
 }
 
 // Claude OAuth: JSON body, client_id only. Delegate to refreshAccessToken("claude", ...).
-export async function refreshClaudeOAuthToken(refreshToken, log) {
-  return refreshAccessToken("claude", refreshToken, {}, log);
+export async function refreshClaudeOAuthToken(refreshToken, log, proxyOptions = null) {
+  return refreshAccessToken("claude", refreshToken, {}, log, proxyOptions);
 }
 
-export async function refreshGoogleToken(refreshToken, clientId, clientSecret, log) {
+export async function refreshGoogleToken(refreshToken, clientId, clientSecret, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh(`google:${clientId}`, refreshToken, async () => {
   try {
-    const response = await fetch(OAUTH_ENDPOINTS.google.token, {
+    const response = await fetchRefresh(OAUTH_ENDPOINTS.google.token, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -216,7 +224,7 @@ export async function refreshGoogleToken(refreshToken, clientId, clientSecret, l
         client_id: clientId,
         client_secret: clientSecret,
       }),
-    });
+    }, proxyOptions);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -272,7 +280,7 @@ export async function refreshCodexToken(refreshToken, log, proxyOptions = null) 
         }),
       };
       const response = proxyOptions
-        ? await proxyAwareFetch(OAUTH_ENDPOINTS.openai.token, { ...request, redirect: "error" }, proxyOptions)
+        ? await proxyAwareFetch(OAUTH_ENDPOINTS.openai.token, { ...request, redirect: "error", ...(proxyOptions.signal ? { signal: proxyOptions.signal } : {}) }, proxyOptions)
         : await fetch(OAUTH_ENDPOINTS.openai.token, request);
 
       if (!response.ok) {
@@ -352,6 +360,7 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
             Accept: "application/json",
           },
           body: refreshRequest.body,
+          ...(proxyOptions?.signal ? { signal: proxyOptions.signal } : {}),
         }, proxyOptions);
 
         if (!response.ok) {
@@ -397,6 +406,7 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
             refreshToken: refreshToken,
             grantType: "refresh_token",
           }),
+          ...(proxyOptions?.signal ? { signal: proxyOptions.signal } : {}),
         }, proxyOptions);
 
         if (!response.ok) {
@@ -433,6 +443,7 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
         body: JSON.stringify({
           refreshToken: refreshToken,
         }),
+        ...(proxyOptions?.signal ? { signal: proxyOptions.signal } : {}),
       }, proxyOptions);
 
       if (!response.ok) {
@@ -465,20 +476,20 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
 }
 
 // iFlow: Basic Auth + client_id+client_secret in body. Delegate to refreshAccessToken("iflow", ...).
-export async function refreshIflowToken(refreshToken, log) {
-  return refreshAccessToken("iflow", refreshToken, {}, log);
+export async function refreshIflowToken(refreshToken, log, proxyOptions = null) {
+  return refreshAccessToken("iflow", refreshToken, {}, log, proxyOptions);
 }
 
 // GitHub: optional client_secret. Delegate to refreshAccessToken("github", ...).
-export async function refreshGitHubToken(refreshToken, log) {
-  return refreshAccessToken("github", refreshToken, {}, log);
+export async function refreshGitHubToken(refreshToken, log, proxyOptions = null) {
+  return refreshAccessToken("github", refreshToken, {}, log, proxyOptions);
 }
 
-export async function refreshCopilotToken(githubAccessToken, log) {
+export async function refreshCopilotToken(githubAccessToken, log, proxyOptions = null) {
   if (!githubAccessToken) return null;
   return dedupRefresh("copilot", githubAccessToken, async () => {
   try {
-    const response = await fetch(PROVIDER_OAUTH["github"]?.copilotTokenUrl, {
+    const response = await fetchRefresh(PROVIDER_OAUTH["github"]?.copilotTokenUrl, {
       headers: {
         "Authorization": `token ${githubAccessToken}`,
         "User-Agent": GITHUB_COPILOT.USER_AGENT,
@@ -487,7 +498,7 @@ export async function refreshCopilotToken(githubAccessToken, log) {
         "Accept": "application/json",
         "x-github-api-version": GITHUB_COPILOT.API_VERSION
       }
-    });
+    }, proxyOptions);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -521,11 +532,11 @@ export async function refreshCopilotToken(githubAccessToken, log) {
 // CodeBuddy (Tencent) refresh — POST /v2/plugin/auth/token/refresh with the
 // refresh token carried in the X-Refresh-Token header (not a form body),
 // matching the official CodeBuddy CLI. Response: { code: 0, data: <token> }.
-export async function refreshCodebuddyToken(refreshToken, log) {
+export async function refreshCodebuddyToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("codebuddy-cn", refreshToken, async () => {
     const oauth = PROVIDER_OAUTH["codebuddy-cn"] || {};
-    const response = await fetch(oauth.refreshUrl, {
+    const response = await fetchRefresh(oauth.refreshUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -538,7 +549,7 @@ export async function refreshCodebuddyToken(refreshToken, log) {
         "X-Product": "SaaS",
       },
       body: "{}",
-    });
+    }, proxyOptions);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -572,11 +583,11 @@ export async function refreshCodebuddyToken(refreshToken, log) {
   }, log);
 }
 
-export async function refreshCodebuddyIntlToken(refreshToken, log) {
+export async function refreshCodebuddyIntlToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("codebuddy-intl", refreshToken, async () => {
     const oauth = PROVIDER_OAUTH["codebuddy-intl"] || {};
-    const response = await fetch(oauth.refreshUrl, {
+    const response = await fetchRefresh(oauth.refreshUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -589,7 +600,7 @@ export async function refreshCodebuddyIntlToken(refreshToken, log) {
         "X-Product": "SaaS",
       },
       body: "{}",
-    });
+    }, proxyOptions);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -625,7 +636,7 @@ export async function refreshCodebuddyIntlToken(refreshToken, log) {
 
 // Trae refresh — POST ExchangeToken with JSON body {ClientID, RefreshToken, ClientSecret, UserID}.
 // Response: {Result: {AccessToken, RefreshToken, TokenType, ExpiresAt}}.
-export async function refreshTraeToken(refreshToken, credentials, log) {
+export async function refreshTraeToken(refreshToken, credentials, log, proxyOptions = null) {
   if (!refreshToken) return null;
   const oauth = PROVIDER_OAUTH.trae || {};
   const url = oauth.exchangeTokenUrl || oauth.tokenUrl;
@@ -636,7 +647,7 @@ export async function refreshTraeToken(refreshToken, credentials, log) {
 
   return dedupRefresh("trae", refreshToken, async () => {
     try {
-      const response = await fetch(url, {
+      const response = await fetchRefresh(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -649,7 +660,7 @@ export async function refreshTraeToken(refreshToken, credentials, log) {
           ClientSecret: oauth.clientSecret || "-",
           UserID: "",
         }),
-      });
+      }, proxyOptions);
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -728,12 +739,12 @@ const MINIMAX_CODE_SITES = {
   "minimax-code-global": "https://account.minimax.io/oauth2/token",
 };
 
-export async function refreshMiniMaxCodeToken(provider, refreshToken, log) {
+export async function refreshMiniMaxCodeToken(provider, refreshToken, log, proxyOptions = null) {
   const tokenUrl = MINIMAX_CODE_SITES[provider];
   if (!tokenUrl || !refreshToken) return null;
   return dedupRefresh(provider, refreshToken, async () => {
     try {
-      const response = await fetch(tokenUrl, {
+      const response = await fetchRefresh(tokenUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -747,7 +758,7 @@ export async function refreshMiniMaxCodeToken(provider, refreshToken, log) {
           audience: "agent-backend",
         }).toString(),
         signal: AbortSignal.timeout(30000),
-      });
+      }, proxyOptions);
       const data = await response.json().catch(() => null);
       if (!response.ok || (data && typeof data.error === "string" && data.error)) {
         const code = data?.error || `HTTP ${response.status}`;
@@ -778,12 +789,12 @@ export async function refreshMiniMaxCodeToken(provider, refreshToken, log) {
 
 // OpenCode Console device grant — shared refresh for OpenCode Go and Zen.
 // The console rotates both tokens; a rejected refresh means the sign-in is gone.
-export async function refreshOpencodeToken(refreshToken, log) {
+export async function refreshOpencodeToken(refreshToken, log, proxyOptions = null) {
   const tokenUrl = PROVIDER_OAUTH["opencode-go"]?.tokenUrl;
   if (!tokenUrl || !refreshToken) return null;
   return dedupRefresh("opencode-console", refreshToken, async () => {
     try {
-      const response = await fetch(tokenUrl, {
+      const response = await fetchRefresh(tokenUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -796,7 +807,7 @@ export async function refreshOpencodeToken(refreshToken, log) {
           client_id: PROVIDER_OAUTH["opencode-go"]?.clientId,
         }),
         signal: AbortSignal.timeout(30000),
-      });
+      }, proxyOptions);
       const data = await response.json().catch(() => null);
       if (!response.ok || data?.error) {
         if (response.status === 400 && data?.error === "invalid_grant") {
@@ -828,11 +839,11 @@ export async function refreshOpencodeToken(refreshToken, log) {
 
 // ── Nous Research Portal (hermes-cli) ────────────────────────────────────────
 // Flow: refresh_token → new access_token → mint fresh agent_key.
-export async function refreshNousToken(refreshToken, log) {
+export async function refreshNousToken(refreshToken, log, proxyOptions = null) {
   if (!refreshToken) return null;
   return dedupRefresh("nous", refreshToken, async () => {
     try {
-      const tokenResponse = await fetch("https://portal.nousresearch.com/api/oauth/token", {
+      const tokenResponse = await fetchRefresh("https://portal.nousresearch.com/api/oauth/token", {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -845,7 +856,7 @@ export async function refreshNousToken(refreshToken, log) {
           client_id: "hermes-cli",
         }),
         signal: AbortSignal.timeout(30000),
-      });
+      }, proxyOptions);
 
       if (!tokenResponse.ok) {
         const error = await tokenResponse.text().catch(() => "");
@@ -866,7 +877,7 @@ export async function refreshNousToken(refreshToken, log) {
       let agentKeyId = null;
       let agentKeyExpiresAt = null;
       try {
-        const agentKeyResponse = await fetch("https://portal.nousresearch.com/api/oauth/agent-key", {
+        const agentKeyResponse = await fetchRefresh("https://portal.nousresearch.com/api/oauth/agent-key", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -877,7 +888,7 @@ export async function refreshNousToken(refreshToken, log) {
             min_ttl_seconds: 7200,
           }),
           signal: AbortSignal.timeout(15000),
-        });
+        }, proxyOptions);
 
         if (agentKeyResponse.ok) {
           const agentKeyData = await agentKeyResponse.json();
@@ -929,7 +940,7 @@ function chatgptEarliestRefreshMs(value) {
   return 0;
 }
 
-export async function refreshChatgptToken(credentials, log) {
+export async function refreshChatgptToken(credentials, log, proxyOptions = null) {
   const clientId = credentials?.providerSpecificData?.clientId;
   if (typeof clientId !== "string" || !clientId.startsWith("oaiapp_") || !credentials?.refreshToken) {
     log?.warn?.("TOKEN_REFRESH", "ChatGPT refresh needs the issued client id; re-login required");
@@ -952,7 +963,7 @@ export async function refreshChatgptToken(credentials, log) {
 
   try {
     const { CHATGPT_RESOURCE, CHATGPT_TOKEN_URL } = await import("../../config/chatgpt.js");
-    const response = await fetch(CHATGPT_TOKEN_URL, {
+    const response = await fetchRefresh(CHATGPT_TOKEN_URL, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -963,7 +974,7 @@ export async function refreshChatgptToken(credentials, log) {
         refresh_token: credentials.refreshToken,
         resource: CHATGPT_RESOURCE,
       }),
-    });
+    }, proxyOptions);
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const code = typeof body?.error === "string" ? body.error : body?.error?.code;

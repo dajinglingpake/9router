@@ -7,50 +7,70 @@ import { ConfirmModal } from "@/shared/components/Modal";
 import AccountQualityBadge from "@/shared/components/AccountQualityBadge";
 import AccountPlanBadge from "@/shared/components/AccountPlanBadge";
 import { resolveCodexOutputTokPerSec } from "@/shared/utils/codexRouting.js";
+import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
 
 const panel = "rounded-2xl border border-border bg-surface shadow-[var(--shadow-soft)]";
-const control = "min-h-10 w-full rounded-lg border border-border bg-surface px-2.5 text-sm text-text-main outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50";
+const control = "min-h-11 w-full rounded-lg border border-border bg-surface px-3 text-sm text-text-main outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50";
 
 const EFFORT_LABELS = {
-  "zh-CN": { none: "无", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" },
-  en: { none: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+  "zh-CN": { none: "无", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高", ultra: "超高", persistent: "持续" },
+  en: { none: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max", ultra: "ultra", persistent: "persistent" },
 };
 
 const COPY = {
   "zh-CN": {
-    title: "Codex 路由检测",
-    bankBadge: (b) => `离线库 ${b.modelCount} 模型`,
+    title: "路由检测",
+    subtitle: "统一指纹与协议核验，覆盖全部已配置供应商与账号（含禁用账号）。",
+    bankBadge: (b) => `离线指纹库 ${b.modelCount} 模型`,
     bankTitle: (b) => `本地离线指纹库（lmfpd-sdk）· 构建于 ${b.builtAt || "未知"}`,
-    modeLabel: "模式",
+    configAria: "路由检测配置",
+    modeLabel: "检测模式",
     modeFingerprint: "指纹 + 协议",
     modeProtocol: "仅协议头",
+    providerLabel: "供应商",
     modelLabel: "模型",
-    effortLabel: "推理",
-    accountLabel: "范围",
-    allAccounts: "全部账号",
-    parallelLabel: "并发",
-    runAll: "一键检测",
-    runOne: "检测",
-    stopRun: "停止",
-    recheck: "重测",
+    modelPlaceholder: "选择或输入模型 ID",
+    modelRequiredHint: "请先选择或输入模型 ID。",
+    effortLabel: "推理强度",
+    effortDefault: "模型默认",
+    accountLabel: "测试账号",
+    allAccounts: "全部匹配账号",
+    parallelLabel: "并发数",
+    runAll: "一键测试所选模型",
+    runOne: "测试此账号",
+    stopRun: "停止检测",
+    recheck: "重测此模型",
+    checkOne: "检测",
     deleteResult: "删除结果",
     deleteResultTitle: "删除此账号的路由检测结果",
-    clearAll: "清空",
-    clearConfirmTitle: "清空路由检测结果",
-    clearConfirmMsg: "将清除全部已保存的路由检测记录，不影响账号配置、额度或鹈鹕测试结果。",
-    clearConfirmBtn: "确认清空",
+    deleteFiltered: (n) => `删除筛选结果（${n}）`,
+    deleteFilteredTitle: "删除筛选结果",
+    deleteFilteredMsg: (n, models) => `将永久删除当前筛选中的 ${n} 条路由检测结果${models ? `（涉及模型：${models}）` : ""}，不影响账号配置、额度或鹈鹕测试结果。此操作不可撤销。`,
+    deleteFilteredConfirm: (n) => `删除 ${n} 条结果`,
     cancel: "取消",
-    summaryTotal: "总数",
-    summaryMatched: "一致",
+    modelsLoading: "正在更新可用模型…",
+    modelsError: (msg) => `模型列表更新失败：${msg}。已有检测结果仍可查看。`,
+    selectionSummary: (accCount, provName, model) => `${accCount} 个匹配账号 · ${provName || "—"}${model ? ` / ${model}` : ""}`,
+    summaryTotal: "全部结果",
+    summaryMatched: "已验证",
     summaryNoSb: "无安全缓冲",
-    summaryMismatch: "不一致",
+    summaryMismatch: "模型不一致",
     summaryIncomplete: "未获模型",
     summaryError: "失败",
+    summaryUnchecked: "未检测",
+    searchLabel: "搜索账号、供应商或模型",
     searchPlaceholder: "搜索账号、模型或 request_id…",
-    filterAll: "全部状态",
+    filterProviderLabel: "筛选供应商",
+    filterAllProviders: "全部供应商",
+    filterModelLabel: "筛选模型",
+    filterAllModels: "全部模型",
+    filterResultLabel: "筛选测试结果",
+    filterAll: "全部结果",
+    filterDisabled: "禁用账号",
     filterUnchecked: "未检测",
+    verdictNoSbFilter: "无安全缓冲（仅 Codex）",
     enabled: "启用",
     disabled: "禁用",
     verdicts: {
@@ -67,8 +87,11 @@ const COPY = {
     requestedTag: "请求",
     scoreLabel: (s) => `${s.toFixed(2)}`,
     absent: "未返回",
-    headerModel: "openai-model",
-    sseModel: "SSE model",
+    headerModel: "响应头模型",
+    headerModelCodex: "openai-model",
+    sseModel: "SSE / 响应体 model",
+    protocolNoteLabel: "协议判定",
+    protocolNoteNonCodex: "非 Codex 供应商，不检查 x-codex-safety-buffering / turn-state。",
     turnState: "x-codex-turn-state",
     turnStateMeta: (ts) => `${ts.length} 字符${ts.decodedBytes != null ? ` · ${ts.decodedBytes} B` : ""}${ts.looksBase64 ? " · base64" : ""}${ts.prefix ? ` · ${ts.prefix}…` : ""}`,
     safetyBuffering: "安全缓冲",
@@ -77,9 +100,11 @@ const COPY = {
     sbSse: "sse",
     sbPresent: "已返回安全缓冲信号",
     sbAbsent: "未返回安全缓冲信号",
+    nonCodexObserved: "已核验上游返回模型",
+    nonCodexHint: "非 Codex 供应商不检测安全缓冲头",
     protocolOnlyLabel: "仅协议头",
     protocolOnlyShort: "协议",
-    protocolOnlyHint: "已核验响应头与 SSE 模型",
+    protocolOnlyHint: "已核验响应头与响应体模型",
     requestId: "request_id",
     cfRay: "CF-Ray",
     planLimit: "Plan / Limit",
@@ -108,48 +133,68 @@ const COPY = {
     rawHeadersToggle: (n) => `原始响应头（${n}）`,
     noHeaders: "无响应头。",
     detailsLink: "请求明细 ↗",
-    emptyAccounts: "尚未配置 Codex 账号。",
-    emptyFiltered: "没有符合筛选条件的账号。",
+    emptyAccounts: "尚未配置可用于测试的供应商账号。",
+    emptyFiltered: "没有符合筛选条件的账号或检测结果。",
     doneNotice: (n, aborted) => aborted ? `已停止，完成 ${n} 个账号。` : `已完成 ${n} 个账号检测。`,
     deletedNotice: (name) => `已删除 ${name} 的检测结果。`,
-    clearedNotice: (n) => `已清空 ${n} 条记录。`,
-    loading: "加载中…",
+    deletedBatchNotice: (n) => `已删除 ${n} 条检测结果。`,
+    loading: "正在读取结果…",
     uncheckPrompt: "等待检测",
-    uncheckHint: "点击检测后，候选模型与指标将显示在这里。",
+    uncheckHint: "点击检测后，候选模型概率与指标将显示在这里。",
     errorTitle: "本次检测未完成",
+    ruleNote: "说明：所有供应商统一使用本地 90 模型离线指纹库（3 轮随机整数挑战）评估真实模型；仅 Codex 供应商判定 x-codex-safety-buffering-* 与 turn-state 协议头，其他供应商不误报“无安全缓冲”。",
   },
   en: {
-    title: "Codex Routing Check",
+    title: "Routing Check",
+    subtitle: "Unified fingerprint and protocol verification across all configured providers and accounts (including disabled).",
     bankBadge: (b) => `Offline · ${b.modelCount} models`,
     bankTitle: (b) => `Local offline fingerprint bank (lmfpd-sdk) · built ${b.builtAt || "unknown"}`,
+    configAria: "Routing check configuration",
     modeLabel: "Mode",
     modeFingerprint: "Fingerprint + Protocol",
     modeProtocol: "Protocol Only",
+    providerLabel: "Provider",
     modelLabel: "Model",
-    effortLabel: "Effort",
-    accountLabel: "Scope",
-    allAccounts: "All accounts",
-    parallelLabel: "Parallel",
-    runAll: "Run Check",
-    runOne: "Check",
+    modelPlaceholder: "Select or enter model ID",
+    modelRequiredHint: "Select or enter a model ID first.",
+    effortLabel: "Reasoning effort",
+    effortDefault: "Model default",
+    accountLabel: "Account",
+    allAccounts: "All matching accounts",
+    parallelLabel: "Concurrency",
+    runAll: "Check selected model",
+    runOne: "Check this account",
     stopRun: "Stop",
-    recheck: "Re-check",
-    deleteResult: "Delete",
+    recheck: "Re-check model",
+    checkOne: "Check",
+    deleteResult: "Delete result",
     deleteResultTitle: "Delete routing check result for this account",
-    clearAll: "Clear",
-    clearConfirmTitle: "Clear Routing Check Results",
-    clearConfirmMsg: "Deletes all saved routing check results. Account settings, quotas, and Pelican tests are untouched.",
-    clearConfirmBtn: "Clear",
+    deleteFiltered: (n) => `Delete filtered (${n})`,
+    deleteFilteredTitle: "Delete Filtered Results",
+    deleteFilteredMsg: (n, models) => `Permanently delete ${n} routing check result(s) matching the current filter${models ? ` (models: ${models})` : ""}. Account settings, quotas, and Pelican tests are untouched.`,
+    deleteFilteredConfirm: (n) => `Delete ${n} result(s)`,
     cancel: "Cancel",
+    modelsLoading: "Refreshing available models…",
+    modelsError: (msg) => `Failed to refresh model list: ${msg}. Saved results remain viewable.`,
+    selectionSummary: (accCount, provName, model) => `${accCount} matching account(s) · ${provName || "—"}${model ? ` / ${model}` : ""}`,
     summaryTotal: "Total",
     summaryMatched: "Verified",
     summaryNoSb: "No Safety Buffering",
     summaryMismatch: "Mismatch",
     summaryIncomplete: "Incomplete",
     summaryError: "Failed",
-    searchPlaceholder: "Search account, model, request_id…",
-    filterAll: "All statuses",
+    summaryUnchecked: "Unchecked",
+    searchLabel: "Search account, provider, or model",
+    searchPlaceholder: "Search account, model, id…",
+    filterProviderLabel: "Filter provider",
+    filterAllProviders: "All providers",
+    filterModelLabel: "Filter model",
+    filterAllModels: "All models",
+    filterResultLabel: "Filter result",
+    filterAll: "All results",
+    filterDisabled: "Disabled accounts",
     filterUnchecked: "Unchecked",
+    verdictNoSbFilter: "No Safety Buffering (Codex)",
     enabled: "Enabled",
     disabled: "Disabled",
     verdicts: {
@@ -166,8 +211,11 @@ const COPY = {
     requestedTag: "Req",
     scoreLabel: (s) => `${s.toFixed(2)}`,
     absent: "Absent",
-    headerModel: "openai-model",
-    sseModel: "SSE model",
+    headerModel: "Header model",
+    headerModelCodex: "openai-model",
+    sseModel: "SSE / body model",
+    protocolNoteLabel: "Protocol check",
+    protocolNoteNonCodex: "Non-Codex provider: x-codex-safety-buffering / turn-state headers are not required.",
     turnState: "x-codex-turn-state",
     turnStateMeta: (ts) => `${ts.length} chars${ts.decodedBytes != null ? ` · ${ts.decodedBytes} B` : ""}${ts.looksBase64 ? " · base64" : ""}${ts.prefix ? ` · ${ts.prefix}…` : ""}`,
     safetyBuffering: "Safety Buffering",
@@ -176,9 +224,11 @@ const COPY = {
     sbSse: "sse",
     sbPresent: "Safety buffering signal present",
     sbAbsent: "Safety buffering signal absent",
+    nonCodexObserved: "Upstream model observed",
+    nonCodexHint: "Safety buffering headers are checked for Codex only",
     protocolOnlyLabel: "Protocol only",
     protocolOnlyShort: "Protocol",
-    protocolOnlyHint: "Checked response headers and SSE model",
+    protocolOnlyHint: "Checked response headers and response model",
     requestId: "request_id",
     cfRay: "CF-Ray",
     planLimit: "Plan / Limit",
@@ -207,15 +257,16 @@ const COPY = {
     rawHeadersToggle: (n) => `Raw headers (${n})`,
     noHeaders: "No headers captured.",
     detailsLink: "Details ↗",
-    emptyAccounts: "No Codex accounts configured.",
-    emptyFiltered: "No matching accounts.",
+    emptyAccounts: "No provider accounts configured for testing.",
+    emptyFiltered: "No matching accounts or routing check results.",
     doneNotice: (n, aborted) => aborted ? `Stopped. Completed ${n}.` : `Checked ${n} account(s).`,
     deletedNotice: (name) => `Deleted routing check result for ${name}.`,
-    clearedNotice: (n) => `Cleared ${n} record(s).`,
+    deletedBatchNotice: (n) => `Deleted ${n} routing check result(s).`,
     loading: "Loading…",
     uncheckPrompt: "Not checked",
     uncheckHint: "Run a check to view candidate probabilities and metrics here.",
     errorTitle: "Check failed",
+    ruleNote: "Note: All providers run the same local 90-model offline fingerprint bank (3 numeric challenges). Only Codex accounts are evaluated for x-codex-safety-buffering-* and turn-state headers; non-Codex providers are never flagged for lacking safety buffering.",
   },
 };
 
@@ -336,9 +387,12 @@ function CandidateBar({ item, index, maxScore, calibrated, requestedModel, isTop
   );
 }
 
-function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) {
+function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDelete }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const result = account.result;
+  const providerId = account.provider || result?.provider || "codex";
+  const providerName = account.providerName || result?.providerName || providerId;
+  const isCodex = providerId === "codex";
   const verdict = result?.verdict || "unchecked";
   const verdictStyle = VERDICT_STYLES[verdict] || VERDICT_STYLES.unchecked;
   const rawHeaderEntries = result?.rawHeaders ? Object.entries(result.rawHeaders) : [];
@@ -360,7 +414,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
   );
   const isProtocolOnly = result?.probeMode === "protocol";
   const fatalOnlyError = Boolean(result?.error && top5.length === 0 && !result.actualModel);
-  const tokPerSec = result ? resolveCodexOutputTokPerSec(result) : null;
+  const tokPerSec = result && !isProtocolOnly ? resolveCodexOutputTokPerSec(result) : null;
   const isLegacyTpsEstimate = Boolean(
     result && tokPerSec !== null && (
       result.outputTokPerSecEstimated === true ||
@@ -398,7 +452,12 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
   }
 
   return (
-    <article data-routing-card={account.id} data-verdict={verdict} className={`${panel} flex min-w-0 flex-col overflow-hidden`}>
+    <article
+      data-routing-card={account.id}
+      data-provider={providerId}
+      data-verdict={verdict}
+      className={`${panel} flex min-w-0 flex-col overflow-hidden`}
+    >
       {/* 1. Header (aligned with Pelican AccountCard) */}
       <div className="flex items-start justify-between gap-3 p-4">
         <div className="min-w-0">
@@ -406,18 +465,18 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
             {account.name}
           </h2>
           <p className="mt-1 truncate text-xs font-medium text-text-muted" title={account.id}>
-            Codex · {account.email && account.email !== account.name ? account.email : account.id.slice(0, 8)}
+            {providerName} · {account.email && account.email !== account.name ? account.email : account.id.slice(0, 8)}
           </p>
           {result && requestedModel && (
             <p className="mt-1 break-all text-sm font-medium text-primary">
-              {requestedModel} · {effortMap[result.effort] || result.effort || "—"}
+              {requestedModel} · {effortMap[result.effort] || result.effort || t.effortDefault}
             </p>
           )}
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${account.enabled ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-surface-2 text-text-muted"}`}>
               {account.enabled ? t.enabled : t.disabled}
             </span>
-            <AccountPlanBadge connection={account} locale={locale} />
+            {isCodex && <AccountPlanBadge connection={account} locale={locale} />}
             <AccountQualityBadge connection={account} />
           </div>
         </div>
@@ -426,7 +485,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
         </span>
       </div>
 
-      {/* 2. Center Canvas (replaces Pelican SVG slot with model comparison + candidate percentage bars) */}
+      {/* 2. Center Canvas (model comparison + candidate percentage bars) */}
       <div className="flex min-h-[14.5rem] flex-1 flex-col border-y border-border bg-surface-2/60 p-4">
         {!result ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
@@ -528,7 +587,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
                   </details>
                 )}
               </div>
-            ) : (
+            ) : isCodex ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 py-4 text-center">
                 <span className={`material-symbols-outlined text-[28px] ${
                   hasSafetySignal ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"
@@ -540,12 +599,24 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
                 </p>
                 {isProtocolOnly && <p className="text-[11px] text-text-muted">{t.protocolOnlyHint}</p>}
               </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 py-4 text-center">
+                <span className={`material-symbols-outlined text-[28px] ${
+                  mismatch ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400"
+                }`}>
+                  {mismatch ? "warning" : "verified"}
+                </span>
+                <p className="text-xs font-medium text-text-main">
+                  {t.nonCodexObserved}
+                </p>
+                <p className="text-[11px] text-text-muted">{t.nonCodexHint}</p>
+              </div>
             )}
           </div>
         )}
       </div>
 
-      {/* 3. Exposed Metrics Bar + Actions (aligned with Pelican AccountCard) */}
+      {/* 3. Exposed 5-Column Metrics Bar (aligned with Pelican AccountCard) */}
       <div className="p-4">
         <dl className="grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-2" data-routing-metrics>
           <Metric
@@ -577,16 +648,16 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
           </Metric>
         </dl>
 
-        {/* 4. Footer Actions */}
+        {/* 4. Footer Actions (aligned with Pelican AccountCard) */}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="secondary"
             icon="play_arrow"
             disabled={busy}
-            onClick={() => onCheck([account.id])}
+            onClick={() => onCheckAccount(account, result)}
           >
-            {result ? t.recheck : t.runOne}
+            {result ? t.recheck : t.checkOne}
           </Button>
           {result && (
             <Button
@@ -608,7 +679,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
               icon="delete_outline"
               disabled={busy || deleting}
               title={t.deleteResultTitle}
-              aria-label={`${t.deleteResult} ${account.name}`}
+              aria-label={`${t.deleteResult} ${providerName} ${account.name}`}
               onClick={() => onDelete(account)}
             >
               {t.deleteResult}
@@ -626,22 +697,30 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
         {result && detailsOpen && (
           <div data-routing-tech-details className="mt-3 space-y-3 rounded-xl border border-border bg-surface-2/60 p-3">
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3">
-              <FieldRow label={t.headerModel}>{result.headerModel || t.absent}</FieldRow>
+              <FieldRow label={isCodex ? t.headerModelCodex : t.headerModel}>{result.headerModel || t.absent}</FieldRow>
               <FieldRow label={t.sseModel}>{result.sseModels?.length ? result.sseModels.join(", ") : t.absent}</FieldRow>
-              <FieldRow label={t.safetyBuffering}>
-                {hasSafetySignal ? (
-                  <span className="flex flex-col gap-0.5">
-                    <span>{t.sbHeaderEnabled}: {result.safetyBufferingEnabled ?? t.absent}</span>
-                    <span>{t.sbHeaderFaster}: {result.safetyBufferingFasterModel ?? t.absent}</span>
-                    <span>{t.sbSse}: {result.sseSafetyBuffering === null || result.sseSafetyBuffering === undefined ? t.absent : String(result.sseSafetyBuffering)}</span>
-                  </span>
-                ) : (
-                  <span className="text-amber-700 dark:text-amber-300">{t.absent}</span>
-                )}
-              </FieldRow>
-              <FieldRow label={t.turnState}>
-                {result.turnState?.present ? t.turnStateMeta(result.turnState) : t.absent}
-              </FieldRow>
+              {isCodex ? (
+                <>
+                  <FieldRow label={t.safetyBuffering}>
+                    {hasSafetySignal ? (
+                      <span className="flex flex-col gap-0.5">
+                        <span>{t.sbHeaderEnabled}: {result.safetyBufferingEnabled ?? t.absent}</span>
+                        <span>{t.sbHeaderFaster}: {result.safetyBufferingFasterModel ?? t.absent}</span>
+                        <span>{t.sbSse}: {result.sseSafetyBuffering === null || result.sseSafetyBuffering === undefined ? t.absent : String(result.sseSafetyBuffering)}</span>
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 dark:text-amber-300">{t.absent}</span>
+                    )}
+                  </FieldRow>
+                  <FieldRow label={t.turnState}>
+                    {result.turnState?.present ? t.turnStateMeta(result.turnState) : t.absent}
+                  </FieldRow>
+                </>
+              ) : (
+                <FieldRow label={t.protocolNoteLabel} mono={false}>
+                  <span className="text-text-muted">{t.protocolNoteNonCodex}</span>
+                </FieldRow>
+              )}
               <FieldRow label={t.latency}>{formatMs(result.ttfbMs)} / {formatMs(result.elapsedMs)}</FieldRow>
               <FieldRow label={t.genDuration}>
                 {`${formatMs(result.generationMs)} / ${tokPerSec !== null ? `${tokPerSec.toFixed(1)} tok/s` : "—"}`}
@@ -650,10 +729,16 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) 
                 <FieldRow label={t.usage} mono={false}>{t.usageMeta(result.usage)}</FieldRow>
               )}
               <FieldRow label={t.requestId} breakAll>{result.requestId || "—"}</FieldRow>
-              <FieldRow label={t.cfRay}>{result.cfRay ? `${result.cfRay}${result.cfPop ? ` (${result.cfPop})` : ""}` : "—"}</FieldRow>
-              <FieldRow label={t.planLimit}>{result.planType || result.activeLimit ? `${result.planType || "—"} / ${result.activeLimit || "—"}` : "—"}</FieldRow>
+              {(isCodex || result.cfRay) && (
+                <FieldRow label={t.cfRay}>{result.cfRay ? `${result.cfRay}${result.cfPop ? ` (${result.cfPop})` : ""}` : "—"}</FieldRow>
+              )}
+              {isCodex && (
+                <FieldRow label={t.planLimit}>{result.planType || result.activeLimit ? `${result.planType || "—"} / ${result.activeLimit || "—"}` : "—"}</FieldRow>
+              )}
               <FieldRow label={t.httpStatus}>{result.status ?? "—"}</FieldRow>
-              <FieldRow label={t.serviceTier}>{result.serviceTier || "—"}</FieldRow>
+              {(isCodex || result.serviceTier) && (
+                <FieldRow label={t.serviceTier}>{result.serviceTier || "—"}</FieldRow>
+              )}
               <FieldRow label={t.checkedAt} mono={false}>{checkedCompact.full || "—"}</FieldRow>
               {result.sampleErrors?.length > 0 && (
                 <FieldRow label={t.sampleErrors} mono={false}>
@@ -692,18 +777,39 @@ export default function CodexRoutingCheckPanel() {
   const { locale, t } = useLocaleCopy();
   const [data, setData] = useState(null);
   const [probeMode, setProbeMode] = useState("fingerprint");
+  const [selectedProviderId, setSelectedProviderId] = useState("");
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("low");
+  const [effort, setEffort] = useState("");
   const [targetId, setTargetId] = useState("");
   const [parallel, setParallel] = useState(3);
   const [search, setSearch] = useState("");
+  const [providerFilter, setProviderFilter] = useState("");
+  const [modelFilter, setModelFilter] = useState("");
   const [verdictFilter, setVerdictFilter] = useState("all");
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelReadError, setModelReadError] = useState("");
   const [running, setRunning] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [deleteSelection, setDeleteSelection] = useState(null);
   const mounted = useRef(true);
+
+  const applyDefaultSelection = useCallback((payload) => {
+    const provs = payload.providers || [];
+    const defaultProv = provs.find((p) => p.id === (payload.defaultProvider || "codex")) || provs[0] || null;
+    if (!defaultProv) return;
+    setSelectedProviderId((prev) => (prev && provs.some((p) => p.id === prev) ? prev : defaultProv.id));
+    setModel((prev) => {
+      if (prev) return prev;
+      return defaultProv.defaultModel || defaultProv.models?.[0]?.id || payload.defaultModel || "";
+    });
+    setEffort((prev) => {
+      if (prev !== "") return prev;
+      if (defaultProv.id === "codex") return "low";
+      return "";
+    });
+  }, []);
 
   const load = useCallback(async (discoverModels = false) => {
     try {
@@ -711,72 +817,188 @@ export default function CodexRoutingCheckPanel() {
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || "Failed to load routing checks.");
       if (!mounted.current) return;
-      setData(payload);
-      setModel((prev) => prev || payload.defaultModel || payload.models?.[0]?.id || "gpt-6.3-astra");
+      setData((previous) => {
+        // Keep discovered providers when doing quick status/result reloads.
+        const merged = !discoverModels && previous?.providers?.length && payload.providers?.length
+          ? {
+              ...payload,
+              providers: payload.providers.map((prov) => {
+                const prevProv = previous.providers.find((p) => p.id === prov.id);
+                if (prevProv && prevProv.models?.length > (prov.models?.length || 0)) {
+                  return { ...prov, models: prevProv.models, defaultModel: prevProv.defaultModel || prov.defaultModel };
+                }
+                return prov;
+              }),
+            }
+          : payload;
+        return merged;
+      });
+      applyDefaultSelection(payload);
     } catch (cause) {
-      if (mounted.current) setError(cause.message);
+      if (mounted.current) {
+        if (discoverModels) setModelReadError(cause.message);
+        else setError(cause.message);
+      }
+    } finally {
+      if (discoverModels && mounted.current) setModelsLoading(false);
     }
-  }, []);
+  }, [applyDefaultSelection]);
 
   useEffect(() => {
     mounted.current = true;
     load(false);
+    load(true);
     return () => { mounted.current = false; };
   }, [load]);
 
-  const accounts = data?.accounts || [];
-  const modelOptions = useMemo(() => {
-    const list = data?.models || [];
-    if (model && !list.some((m) => m.id === model)) return [{ id: model, name: model, efforts: ["low", "medium", "high"] }, ...list];
-    return list.length ? list : [{ id: "gpt-6.3-astra", name: "gpt-6.3-astra", efforts: ["low", "medium", "high"] }];
-  }, [data, model]);
+  const providers = useMemo(() => {
+    if (data?.providers?.length) return data.providers;
+    if (data?.models?.length) {
+      return [{ id: "codex", name: "OpenAI Codex", models: data.models, defaultModel: data.defaultModel || data.models[0]?.id || "", allowCustomModel: false }];
+    }
+    return [];
+  }, [data]);
 
+  const activeProvider = useMemo(
+    () => providers.find((p) => p.id === selectedProviderId) || providers.find((p) => p.id === "codex") || providers[0] || null,
+    [providers, selectedProviderId]
+  );
+
+  const accounts = data?.accounts || [];
+  const matchingAccounts = useMemo(() => {
+    if (!activeProvider) return accounts;
+    const providerAccounts = accounts.filter((acc) => (acc.provider || "codex") === activeProvider.id);
+    if (activeProvider.id !== "codex") return providerAccounts;
+    const meta = activeProvider.models?.find((m) => m.id === model);
+    if (!meta?.connectionIds?.length) return providerAccounts;
+    const allowed = new Set(meta.connectionIds);
+    return providerAccounts.filter((acc) => allowed.has(acc.id));
+  }, [accounts, activeProvider, model]);
+
+  const modelOptions = activeProvider?.models || [];
   const selectedModelMeta = modelOptions.find((m) => m.id === model);
-  const effortOptions = selectedModelMeta?.efforts?.length ? selectedModelMeta.efforts : ["low", "medium", "high"];
+  const effortOptions = useMemo(() => {
+    if (selectedModelMeta?.efforts?.length) return selectedModelMeta.efforts;
+    if (activeProvider?.id) {
+      const levels = getThinkingLevels(activeProvider.id, model);
+      if (Array.isArray(levels) && levels.length) return levels;
+    }
+    return [];
+  }, [selectedModelMeta, activeProvider, model]);
+
+  const resolveSupportedEfforts = (provObj, modelId) => {
+    if (!provObj) return [];
+    const meta = provObj.models?.find((m) => m.id === modelId);
+    if (meta?.efforts?.length) return meta.efforts;
+    const levels = getThinkingLevels(provObj.id, modelId);
+    return Array.isArray(levels) ? levels : [];
+  };
+
+  const handleProviderChange = (nextId) => {
+    setSelectedProviderId(nextId);
+    setTargetId("");
+    const nextProv = providers.find((p) => p.id === nextId);
+    const nextModel = nextProv?.defaultModel || nextProv?.models?.[0]?.id || "";
+    setModel(nextModel);
+    const nextEfforts = resolveSupportedEfforts(nextProv, nextModel);
+    setEffort(nextId === "codex" && nextEfforts.includes("low") ? "low" : "");
+  };
+
+  const handleModelChange = (nextModel) => {
+    setModel(nextModel);
+    setTargetId("");
+    const nextEfforts = resolveSupportedEfforts(activeProvider, nextModel);
+    setEffort((prev) => {
+      if (prev && nextEfforts.includes(prev)) return prev;
+      return activeProvider?.id === "codex" && nextEfforts.includes("low") ? "low" : "";
+    });
+  };
+
+  const resultProviders = useMemo(() => {
+    const map = new Map();
+    for (const acc of accounts) {
+      const id = acc.provider || "codex";
+      if (!map.has(id)) map.set(id, acc.providerName || id);
+    }
+    return [...map.entries()];
+  }, [accounts]);
+
+  const providerFilteredAccounts = useMemo(
+    () => accounts.filter((acc) => !providerFilter || (acc.provider || "codex") === providerFilter),
+    [accounts, providerFilter]
+  );
+
+  const resultModels = useMemo(() => {
+    const set = new Set();
+    for (const acc of providerFilteredAccounts) {
+      const m = acc.result?.expectedModel || acc.result?.requestedModel;
+      if (m) set.add(m);
+    }
+    if (modelFilter) set.add(modelFilter);
+    return [...set].sort();
+  }, [providerFilteredAccounts, modelFilter]);
 
   const counts = useMemo(() => {
-    const c = { total: accounts.length, checked: 0, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0 };
-    for (const acc of accounts) {
+    const c = { total: providerFilteredAccounts.length, checked: 0, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0, unchecked: 0 };
+    for (const acc of providerFilteredAccounts) {
       const v = acc.result?.verdict;
-      if (!v) continue;
+      if (!v) {
+        c.unchecked++;
+        continue;
+      }
       c.checked++;
       if (v in c) c[v]++;
     }
     return c;
-  }, [accounts]);
+  }, [providerFilteredAccounts]);
 
   const visibleAccounts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return accounts.filter((acc) => {
+    return providerFilteredAccounts.filter((acc) => {
       const v = acc.result?.verdict || "unchecked";
-      if (verdictFilter !== "all" && v !== verdictFilter) return false;
+      if (verdictFilter === "disabled") {
+        if (acc.enabled) return false;
+      } else if (verdictFilter !== "all" && v !== verdictFilter) {
+        return false;
+      }
+      const resModel = acc.result?.expectedModel || acc.result?.requestedModel || "";
+      if (modelFilter && resModel !== modelFilter) return false;
       if (!q) return true;
       const haystack = [
+        acc.providerName,
+        acc.provider,
         acc.name,
         acc.email,
         acc.id,
         acc.qualityLabel,
         acc.result?.actualModel,
         acc.result?.requestedModel,
+        acc.result?.expectedModel,
         acc.result?.fingerprint?.prediction,
         acc.result?.requestId,
         acc.result?.cfRay,
       ].filter(Boolean).join(" ").toLowerCase();
       return haystack.includes(q);
     });
-  }, [accounts, search, verdictFilter]);
+  }, [providerFilteredAccounts, search, verdictFilter, modelFilter]);
 
-  async function runCheck(ids = null) {
+  const deletableVisible = useMemo(
+    () => visibleAccounts.filter((acc) => Boolean(acc.result)),
+    [visibleAccounts]
+  );
+
+  async function runCheck({ providerId, modelId, effortValue, ids, all }) {
     setRunning(true);
     setError("");
     setNotice("");
     try {
       const body = {
-        model: model || "gpt-6.3-astra",
-        effort,
+        provider: providerId || undefined,
+        model: modelId,
+        effort: effortValue || "",
         fingerprint: probeMode === "fingerprint",
         parallel: Math.max(1, Math.min(10, Number(parallel) || 3)),
-        ...(ids ? { ids } : targetId ? { ids: [targetId] } : { all: true }),
+        ...(all ? { all: true } : { ids }),
       };
       const res = await fetch("/api/codex-routing-check", {
         method: "POST",
@@ -792,6 +1014,32 @@ export default function CodexRoutingCheckPanel() {
     } finally {
       setRunning(false);
     }
+  }
+
+  function runToolbarCheck() {
+    if (!activeProvider || !model.trim()) return;
+    runCheck({
+      providerId: activeProvider.id,
+      modelId: model.trim(),
+      effortValue: effort,
+      ids: targetId ? [targetId] : undefined,
+      all: !targetId,
+    });
+  }
+
+  function runAccountCheck(account, result) {
+    const provId = account.provider || "codex";
+    const provCatalog = providers.find((p) => p.id === provId);
+    const chosenModel = result?.requestedModel || result?.expectedModel || (provId === activeProvider?.id ? model : provCatalog?.defaultModel || provCatalog?.models?.[0]?.id || "");
+    if (!chosenModel) return;
+    const chosenEffort = result ? (result.effort || "") : (provId === activeProvider?.id ? effort : (provId === "codex" ? "low" : ""));
+    runCheck({
+      providerId: provId,
+      modelId: chosenModel,
+      effortValue: chosenEffort,
+      ids: [account.id],
+      all: false,
+    });
   }
 
   async function stopCheck() {
@@ -826,19 +1074,21 @@ export default function CodexRoutingCheckPanel() {
     }
   }
 
-  async function clearAll() {
-    setConfirmClear(false);
+  async function deleteFilteredBatch() {
+    if (!deleteSelection?.length || running) return;
+    const ids = deleteSelection.map((acc) => acc.id);
+    setDeleteSelection(null);
     setError("");
     setNotice("");
     try {
       const res = await fetch("/api/codex-routing-check", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true }),
+        body: JSON.stringify({ ids }),
       });
       const payload = await res.json();
-      if (!res.ok) throw new Error(payload.error || "Clear failed.");
-      setNotice(t.clearedNotice(payload.deleted || 0));
+      if (!res.ok) throw new Error(payload.error || "Delete failed.");
+      setNotice(t.deletedBatchNotice(payload.deleted || 0));
       await load(false);
     } catch (cause) {
       setError(cause.message);
@@ -846,143 +1096,261 @@ export default function CodexRoutingCheckPanel() {
   }
 
   const bank = data?.fingerprintBank;
+  const effortMap = EFFORT_LABELS[locale === "en" ? "en" : "zh-CN"];
+  const deleteModelsSummary = [...new Set((deleteSelection || []).map((acc) => acc.result?.expectedModel || acc.result?.requestedModel).filter(Boolean))].join(locale === "en" ? ", " : "、");
+  const validParallel = Number.isInteger(Number(parallel)) && Number(parallel) >= 1 && Number(parallel) <= 10;
 
   return (
-    <div data-i18n-skip data-codex-routing-panel className="flex min-w-0 flex-col gap-4 text-text-main">
-      {/* Slim single-row header */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-xl font-semibold tracking-tight">{t.title}</h1>
+    <div data-i18n-skip data-codex-routing-panel className="flex min-w-0 flex-col gap-5 text-text-main">
+      {/* Header aligned with Pelican Test */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t.title}</h1>
+          <p className="mt-1.5 text-sm text-text-muted">{t.subtitle}</p>
+        </div>
         {bank?.available && (
-          <span title={t.bankTitle(bank)} className="rounded-full border border-border bg-surface px-2.5 py-1 text-xs text-text-muted">
+          <span title={t.bankTitle(bank)} className="rounded-full border border-border bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
             {t.bankBadge(bank)}
           </span>
         )}
       </div>
 
-      {/* Slim single-row control bar */}
-      <section className={`${panel} p-3.5`} aria-label={t.title}>
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.15fr)_minmax(0,0.7fr)_minmax(0,1.15fr)_72px_auto] lg:items-end">
-          <label className="flex min-w-0 flex-col gap-1 text-[11px] text-text-muted">
+      {/* Unified Control Panel (aligned with Pelican Test dimensions) */}
+      <section className={`${panel} p-4 sm:p-5`} aria-label={t.configAria}>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,0.9fr)_minmax(0,0.9fr)]">
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-text-muted">
+            {t.providerLabel}
+            <select
+              aria-label={t.providerLabel}
+              className={control}
+              value={activeProvider?.id || ""}
+              disabled={running || providers.length === 0}
+              onChange={(e) => handleProviderChange(e.target.value)}
+            >
+              {providers.map((prov) => (
+                <option key={prov.id} value={prov.id}>{prov.name}</option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-text-muted">
+            {t.modelLabel}
+            {activeProvider?.allowCustomModel ? (
+              <>
+                <datalist id="routing-check-model-options">
+                  {modelOptions.map((item) => (
+                    <option key={item.id} value={item.id}>{item.name}</option>
+                  ))}
+                </datalist>
+                <input
+                  aria-label={t.modelLabel}
+                  list="routing-check-model-options"
+                  className={control}
+                  value={model}
+                  disabled={running}
+                  placeholder={t.modelPlaceholder}
+                  onChange={(e) => handleModelChange(e.target.value)}
+                />
+              </>
+            ) : (
+              <select
+                aria-label={t.modelLabel}
+                className={control}
+                value={model}
+                disabled={running || modelOptions.length === 0}
+                onChange={(e) => handleModelChange(e.target.value)}
+              >
+                {modelOptions.map((item) => (
+                  <option key={item.id} value={item.id}>{item.id}</option>
+                ))}
+              </select>
+            )}
+          </label>
+
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-text-muted">
+            {t.effortLabel}
+            <select
+              aria-label={t.effortLabel}
+              className={control}
+              value={effort}
+              disabled={running || !effortOptions.length}
+              onChange={(e) => setEffort(e.target.value)}
+            >
+              <option value="">{t.effortDefault}</option>
+              {effortOptions.map((level) => (
+                <option key={level} value={level}>{effortMap[level] || level}{locale === "en" ? "" : ` · ${level}`}</option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex min-w-0 flex-col gap-1 text-xs text-text-muted">
             {t.modeLabel}
-            <select aria-label={t.modeLabel} className={control} value={probeMode} disabled={running} onChange={(e) => setProbeMode(e.target.value)}>
+            <select
+              aria-label={t.modeLabel}
+              className={control}
+              value={probeMode}
+              disabled={running}
+              onChange={(e) => setProbeMode(e.target.value)}
+            >
               <option value="fingerprint">{t.modeFingerprint}</option>
               <option value="protocol">{t.modeProtocol}</option>
             </select>
           </label>
-          <label className="flex min-w-0 flex-col gap-1 text-[11px] text-text-muted">
-            {t.modelLabel}
-            <select aria-label={t.modelLabel} className={control} value={model} disabled={running} onChange={(e) => setModel(e.target.value)}>
-              {modelOptions.map((item) => (
-                <option key={item.id} value={item.id}>{item.id}</option>
-              ))}
-            </select>
-          </label>
-          <label className="flex min-w-0 flex-col gap-1 text-[11px] text-text-muted">
-            {t.effortLabel}
-            <select aria-label={t.effortLabel} className={control} value={effort} disabled={running} onChange={(e) => setEffort(e.target.value)}>
-              {effortOptions.map((level) => (
-                <option key={level} value={level}>{level}</option>
-              ))}
-            </select>
-          </label>
-          <label className="flex min-w-0 flex-col gap-1 text-[11px] text-text-muted">
-            {t.accountLabel}
-            <select aria-label={t.accountLabel} className={control} value={targetId} disabled={running} onChange={(e) => setTargetId(e.target.value)}>
-              <option value="">{t.allAccounts} ({accounts.length})</option>
-              {accounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>{acc.name}</option>
-              ))}
-            </select>
-          </label>
-          <label className="flex min-w-0 flex-col gap-1 text-[11px] text-text-muted">
-            {t.parallelLabel}
-            <input
-              aria-label={t.parallelLabel}
-              type="number"
-              min={1}
-              max={10}
-              step={1}
-              value={parallel}
-              disabled={running}
-              onChange={(e) => setParallel(e.target.value)}
-              className={control}
-            />
-          </label>
-          <div className="col-span-2 flex items-center gap-2 sm:col-span-1 lg:col-span-1">
-            <Button
-              size="md"
-              icon="query_stats"
-              loading={running}
-              disabled={running || accounts.length === 0 || !model}
-              onClick={() => runCheck(null)}
-              className="w-full lg:w-auto"
-            >
-              {targetId ? t.runOne : t.runAll}
-            </Button>
+        </div>
+
+        {modelsLoading && <p role="status" className="mt-2 text-xs text-text-muted">{t.modelsLoading}</p>}
+        {modelReadError && <p role="alert" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{t.modelsError(modelReadError)}</p>}
+        {activeProvider?.warning && <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{activeProvider.name}{locale === "en" ? ": " : "："}{activeProvider.warning}</p>}
+        {activeProvider?.allowCustomModel && !model.trim() && <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">{t.modelRequiredHint}</p>}
+
+        <div className="mt-4 flex flex-wrap items-end justify-between gap-3">
+          <p className="text-sm text-text-muted">
+            {t.selectionSummary(targetId ? 1 : matchingAccounts.length, activeProvider?.name, model)}
+          </p>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex min-w-0 max-w-full flex-col gap-1 text-xs text-text-muted">
+              {t.accountLabel}
+              <select
+                aria-label={t.accountLabel}
+                className={`${control} sm:!w-56`}
+                value={targetId}
+                disabled={running}
+                onChange={(e) => setTargetId(e.target.value)}
+              >
+                <option value="">{t.allAccounts} ({matchingAccounts.length})</option>
+                {matchingAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>{acc.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-text-muted" htmlFor="routing-check-parallel">
+              {t.parallelLabel}
+              <input
+                id="routing-check-parallel"
+                aria-label={t.parallelLabel}
+                type="number"
+                min={1}
+                max={10}
+                step={1}
+                value={parallel}
+                disabled={running}
+                aria-invalid={!validParallel}
+                onChange={(e) => setParallel(e.target.value)}
+                className={`${control} !w-20`}
+              />
+            </label>
             {running && (
-              <Button size="md" variant="danger" icon="stop" onClick={stopCheck}>
+              <Button size="lg" variant="danger" icon="stop" onClick={stopCheck}>
                 {t.stopRun}
               </Button>
             )}
+            <Button
+              size="lg"
+              icon="play_arrow"
+              loading={running}
+              disabled={running || !activeProvider || !model.trim() || matchingAccounts.length === 0 || !validParallel}
+              onClick={runToolbarCheck}
+            >
+              {targetId ? t.runOne : t.runAll}
+            </Button>
           </div>
         </div>
       </section>
 
       {error && (
-        <p role="alert" className="rounded-xl border border-red-500/20 bg-red-500/5 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">{error}</p>
+        <p role="alert" className="rounded-xl border border-red-500/20 bg-red-500/5 px-4 py-3 text-sm text-red-700 dark:text-red-300">{error}</p>
       )}
       {notice && (
-        <p role="status" className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-300">{notice}</p>
+        <p role="status" className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>
       )}
 
-      {/* Compact stats + filter bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="flex flex-wrap gap-x-3.5 gap-y-1 text-xs" aria-live="polite">
+      {/* Summary + Filter Bar (unified with Pelican Test) */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm" aria-live="polite">
           <span className="text-text-muted">{t.summaryTotal} <b className="text-text-main">{counts.total}</b></span>
-          <span className="text-emerald-700 dark:text-emerald-400">{t.summaryMatched} <b>{counts.matched}</b></span>
-          <span className="text-amber-700 dark:text-amber-300">{t.summaryNoSb} <b>{counts.no_safety_buffering}</b></span>
-          <span className="text-red-600 dark:text-red-400">{t.summaryMismatch} <b>{counts.model_mismatch}</b></span>
-          <span className="text-amber-700 dark:text-amber-300">{t.summaryIncomplete} <b>{counts.incomplete}</b></span>
-          <span className="text-red-600 dark:text-red-400">{t.summaryError} <b>{counts.error}</b></span>
+          <span className="text-emerald-700 dark:text-emerald-400">{t.summaryMatched} {counts.matched}</span>
+          <span className="text-amber-700 dark:text-amber-300">{t.summaryNoSb} {counts.no_safety_buffering}</span>
+          <span className="text-red-600 dark:text-red-400">{t.summaryMismatch} {counts.model_mismatch}</span>
+          <span className="text-amber-700 dark:text-amber-300">{t.summaryIncomplete} {counts.incomplete}</span>
+          <span className="text-red-600 dark:text-red-400">{t.summaryError} {counts.error}</span>
+          {counts.unchecked > 0 && <span className="text-text-muted">{t.summaryUnchecked} {counts.unchecked}</span>}
         </p>
 
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <input
-            aria-label={t.searchPlaceholder}
-            className={`${control} sm:!w-64`}
-            placeholder={t.searchPlaceholder}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <select
-            aria-label={t.filterAll}
-            className={`${control} sm:!w-40`}
-            value={verdictFilter}
-            onChange={(e) => setVerdictFilter(e.target.value)}
-          >
-            <option value="all">{t.filterAll}</option>
-            <option value="matched">{t.verdicts.matched}</option>
-            <option value="no_safety_buffering">{t.verdicts.no_safety_buffering}</option>
-            <option value="model_mismatch">{t.verdicts.model_mismatch}</option>
-            <option value="incomplete">{t.verdicts.incomplete}</option>
-            <option value="error">{t.verdicts.error}</option>
-            <option value="unchecked">{t.filterUnchecked}</option>
-          </select>
+        <div className="flex w-full flex-wrap items-end gap-3">
+          <label className="flex w-full min-w-0 flex-col text-xs text-text-muted sm:w-auto">
+            {t.searchLabel}
+            <input
+              aria-label={t.searchPlaceholder}
+              className={`${control} mt-1 sm:!w-56`}
+              placeholder={t.searchPlaceholder}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          <label className="flex w-full min-w-0 flex-col text-xs text-text-muted sm:w-auto">
+            {t.filterProviderLabel}
+            <select
+              aria-label={t.filterProviderLabel}
+              className={`${control} mt-1 sm:!w-48`}
+              value={providerFilter}
+              onChange={(e) => { setProviderFilter(e.target.value); setModelFilter(""); }}
+            >
+              <option value="">{t.filterAllProviders}</option>
+              {resultProviders.map(([id, name]) => (
+                <option key={id} value={id}>{name}</option>
+              ))}
+            </select>
+          </label>
+          <label className="flex w-full min-w-0 flex-col text-xs text-text-muted sm:w-auto">
+            {t.filterModelLabel}
+            <select
+              aria-label={t.filterModelLabel}
+              className={`${control} mt-1 sm:!w-52`}
+              value={modelFilter}
+              onChange={(e) => setModelFilter(e.target.value)}
+            >
+              <option value="">{t.filterAllModels}</option>
+              {resultModels.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          </label>
+          <label className="flex w-full min-w-0 flex-col text-xs text-text-muted sm:w-auto">
+            {t.filterResultLabel}
+            <select
+              aria-label={t.filterResultLabel}
+              className={`${control} mt-1 sm:!w-44`}
+              value={verdictFilter}
+              onChange={(e) => setVerdictFilter(e.target.value)}
+            >
+              <option value="all">{t.filterAll}</option>
+              <option value="matched">{t.verdicts.matched}</option>
+              <option value="no_safety_buffering">{t.verdictNoSbFilter}</option>
+              <option value="model_mismatch">{t.verdicts.model_mismatch}</option>
+              <option value="incomplete">{t.verdicts.incomplete}</option>
+              <option value="error">{t.verdicts.error}</option>
+              <option value="disabled">{t.filterDisabled}</option>
+              <option value="unchecked">{t.filterUnchecked}</option>
+            </select>
+          </label>
           <Button
             size="sm"
             variant="ghost"
-            disabled={running || counts.checked === 0}
-            onClick={() => setConfirmClear(true)}
+            className="ml-auto min-h-11 !font-normal"
+            disabled={running || deletableVisible.length === 0}
+            onClick={() => setDeleteSelection(deletableVisible)}
           >
-            {t.clearAll}
+            {t.deleteFiltered(deletableVisible.length)}
           </Button>
         </div>
       </div>
 
+      <p className="-mt-2 text-xs leading-5 text-text-muted">{t.ruleNote}</p>
+
       {!data ? (
-        <div role="status" className={`${panel} p-8 text-center text-sm text-text-muted`}>{t.loading}</div>
+        <div role="status" className={`${panel} p-12 text-center text-sm text-text-muted`}>{t.loading}</div>
       ) : visibleAccounts.length === 0 ? (
-        <div className={`${panel} p-8 text-center text-sm text-text-muted`}>
+        <div className={`${panel} p-12 text-center text-sm text-text-muted`}>
           {accounts.length === 0 ? t.emptyAccounts : t.emptyFiltered}
         </div>
       ) : (
@@ -995,7 +1363,7 @@ export default function CodexRoutingCheckPanel() {
               deleting={deletingId === account.id}
               t={t}
               locale={locale}
-              onCheck={runCheck}
+              onCheckAccount={runAccountCheck}
               onDelete={deleteOne}
             />
           ))}
@@ -1003,12 +1371,12 @@ export default function CodexRoutingCheckPanel() {
       )}
 
       <ConfirmModal
-        isOpen={confirmClear}
-        onClose={() => setConfirmClear(false)}
-        onConfirm={clearAll}
-        title={t.clearConfirmTitle}
-        message={t.clearConfirmMsg}
-        confirmText={t.clearConfirmBtn}
+        isOpen={!!deleteSelection}
+        onClose={() => { if (!running) setDeleteSelection(null); }}
+        onConfirm={deleteFilteredBatch}
+        title={t.deleteFilteredTitle}
+        message={t.deleteFilteredMsg(deleteSelection?.length || 0, deleteModelsSummary)}
+        confirmText={t.deleteFilteredConfirm(deleteSelection?.length || 0)}
         cancelText={t.cancel}
       />
     </div>

@@ -206,11 +206,11 @@
     "baseUrl": "https://chatgpt.com/backend-api/codex/responses",
     "format": "openai-responses",
     "forceStream": true,
-    "cliVersion": "0.177.1",
+    "cliVersion": "0.180.0",
     "headers": {
       "originator": "codex_cli_rs",
-      "User-Agent": "codex_cli_rs/0.177.1",
-      "version": "0.177.1"
+      "User-Agent": "codex_cli_rs/0.180.0",
+      "version": "0.180.0"
     },
     "usage": {
       "url": "https://chatgpt.com/backend-api/wham/usage",

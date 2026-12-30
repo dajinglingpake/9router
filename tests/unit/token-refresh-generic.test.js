@@ -8,8 +8,9 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+const proxyFetchSpy = vi.fn((url, options, proxyOptions) => global.fetch(url, options, proxyOptions));
 vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
-  proxyAwareFetch: (url, options) => global.fetch(url, options),
+  proxyAwareFetch: (...args) => proxyFetchSpy(...args),
 }));
 
 const originalFetch = global.fetch;
@@ -139,5 +140,20 @@ describe("Cline refresh", () => {
     expect(out.accessToken).toBe("cline-acc");
     expect(out.refreshToken).toBe("cline-rot");
     expect(out.expiresIn).toBeGreaterThan(0);
+  });
+
+  it("forwards proxyOptions (strictProxy, proxyPoolId, signal) for non-Codex refresh", async () => {
+    mockFetchOnce({ access_token: "cl-proxied", expires_in: 3600 });
+    const controller = new AbortController();
+    const proxyOptions = { proxyPoolId: "pool-strict-1", strictProxy: true, signal: controller.signal };
+    const { refreshTokenByProvider } = await import("open-sse/services/tokenRefresh.js");
+
+    const out = await refreshTokenByProvider("claude", { refreshToken: "cl-ref-proxy" }, console, proxyOptions);
+    expect(out.accessToken).toBe("cl-proxied");
+    expect(proxyFetchSpy).toHaveBeenCalledTimes(1);
+    const [, init, passedProxy] = proxyFetchSpy.mock.calls[0];
+    expect(passedProxy).toBe(proxyOptions);
+    expect(init.redirect).toBe("error");
+    expect(init.signal).toBe(controller.signal);
   });
 });

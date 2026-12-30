@@ -1,6 +1,7 @@
 import open from "open";
 import { OAuthService } from "./oauth.js";
 import crypto from "crypto";
+import { proxyAwareFetch } from "../../../../open-sse/utils/proxyFetch.js";
 import { XAI_CONFIG, XAI_PKCE_VERIFIER_BYTES } from "../constants/xai.js";
 import { startLocalServer } from "../utils/server.js";
 import { generateCodeVerifier, generateCodeChallenge, generateState } from "../utils/pkce.js";
@@ -49,13 +50,17 @@ export function validateOAuthEndpoint(rawUrl, field) {
 /**
  * Discover authorization + token endpoints. Cached process-wide.
  */
-export async function discoverEndpoints() {
+export async function discoverEndpoints(proxyOptions = null) {
   if (cachedDiscovery) return cachedDiscovery;
 
   try {
-    const res = await fetch(XAI_CONFIG.discoveryUrl, {
+    const reqInit = {
       headers: { Accept: "application/json" },
-    });
+      ...(proxyOptions?.signal ? { signal: proxyOptions.signal } : {}),
+    };
+    const res = proxyOptions
+      ? await proxyAwareFetch(XAI_CONFIG.discoveryUrl, { ...reqInit, redirect: "error" }, proxyOptions)
+      : await fetch(XAI_CONFIG.discoveryUrl, reqInit);
     if (res.ok) {
       const data = await res.json();
       cachedDiscovery = {
@@ -152,9 +157,9 @@ export class XaiService extends OAuthService {
   /**
    * Refresh an access token using a refresh_token.
    */
-  async refreshAccessToken(refreshToken) {
-    const { tokenUrl } = await discoverEndpoints();
-    const res = await fetch(tokenUrl, {
+  async refreshAccessToken(refreshToken, proxyOptions = null) {
+    const { tokenUrl } = await discoverEndpoints(proxyOptions);
+    const reqInit = {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -165,7 +170,11 @@ export class XaiService extends OAuthService {
         client_id: XAI_CONFIG.clientId,
         refresh_token: refreshToken,
       }),
-    });
+      ...(proxyOptions?.signal ? { signal: proxyOptions.signal } : {}),
+    };
+    const res = proxyOptions
+      ? await proxyAwareFetch(tokenUrl, { ...reqInit, redirect: "error" }, proxyOptions)
+      : await fetch(tokenUrl, reqInit);
     if (!res.ok) {
       const err = await res.text();
       throw new Error(`xAI token refresh failed: ${err}`);

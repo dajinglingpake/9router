@@ -5,20 +5,34 @@ const ALLOWLIST_EXACT_HEADERS = new Set([
   "openai-version",
   "openai-organization",
   "openai-project",
+  "x-model",
+  "x-upstream-model",
   "x-oai-request-id",
   "x-request-id",
   "request-id",
   "x-openai-request-id",
   "x-openai-proxy-wasm",
   "x-models-etag",
+  "anthropic-organization-id",
+  "anthropic-version",
+  "anthropic-request-id",
+  "x-anthropic-request-id",
+  "x-goog-api-client",
+  "x-amzn-requestid",
+  "x-amz-cf-id",
+  "x-amz-cf-pop",
+  "x-served-by",
+  "x-cache",
+  "x-envoy-upstream-service-time",
   "cf-ray",
   "cf-cache-status",
   "server",
+  "via",
   "date",
   "content-type",
   "retry-after",
 ]);
-const ALLOWLIST_PREFIXES = ["x-codex-", "x-ratelimit-"];
+const ALLOWLIST_PREFIXES = ["x-codex-", "x-ratelimit-", "anthropic-ratelimit-", "x-groq-", "x-deepseek-"];
 const EFFORT_SUFFIX_RE = /-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/;
 
 function decodeBase64Length(value) {
@@ -109,10 +123,13 @@ export function extractCodexRoutingHeaders(headers) {
     sortedRawHeaders["x-request-id"] ||
     sortedRawHeaders["request-id"] ||
     sortedRawHeaders["x-openai-request-id"] ||
+    sortedRawHeaders["anthropic-request-id"] ||
+    sortedRawHeaders["x-anthropic-request-id"] ||
+    sortedRawHeaders["x-amzn-requestid"] ||
     null;
 
   return {
-    headerModel: sortedRawHeaders["openai-model"] || null,
+    headerModel: sortedRawHeaders["openai-model"] || sortedRawHeaders["x-upstream-model"] || sortedRawHeaders["x-model"] || null,
     requestId,
     cfRay,
     cfPop,
@@ -137,6 +154,17 @@ export function normalizeCodexModelId(model) {
     .replace(EFFORT_SUFFIX_RE, "");
 }
 
+export function normalizeRoutingModelId(provider, model) {
+  if (typeof model !== "string") return "";
+  if (!provider || provider === "codex") return normalizeCodexModelId(model);
+  const trimmed = model.trim();
+  const escaped = String(provider).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return trimmed
+    .replace(new RegExp(`^${escaped}/`, "i"), "")
+    .replace(/\([^()]+\)\s*$/, "")
+    .replace(/\[1m\]$/i, "");
+}
+
 export function hasSafetyBufferingSignal(routing) {
   if (!routing || typeof routing !== "object") return false;
   return (
@@ -154,6 +182,7 @@ export function isCodexModelMismatch(requestedModel, actualModel) {
 }
 
 export function evaluateCodexRoutingCheck({
+  provider = "codex",
   requestedModel,
   expectedModel,
   status,
@@ -165,13 +194,14 @@ export function evaluateCodexRoutingCheck({
   fingerprint = null,
   error = null,
 } = {}) {
-  const expected = normalizeCodexModelId(expectedModel || requestedModel);
+  const isCodex = !provider || provider === "codex";
+  const expected = normalizeRoutingModelId(provider, expectedModel || requestedModel);
   const observedSseModels = [...new Set((Array.isArray(sseModels) ? sseModels : []).filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim()))];
   const observedHeaderModel = typeof headerModel === "string" && headerModel.trim() ? headerModel.trim() : null;
   const allObserved = [...new Set([...(observedHeaderModel ? [observedHeaderModel] : []), ...observedSseModels])];
   const fpPrediction =
     fingerprint && ["scored", "partial"].includes(fingerprint.decision) && typeof fingerprint.prediction === "string" && fingerprint.prediction.trim()
-      ? normalizeCodexModelId(fingerprint.prediction)
+      ? normalizeRoutingModelId(provider, fingerprint.prediction)
       : null;
   const fpMismatch = Boolean(fpPrediction && expected && fpPrediction !== expected);
   const reasons = [];
@@ -199,20 +229,24 @@ export function evaluateCodexRoutingCheck({
     (safetyBufferingFasterModel !== null && safetyBufferingFasterModel !== undefined && safetyBufferingFasterModel !== "");
   const hasSafetySse = sseSafetyBuffering !== undefined && sseSafetyBuffering !== null;
 
-  if (!hasSafetyHeader && !hasSafetySse) {
+  if (isCodex && !hasSafetyHeader && !hasSafetySse) {
     reasons.push("safety_buffering_absent");
     return { verdict: "no_safety_buffering", reasons };
   }
 
   reasons.push("model_matched");
   if (fpPrediction && fpPrediction === expected) reasons.push("fingerprint_model_matched");
-  if (hasSafetyHeader) reasons.push("safety_buffering_header_present");
-  if (hasSafetySse) reasons.push("safety_buffering_sse_present");
+  if (isCodex) {
+    if (hasSafetyHeader) reasons.push("safety_buffering_header_present");
+    if (hasSafetySse) reasons.push("safety_buffering_sse_present");
+  } else {
+    reasons.push("non_codex_protocol");
+  }
   return { verdict: "matched", reasons };
 }
 
-export function resolveActualCodexModel({ requestedModel, headerModel = null, sseModel = null } = {}) {
-  const req = normalizeCodexModelId(requestedModel);
+export function resolveActualCodexModel({ provider = "codex", requestedModel, headerModel = null, sseModel = null } = {}) {
+  const req = normalizeRoutingModelId(provider, requestedModel);
   const cleanHeader = typeof headerModel === "string" && headerModel.trim() ? headerModel.trim() : null;
   const cleanSse = typeof sseModel === "string" && sseModel.trim() ? sseModel.trim() : null;
   const headerMismatch = Boolean(cleanHeader && req && cleanHeader !== req);
@@ -311,6 +345,41 @@ export function parseCodexSseRoutingSnapshot(payload) {
     serviceTier: typeof serviceTier === "string" && serviceTier.trim() ? serviceTier.trim() : null,
     reasoning,
   };
+}
+
+export function parseSseRoutingSnapshot(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const codexSnap = parseCodexSseRoutingSnapshot(payload);
+  if (codexSnap) return codexSnap;
+  const model =
+    (typeof payload.message?.model === "string" && payload.message.model) ||
+    (typeof payload.modelVersion === "string" && payload.modelVersion) ||
+    (typeof payload.response?.modelVersion === "string" && payload.response.modelVersion) ||
+    ((Array.isArray(payload.choices) || String(payload.object || "").startsWith("chat.completion")) && typeof payload.model === "string"
+      ? payload.model
+      : null);
+  const serviceTier = typeof payload.service_tier === "string" ? payload.service_tier : null;
+  if (!model && !serviceTier) return null;
+  return {
+    model: model && model.trim() ? model.trim() : null,
+    serviceTier: serviceTier && serviceTier.trim() ? serviceTier.trim() : null,
+    reasoning: null,
+  };
+}
+
+export function normalizeProbeUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const input_tokens = num(raw.input_tokens ?? raw.prompt_tokens ?? raw.promptTokenCount);
+  const output_tokens = num(raw.output_tokens ?? raw.completion_tokens ?? raw.candidatesTokenCount);
+  const reasoning_tokens = num(
+    raw.output_tokens_details?.reasoning_tokens ??
+    raw.completion_tokens_details?.reasoning_tokens ??
+    raw.thoughtsTokenCount ??
+    raw.reasoning_tokens
+  );
+  if (input_tokens === 0 && output_tokens === 0 && reasoning_tokens === 0) return null;
+  return { input_tokens, output_tokens, reasoning_tokens };
 }
 
 const MIN_GENERATION_WINDOW_MS = 100;
