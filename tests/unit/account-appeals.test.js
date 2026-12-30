@@ -19,7 +19,7 @@ beforeEach(async () => {
   vi.resetModules(); vi.resetAllMocks();
   delete globalThis.__nineRouterAccountAppeals;
   connection = { id: "account-one", provider: "codex", email: "one@example.com", isActive: false, accessToken: "private-access", refreshToken: "private-refresh" };
-  browser = { close: vi.fn().mockResolvedValue(), navigate: vi.fn().mockResolvedValue(), screenshot: vi.fn().mockResolvedValue("frame"), authenticate: vi.fn().mockResolvedValue({ ready: true }), evaluate: vi.fn().mockResolvedValue(true), send: vi.fn().mockResolvedValue() };
+  browser = { close: vi.fn().mockResolvedValue(), navigate: vi.fn().mockResolvedValue(), screenshot: vi.fn().mockResolvedValue("frame"), authenticate: vi.fn().mockResolvedValue({ ready: true }), evaluate: vi.fn().mockResolvedValue(true), send: vi.fn().mockResolvedValue(), domAction: vi.fn().mockResolvedValue({ ok: true, stage: "sent" }) };
   mocks.connection.mockResolvedValue(connection);
   mocks.settings.mockResolvedValue({});
   mocks.refresh.mockResolvedValue({ connection });
@@ -216,6 +216,24 @@ describe("isolated account appeals", () => {
     const frame = await api.appealFrame(id, owner, false);
     expect(frame.image).toBeUndefined();
     expect(browser.screenshot).not.toHaveBeenCalled();
+  });
+
+  it("authenticates batch heartbeats even when frame capture is disabled", async () => {
+    const { id } = await start();
+    await api.appealFrame(id, owner, false);
+    await vi.waitFor(() => expect(saved(id).status).toBe("ready"));
+    expect(browser.authenticate).toHaveBeenCalledTimes(1);
+    expect(browser.screenshot).not.toHaveBeenCalled();
+  });
+
+  it("executes DOM send and forwards an edited draft to smart appeal", async () => {
+    const { id } = await start();
+    await api.appealFrame(id, owner, false);
+    await vi.waitFor(() => expect(saved(id).status).toBe("ready"));
+    await api.appealAction(id, owner, { type: "fill_send", text: "Normal message" });
+    expect(browser.domAction).toHaveBeenCalledWith(expect.objectContaining({ type: "fill_send", text: "Normal message" }));
+    await api.appealAction(id, owner, { type: "auto_appeal", draft: "Edited normal message" });
+    expect(browser.domAction).toHaveBeenLastCalledWith(expect.objectContaining({ type: "auto", draft: "Edited normal message" }));
   });
 
   it("closes and removes credentials when a session ends", async () => {

@@ -5,6 +5,8 @@ import { createPortal } from "react-dom";
 import Button from "./Button";
 import Modal from "./Modal";
 import { APPEAL_RESULTS, APPEAL_NOTE_LIMIT, appealResultLabel } from "@/shared/utils/accountAppeals";
+import { getPreferredLocale } from "@/i18n/preference";
+import { onLocaleChange } from "@/i18n/runtime";
 
 const date = value => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 const endpoint = (connectionId, extra = {}) => `/api/account-appeals/history?${new URLSearchParams({ connectionId, ...extra })}`;
@@ -109,10 +111,13 @@ function HistoryDialog({ connectionId, accountName, onClose, onUpdated }) {
 
 export default function AccountAppealHistory({ connectionId, accountName, summary, onUpdated }) {
   const [open, setOpen] = useState(false);
+  const [locale, setLocale] = useState("zh-CN");
+  const isEn = locale === "en";
+  useEffect(() => { setLocale(getPreferredLocale()); return onLocaleChange(() => setLocale(getPreferredLocale())); }, []);
   const latest = summary?.latest;
   return <div className="mt-2 min-w-0">
-    <button type="button" onClick={() => setOpen(true)} className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-primary hover:bg-primary/5" aria-label={`查看申诉历史：${accountName || connectionId}`}>
-      <span aria-hidden="true" className="material-symbols-outlined text-[16px]">history</span>申诉记录{summary?.count ? ` · ${summary.count}` : ""}
+    <button type="button" onClick={() => setOpen(true)} className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-primary hover:bg-primary/5" aria-label={`${isEn ? "View appeal history" : "查看申诉历史"}: ${accountName || connectionId}`}>
+      <span aria-hidden="true" className="material-symbols-outlined text-[16px]">history</span>{isEn ? "Appeal history" : "申诉记录"}{summary?.count ? ` · ${summary.count}` : ""}
       {latest && <span className="font-normal">· {appealResultLabel(latest)}</span>}
     </button>
     {latest && <p className="line-clamp-2 break-words px-2 text-xs leading-5 text-text-muted" title={latest.note || latest.lastReply || ""}>{latest.note || latest.lastReply || `最近申诉：${date(latest.createdAt)}`}</p>}

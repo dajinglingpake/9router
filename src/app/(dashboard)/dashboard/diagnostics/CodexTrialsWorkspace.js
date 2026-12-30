@@ -6,6 +6,7 @@ import CodexTrialsPanel from "./CodexTrialsPanel";
 import CodexRoutingCheckPanel from "./CodexRoutingCheckPanel";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
+import AppealBatchPanel from "./AppealBatchPanel";
 
 export default function CodexTrialsWorkspace({ initialMode = "pelican" }) {
   const [mode, setMode] = useState(initialMode === "routing" ? "routing" : "pelican");
@@ -40,6 +41,7 @@ export default function CodexTrialsWorkspace({ initialMode = "pelican" }) {
           ]}
         />
       </div>
+      <AppealBatchPanel locale={locale} />
       {mode === "routing" ? <CodexRoutingCheckPanel /> : <CodexTrialsPanel />}
     </div>
   );

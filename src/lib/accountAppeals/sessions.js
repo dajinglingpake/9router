@@ -5,11 +5,13 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { ensureOutboundProxyInitialized } from "@/lib/network/initOutboundProxy";
 import { launchAppealBrowser, VIEWPORT } from "./browser.mjs";
 import { saveAppealMessages } from "./history";
+import { CLEAN_FOLLOWUP, MAX_APPEAL_BROWSERS, hasForbiddenAppealTerm } from "./policy";
 
 export const IDLE_MS = 15 * 60_000;
 export const DISCONNECTED_MS = 60_000;
-const MAX_BROWSERS = 2;
-const state = globalThis.__nineRouterAccountAppeals ||= { sessions: new Map(), timer: null };
+const MAX_BROWSERS = MAX_APPEAL_BROWSERS;
+export const DEFAULT_APPEAL_DRAFT = `I've been using GPT for a long time, and only recently started noticing what feels like a real drop in quality or intelligence.I've always trusted you guys to provide the level of service and quality users should be able to expect. I also genuinely believe that better collaboration between people and AI can help us do better work and, in some small way, make the world a better place.So, if there's any chance you can press the "back to normal effort/model" button on your side, I'd be incredibly grateful.`;
+const state = globalThis.__nineRouterAccountAppeals ||= { sessions: new Map(), timer: null, slotWaiters: new Set(), slotReservations: 0 };
 export const appealError = (message, status = 400) => Object.assign(new Error(message), { status, public: true });
 export const ownerFor = token => createHash("sha256").update(token).digest("hex");
 export const shouldExpire = (session, now) => now - session.lastSeen > DISCONNECTED_MS || now - session.lastInput > IDLE_MS;
@@ -34,7 +36,9 @@ async function flushHistory(session) {
 }
 
 function recordMessage(session, message) {
-  session.historyPending.set(`${message.threadId}:${message.id}`, message);
+  const key = `${message.threadId}:${message.id}`;
+  if (!session.historySeen.has(key)) { session.historySeen.add(key); session.historyCount = (session.historyCount || 0) + 1; }
+  session.historyPending.set(key, message);
   if (!session.historyTimer && !session.historyWriting) {
     session.historyTimer = setTimeout(() => { session.historyTimer = null; flushHistory(session); }, 500);
     session.historyTimer.unref();
@@ -44,7 +48,7 @@ function recordMessage(session, message) {
 async function close(session, message = "申诉窗口已关闭。") {
   if (session.closing) return session.closing;
   session.status = "closed"; session.message = message; session.user = null;
-  session.closing = (async () => { await session.starting; await session.browser?.close(); session.browser = null; await flushHistory(session); })();
+  session.closing = (async () => { await session.starting; await session.browser?.close(); session.browser = null; await flushHistory(session); for (const wake of state.slotWaiters) wake(); })();
   return session.closing;
 }
 
@@ -101,7 +105,23 @@ async function prepare(session, connection) {
   }
 }
 
-export async function startAppeal(connectionId, owner, requestId) {
+async function waitForSlot(signal) {
+  if (signal?.aborted) throw appealError("批量申诉任务已停止。", 409);
+  const deadline = Date.now() + 5 * 60_000;
+  while ([...state.sessions.values()].filter(s => !["closed", "error"].includes(s.status)).length + state.slotReservations >= MAX_BROWSERS) {
+    if (signal?.aborted) throw appealError("批量申诉任务已停止。", 409);
+    if (Date.now() >= deadline) throw appealError("申诉浏览器排队超时，请稍后重试。", 409);
+    await new Promise((resolve, reject) => {
+      const wake = () => { state.slotWaiters.delete(wake); clearTimeout(timer); resolve(); };
+      const timer = setTimeout(wake, 1000);
+      state.slotWaiters.add(wake);
+      signal?.addEventListener("abort", () => { state.slotWaiters.delete(wake); clearTimeout(timer); reject(appealError("批量申诉任务已停止。", 409)); }, { once: true });
+    });
+  }
+  state.slotReservations++;
+}
+
+export async function startAppeal(connectionId, owner, requestId, options = {}) {
   initialize();
   if (typeof connectionId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(connectionId)) throw appealError("账号 ID 无效。");
   const connection = await getProviderConnectionById(connectionId);
@@ -110,8 +130,12 @@ export async function startAppeal(connectionId, owner, requestId) {
   const existing = [...state.sessions.values()].find(s => s.owner === owner && s.requestId === requestId && s.connectionId === connectionId);
   if (existing) return { id: existing.id, account: existing.account };
   // Reserve a slot before asynchronous startup, including disabled accounts.
-  if ([...state.sessions.values()].filter(s => !["closed", "error"].includes(s.status)).length >= MAX_BROWSERS) throw appealError("已有两个申诉窗口，请先关闭其中一个再打开。", 409);
-  const session = { id: randomUUID(), requestId, owner, account: connection.email || connection.name, connectionId, status: "starting", message: "正在验证账号并启动独立浏览器…", lastSeen: Date.now(), lastInput: Date.now(), browser: null, user: null, authenticating: false, capturing: null, historyPending: new Map() };
+  if ([...state.sessions.values()].filter(s => !["closed", "error"].includes(s.status)).length + state.slotReservations >= MAX_BROWSERS) {
+    if (!options.waitForSlot) throw appealError("已有两个申诉窗口，请先关闭其中一个再打开。", 409);
+    await waitForSlot(options.signal);
+  }
+  if (state.slotReservations) state.slotReservations--;
+  const session = { id: randomUUID(), requestId, owner, account: connection.email || connection.name, connectionId, status: "starting", message: "正在验证账号并启动独立浏览器…", lastSeen: Date.now(), lastInput: Date.now(), browser: null, user: null, authenticating: false, capturing: null, historyPending: new Map(), historySeen: new Set(), historyCount: 0 };
   state.sessions.set(session.id, session);
   session.starting = prepare(session, connection);
   return { id: session.id, account: session.account };
@@ -141,8 +165,9 @@ async function authenticate(session) {
 export async function appealFrame(id, owner, capture = true) {
   const session = lookup(id, owner);
   const result = () => ({ id, account: session.account, status: session.status, message: session.message, historySavedAt: session.historySavedAt || null, historyError: session.historyError || session.historyCaptureError || null, ...VIEWPORT });
-  if (!session.browser || ["closed", "error"].includes(session.status) || !capture) return result();
+  if (!session.browser || ["closed", "error"].includes(session.status)) return result();
   authenticate(session);
+  if (!capture) return result();
   // One capture at a time even if the client reconnects or retries a slow frame.
   session.capturing ||= session.browser.screenshot().finally(() => { session.capturing = null; });
   try { return { ...result(), image: await session.capturing }; }
@@ -152,6 +177,9 @@ export async function appealFrame(id, owner, capture = true) {
 export function validateAppealAction(action) {
   if (!action || typeof action !== "object") throw appealError("操作无效。");
   if (action.type === "close") return;
+  if (["fill_send", "dom_fill_send"].includes(action.type) && typeof action.text === "string" && action.text.trim() && action.text.length <= 20000) return;
+  if (["escalate", "dom_escalate"].includes(action.type)) return;
+  if (["auto", "auto_appeal", "dom_auto"].includes(action.type)) return;
   if (action.type === "text" && typeof action.text === "string" && action.text.trim() && action.text.length <= 20000) return;
   const point = Number.isFinite(action.x) && Number.isFinite(action.y) && action.x >= 0 && action.y >= 0 && action.x < VIEWPORT.width && action.y < VIEWPORT.height;
   if (action.type === "click" && point) return;
@@ -167,6 +195,32 @@ export async function appealAction(id, owner, action) {
   if (!session.browser || ["closed", "error"].includes(session.status)) throw appealError("申诉浏览器尚未就绪。", 409);
   session.lastInput = Date.now();
   const browser = session.browser;
+  if (["fill_send", "dom_fill_send", "escalate", "dom_escalate", "auto", "auto_appeal", "dom_auto"].includes(action.type)) {
+    if (session.status !== "ready") throw appealError("请等待所选账号登录完成。", 409);
+    session.lastInput = Date.now();
+    const type = ["fill_send", "dom_fill_send"].includes(action.type) ? "fill_send"
+      : ["escalate", "dom_escalate"].includes(action.type) ? "escalate" : "auto";
+    const draft = typeof action.draft === "string" && action.draft.trim() ? action.draft : DEFAULT_APPEAL_DRAFT;
+    if (hasForbiddenAppealTerm(type === "fill_send" ? action.text : draft) || hasForbiddenAppealTerm(CLEAN_FOLLOWUP)) throw appealError("申诉文案包含不允许的敏感词，已停止发送。", 400);
+    const input = type === "fill_send" ? { type, text: action.text } : type === "escalate" ? { type } : {
+      type, draft, followup: CLEAN_FOLLOWUP, replyTimeoutMs: 90_000,
+    };
+    if (typeof browser.domAction !== "function") throw appealError("当前申诉浏览器不支持 DOM 自动操作。", 409);
+    let result;
+    const heartbeat = setInterval(() => { session.lastSeen = Date.now(); session.lastInput = Date.now(); }, 10_000);
+    heartbeat.unref?.();
+    try { result = await browser.domAction(input); }
+    catch (error) { throw appealError(error.message || "客服页面操作失败，请人工处理。", 502); }
+    finally { clearInterval(heartbeat); }
+    if (!result?.ok) {
+      if (result?.code === "manual_intervention" || (type === "auto" && ["timeout", "not_found"].includes(result?.code))) {
+        await close(session, result.reason || "客服页面操作失败，请人工处理。");
+      } else session.message = result?.reason;
+      throw appealError(result?.reason || "客服页面操作失败，请人工处理。", result?.code === "timeout" ? 504 : 409);
+    }
+    session.message = type === "auto" ? "自动申诉/跟进已完成，正在同步客服对话。" : type === "escalate" ? "已点击转人工，正在同步客服对话。" : "申诉文案已发送，正在同步客服对话。";
+    return { ok: true, stage: result.stage || type };
+  }
   if (action.type === "text") {
     if (session.status !== "ready") throw appealError("请等待所选账号登录完成。", 409);
     const focused = await browser.evaluate(`(async()=>{const c=document.querySelector('openai-chatkit');if(!c?.focusComposer)return false;await c.focusComposer();return true;})()`);

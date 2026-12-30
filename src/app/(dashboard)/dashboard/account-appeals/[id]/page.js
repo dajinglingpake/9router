@@ -5,6 +5,8 @@ import { useParams } from "next/navigation";
 import Button from "@/shared/components/Button";
 import AccountActions from "./AccountActions";
 import AccountAppealHistory from "@/shared/components/AccountAppealHistory";
+import { getPreferredLocale } from "@/i18n/preference";
+import { onLocaleChange } from "@/i18n/runtime";
 
 const DEFAULT_APPEAL_DRAFT = `I've been using GPT for a long time, and only recently started noticing what feels like a real drop in quality or intelligence.I've always trusted you guys to provide the level of service and quality users should be able to expect. I also genuinely believe that better collaboration between people and AI can help us do better work and, in some small way, make the world a better place.So, if there's any chance you can press the "back to normal effort/model" button on your side, I'd be incredibly grateful.`;
 
@@ -28,10 +30,17 @@ function AppealWorkspace({ connectionId }) {
   const [draft, setDraft] = useState(DEFAULT_APPEAL_DRAFT);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [locale, setLocale] = useState("zh-CN");
   const [attempt, setAttempt] = useState(0);
   const sessionRef = useRef(null), startupRef = useRef(null), mounted = useRef(false), viewer = useRef(null);
   const ended = ["closed", "error"].includes(frame?.status);
   const hasFrame = !!frame?.image && !ended;
+  const isEn = locale === "en";
+
+  useEffect(() => {
+    setLocale(getPreferredLocale());
+    return onLocaleChange(() => setLocale(getPreferredLocale()));
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -96,7 +105,25 @@ function AppealWorkspace({ connectionId }) {
 
   async function fill() {
     setBusy(true); setNotice("");
-    try { await act({ type: "text", text: draft }); setNotice("已填入客服输入框，请在窗口内核对并点击发送。"); }
+    try { await act({ type: "text", text: draft }); setNotice(isEn ? "Filled the support composer. Review it and click send in the browser." : "已填入客服输入框，请在窗口内核对并点击发送。"); }
+    catch { /* The action displays its own error. */ }
+    finally { setBusy(false); }
+  }
+  async function fillAndSend() {
+    setBusy(true); setNotice("");
+    try { await act({ type: "fill_send", text: draft }); setNotice(isEn ? "Message sent. Waiting for the support reply and syncing the conversation." : "申诉文案已发送，正在等待客服回复并同步对话。"); }
+    catch { /* The action displays its own error. */ }
+    finally { setBusy(false); }
+  }
+  async function escalate() {
+    setBusy(true); setNotice("");
+    try { await act({ type: "escalate" }); setNotice(isEn ? "Escalation clicked. Syncing the support conversation." : "已点击转人工，正在同步客服对话。"); }
+    catch { /* The action displays its own error. */ }
+    finally { setBusy(false); }
+  }
+  async function automaticAppeal() {
+    setBusy(true); setNotice("");
+    try { await act({ type: "auto_appeal" }); setNotice(isEn ? "Smart appeal / follow-up completed. Syncing the support conversation." : "自动申诉/跟进已完成，正在同步客服对话。"); }
     catch { /* The action displays its own error. */ }
     finally { setBusy(false); }
   }
@@ -111,17 +138,17 @@ function AppealWorkspace({ connectionId }) {
   }
   return <main className="mx-auto max-w-[1440px] space-y-4 p-4 md:p-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <div><h1 className="text-xl font-semibold">账号申诉</h1><p className="mt-1 break-all text-sm text-text-muted">{session?.account || "正在读取账号…"}</p></div>
-      {ended || error && !frame ? <Button variant="secondary" onClick={retry} icon="refresh">重新打开</Button>
-        : <Button variant="secondary" onClick={stop} disabled={!session} loading={busy} icon="close">结束申诉</Button>}
+      <div><h1 className="text-xl font-semibold">{isEn ? "Account appeal" : "账号申诉"}</h1><p className="mt-1 break-all text-sm text-text-muted">{session?.account || (isEn ? "Loading account…" : "正在读取账号…")}</p></div>
+      {ended || error && !frame ? <Button variant="secondary" onClick={retry} icon="refresh">{isEn ? "Reopen" : "重新打开"}</Button>
+        : <Button variant="secondary" onClick={stop} disabled={!session} loading={busy} icon="close">{isEn ? "End appeal" : "结束申诉"}</Button>}
     </div>
     <AccountActions connectionId={connectionId} />
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <AccountAppealHistory connectionId={connectionId} accountName={session?.account} />
-      <p role="status" className={`text-xs ${frame?.historyError ? "text-red-600" : "text-text-muted"}`}>{frame?.historyError || (frame?.historySavedAt ? `客服对话已自动保存 · ${new Date(frame.historySavedAt).toLocaleTimeString("zh-CN", { hour12: false })}` : "自动保存客服对话，未发送的草稿不会记录。")}</p>
+      <p role="status" className={`text-xs ${frame?.historyError ? "text-red-600" : "text-text-muted"}`}>{frame?.historyError || (frame?.historySavedAt ? `${isEn ? "Support conversation saved" : "客服对话已自动保存"} · ${new Date(frame.historySavedAt).toLocaleTimeString("zh-CN", { hour12: false })}` : (isEn ? "Support conversation is saved automatically. Unsent drafts are not recorded." : "自动保存客服对话，未发送的草稿不会记录。"))}</p>
     </div>
-    <p className="text-sm text-text-muted">独立浏览器会话，与日常浏览器登录互不影响。关闭此页面后释放资源，15 分钟无操作也会自动关闭。</p>
-    <p role="status" className={`text-sm ${frame?.status === "error" ? "text-red-600" : "text-text-muted"}`}>{frame?.message || "正在打开独立申诉窗口…"}</p>
+    <p className="text-sm text-text-muted">{isEn ? "This isolated browser session does not affect your daily browser. Closing this page releases resources. It also closes after 15 minutes without activity." : "独立浏览器会话，与日常浏览器登录互不影响。关闭此页面后释放资源，15 分钟无操作也会自动关闭。"}</p>
+    <p role="status" className={`text-sm ${frame?.status === "error" ? "text-red-600" : "text-text-muted"}`}>{frame?.message || (isEn ? "Opening isolated appeal browser…" : "正在打开独立申诉窗口…")}</p>
     {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_300px]">
       <div className="overflow-hidden rounded-xl border border-border bg-surface-2">
@@ -135,11 +162,16 @@ function AppealWorkspace({ connectionId }) {
         </div> : <div className="flex aspect-[1280/900] items-center justify-center p-8 text-center text-sm text-text-muted">{ended ? frame.message : "正在准备帮助中心…"}</div>}
       </div>
       <div className="space-y-3 rounded-xl border border-border bg-surface p-4">
-        <label htmlFor="appeal-draft" className="block text-sm font-semibold">申诉文案</label>
+        <label htmlFor="appeal-draft" className="block text-sm font-semibold">{isEn ? "Appeal message" : "申诉文案"}</label>
         <textarea id="appeal-draft" rows={12} maxLength={20000} value={draft} onChange={event => setDraft(event.target.value)}
-          placeholder="在这里填写内容，再填入左侧客服对话框。" className="w-full resize-y rounded-lg border border-border bg-surface-2 p-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-primary" />
-        <Button fullWidth onClick={fill} loading={busy} disabled={frame?.status !== "ready" || !draft.trim()} icon="edit_note">填入客服输入框</Button>
-        <p className="text-xs leading-5 text-text-muted">此按钮只填写内容。核对后，请在左侧帮助中心点击发送。</p>
+          placeholder={isEn ? "Write a message, then fill the support composer." : "在这里填写内容，再填入左侧客服对话框。"} className="w-full resize-y rounded-lg border border-border bg-surface-2 p-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-primary" />
+        <Button fullWidth onClick={fill} loading={busy} disabled={frame?.status !== "ready" || !draft.trim()} icon="edit_note">{isEn ? "Fill composer" : "填入客服输入框"}</Button>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Button fullWidth variant="secondary" onClick={fillAndSend} loading={busy} disabled={frame?.status !== "ready" || !draft.trim()} icon="send">{isEn ? "Fill and send" : "填入并发送"}</Button>
+          <Button fullWidth variant="secondary" onClick={escalate} loading={busy} disabled={frame?.status !== "ready"} icon="support_agent">{isEn ? "Escalate" : "转人工"}</Button>
+        </div>
+        <Button fullWidth onClick={automaticAppeal} loading={busy} disabled={frame?.status !== "ready"} icon="bolt">{isEn ? "Smart appeal / follow-up" : "自动申诉 / 跟进"}</Button>
+        <p className="text-xs leading-5 text-text-muted">{isEn ? "Automation uses visible controls in the support page. CAPTCHA, expired login, or an unexpected page stops safely and asks for manual help." : "自动操作仅使用客服页面可见控件。遇到人机校验、登录失效或页面异常时会停止并提示人工介入。"}</p>
         {notice && <p role="status" className="text-xs text-emerald-700">{notice}</p>}
       </div>
     </div>

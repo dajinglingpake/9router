@@ -8,6 +8,124 @@ export const HELP_URL = "https://help.openai.com/zh-hans-cn";
 export const VIEWPORT = { width: 1280, height: 900 };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// This function is serialized and evaluated inside the isolated Help Center page.
+// It intentionally uses visible DOM controls only and stops on security gates.
+export async function performAppealDomAction(action = {}) {
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const textOf = node => `${node?.innerText || ""} ${node?.getAttribute?.("aria-label") || ""} ${node?.getAttribute?.("title") || ""}`.trim();
+  const visible = node => {
+    if (!node || !(node instanceof Element)) return false;
+    const style = getComputedStyle(node), box = node.getBoundingClientRect();
+    return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+  };
+  const all = (scope = document) => {
+    const result = [], seen = new Set(), visit = root => {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      for (const node of root.querySelectorAll?.("*") || []) {
+        result.push(node);
+        if (node.shadowRoot) visit(node.shadowRoot);
+        if (node.tagName === "IFRAME") {
+          try { if (node.contentDocument) visit(node.contentDocument); } catch { /* Cross-origin frames remain inaccessible by design. */ }
+        }
+      }
+    };
+    visit(scope);
+    return result;
+  };
+  const bodyText = () => {
+    const chunks = new Set([document.body?.innerText || ""]);
+    for (const node of all()) {
+      if (node.shadowRoot) chunks.add(node.shadowRoot.textContent || "");
+      if (node.tagName === "IFRAME") { try { chunks.add(node.contentDocument?.body?.innerText || ""); } catch { /* Cross-origin frames remain inaccessible. */ } }
+    }
+    return [...chunks].join(" ").slice(0, 500_000);
+  };
+  const blocked = bodyText().match(/captcha|verify\s+you\s+are\s+human|验证你是人类|确认你是人类/i);
+  if (blocked) return { ok: false, code: "manual_intervention", reason: "检测到人机校验或账号登录失效，请人工处理。" };
+  const chat = document.querySelector("openai-chatkit");
+  if (!chat) return { ok: false, code: /sign\s*in|log\s*in|登录|重新登录/i.test(bodyText()) ? "manual_intervention" : "not_ready", reason: /sign\s*in|log\s*in|登录|重新登录/i.test(bodyText()) ? "检测到人机校验或账号登录失效，请人工处理。" : "客服对话尚未加载完成。" };
+  const nodes = () => all(chat).filter(visible);
+  const findComposer = () => nodes().find(node => {
+    if (node.matches("textarea")) return true;
+    if (node.matches("[contenteditable='true']")) return true;
+    const role = node.getAttribute("role");
+    return role === "textbox" && !/search|搜索/i.test(textOf(node));
+  });
+  const setComposer = value => {
+    const composer = findComposer();
+    if (!composer) return false;
+    composer.focus();
+    if (composer.matches("[contenteditable='true']")) composer.textContent = value;
+    else {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+        || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(composer, value); else composer.value = value;
+    }
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+    composer.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  };
+  const clickButton = patterns => {
+    const node = nodes().find(item => item.matches("button,[role='button'],a") && patterns.some(pattern => pattern.test(textOf(item))));
+    if (!node) return false;
+    node.click();
+    return true;
+  };
+  const escalate = () => clickButton([/\bescalate\b/i, /转人工/i, /human\s+specialist/i, /人工专员/i]);
+  const send = async value => {
+    if (!(await chat.focusComposer?.())) { /* focusComposer is optional across ChatKit versions. */ }
+    if (!setComposer(value)) return false;
+    if (clickButton([/^send$/i, /send message/i, /^发送$/i, /发送消息/i, /^submit$/i])) return true;
+    if (typeof chat.sendUserMessage === "function") { await chat.sendUserMessage(value); return true; }
+    return false;
+  };
+  const failIfBlocked = () => {
+    const match = bodyText().match(/captcha|verify\s+you\s+are\s+human|验证你是人类|确认你是人类/i)
+      || (!findComposer() && bodyText().match(/sign\s*in|log\s*in|登录|重新登录/i));
+    return match ? { ok: false, code: "manual_intervention", reason: "检测到人机校验或账号登录失效，请人工处理。" } : null;
+  };
+  if (action.type === "fill_send") {
+    if (!await send(String(action.text || ""))) return { ok: false, code: "not_ready", reason: "找不到客服输入框或发送按钮。" };
+    return failIfBlocked() || { ok: true, stage: "sent" };
+  }
+  if (action.type === "escalate") {
+    if (!escalate()) return { ok: false, code: "not_found", reason: "当前页面没有找到转人工按钮。" };
+    return failIfBlocked() || { ok: true, stage: "escalated" };
+  }
+  if (action.type !== "auto") return { ok: false, code: "invalid_action", reason: "未知的客服 DOM 操作。" };
+  const followup = String(action.followup || "");
+  if (!followup) return { ok: false, code: "invalid_action", reason: "缺少跟进文案。" };
+  const before = bodyText();
+  const duplicate = /open\s+existing\s+thread|duplicate|已有工单|重复工单|现有对话/i.test(before);
+  if (duplicate) {
+    if (!clickButton([/open\s+existing\s+thread/i, /existing\s+thread/i, /打开现有工单/i, /已有工单/i])) {
+      return { ok: false, code: "manual_intervention", reason: "检测到重复工单提示，但无法安全打开现有工单。" };
+    }
+    await wait(1200);
+    if (failIfBlocked()) return failIfBlocked();
+    if (!await send(followup)) return { ok: false, code: "not_ready", reason: "现有工单已打开，但找不到客服输入框或发送按钮。" };
+    await wait(800);
+    const escalated = escalate();
+    return failIfBlocked() || { ok: true, stage: escalated ? "followed_up_and_escalated" : "followed_up" };
+  }
+  if (!await send(String(action.draft || ""))) return { ok: false, code: "not_ready", reason: "找不到客服输入框或发送按钮。" };
+  const afterSend = bodyText();
+  const deadline = Date.now() + Math.min(120_000, Math.max(5_000, Number(action.replyTimeoutMs) || 90_000));
+  while (Date.now() < deadline) {
+    await wait(1000);
+    const gate = failIfBlocked();
+    if (gate) return gate;
+    const current = bodyText();
+    if (current !== afterSend && !/thinking|正在思考|typing|正在输入/i.test(current.slice(-300))) break;
+  }
+  if (Date.now() >= deadline) return { ok: false, code: "timeout", reason: "等待客服回复超时，已安全停止。" };
+  if (!await send(followup)) return { ok: false, code: "not_ready", reason: "客服已回复，但找不到追问输入框或发送按钮。" };
+  await wait(800);
+  const escalated = escalate();
+  return failIfBlocked() || { ok: true, stage: escalated ? "sent_and_escalated" : "followed_up" };
+}
+
 // This function runs only inside the isolated Help Center page. Keep it self-contained.
 export async function applyHelpIdentity(user) {
   if (location.hostname !== "help.openai.com") return { ready: false };
@@ -65,10 +183,10 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
   const requests = new Map();
   const capture = createAppealCollector(onMessage, onCaptureError);
   const failPending = () => { for (const task of requests.values()) { clearTimeout(task.timer); task.reject(new Error("申诉浏览器已关闭。")); } requests.clear(); };
-  const send = (method, params = {}, target = sessionId) => new Promise((resolve, reject) => {
+  const send = (method, params = {}, target = sessionId, timeoutMs = 20000) => new Promise((resolve, reject) => {
     if (stopped || !child?.stdio[3]?.writable) return reject(new Error("申诉浏览器已关闭。"));
     const id = ++nextId;
-    const timer = setTimeout(() => { requests.delete(id); reject(new Error("申诉浏览器响应超时。")); }, 20000);
+    const timer = setTimeout(() => { requests.delete(id); reject(new Error("申诉浏览器响应超时。")); }, timeoutMs);
     timer.unref();
     requests.set(id, { resolve, reject, timer });
     child.stdio[3].write(JSON.stringify({ id, method, params, ...(target ? { sessionId: target } : {}) }) + "\0");
@@ -150,13 +268,14 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
       }
       sessionId = [...pages.values()].at(-1) || mainSessionId;
     };
-    const evaluate = async (expression, target = sessionId) => {
-      const response = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, target);
+    const evaluate = async (expression, target = sessionId, timeoutMs = 20000) => {
+      const response = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, target, timeoutMs);
       if (response.exceptionDetails) throw new Error("帮助中心页面尚未就绪，请稍后重试。");
       return response.result.value;
     };
     return {
       pid: child.pid, close, send, evaluate,
+      domAction: action => evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(action)})`, sessionId, 130000),
       evaluateMain: expression => evaluate(expression, mainSessionId),
       navigate: async (url = HELP_URL) => {
         if (followPopups) {
