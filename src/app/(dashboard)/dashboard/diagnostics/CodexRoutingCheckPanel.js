@@ -42,7 +42,6 @@ const COPY = {
     runOne: "测试此账号",
     stopRun: "停止检测",
     recheck: "重测此模型",
-    checkOne: "检测",
     deleteResult: "删除结果",
     deleteResultTitle: "删除此账号的路由检测结果",
     deleteFiltered: (n) => `删除筛选结果（${n}）`,
@@ -59,7 +58,6 @@ const COPY = {
     summaryMismatch: "模型不一致",
     summaryIncomplete: "未获模型",
     summaryError: "失败",
-    summaryUnchecked: "未检测",
     searchLabel: "搜索账号、供应商或模型",
     searchPlaceholder: "搜索账号、模型或 request_id…",
     filterProviderLabel: "筛选供应商",
@@ -69,7 +67,6 @@ const COPY = {
     filterResultLabel: "筛选测试结果",
     filterAll: "全部结果",
     filterDisabled: "禁用账号",
-    filterUnchecked: "未检测",
     verdictNoSbFilter: "无安全缓冲（仅 Codex）",
     enabled: "启用",
     disabled: "禁用",
@@ -79,7 +76,6 @@ const COPY = {
       model_mismatch: "模型不一致",
       incomplete: "未获模型",
       error: "失败",
-      unchecked: "未检测",
     },
     calibratedTag: (used, total) => `${used}/${total} 校准`,
     partialTag: (used, total) => `${used}/${total} 评分`,
@@ -133,14 +129,14 @@ const COPY = {
     rawHeadersToggle: (n) => `原始响应头（${n}）`,
     noHeaders: "无响应头。",
     detailsLink: "请求明细 ↗",
-    emptyAccounts: "尚未配置可用于测试的供应商账号。",
-    emptyFiltered: "没有符合筛选条件的账号或检测结果。",
-    doneNotice: (n, aborted) => aborted ? `已停止，完成 ${n} 个账号。` : `已完成 ${n} 个账号检测。`,
+    emptyAccounts: "尚未添加可测试的供应商账号。",
+    emptyResults: "暂无检测结果。可在上方选择账号和模型开始检测。",
+    emptyFiltered: "没有符合筛选条件的检测结果。",
+    runningNotice: "正在执行检测，完成后结果将显示在下方…",
+    doneNotice: (n, aborted) => aborted ? `已停止，完成 ${n} 项检测。` : `已完成 ${n} 项检测。`,
     deletedNotice: (name) => `已删除 ${name} 的检测结果。`,
     deletedBatchNotice: (n) => `已删除 ${n} 条检测结果。`,
     loading: "正在读取结果…",
-    uncheckPrompt: "等待检测",
-    uncheckHint: "点击检测后，候选模型概率与指标将显示在这里。",
     errorTitle: "本次检测未完成",
     ruleNote: "说明：所有供应商统一使用本地 90 模型离线指纹库（3 轮随机整数挑战）评估真实模型；仅 Codex 供应商判定 x-codex-safety-buffering-* 与 turn-state 协议头，其他供应商不误报“无安全缓冲”。",
   },
@@ -166,7 +162,6 @@ const COPY = {
     runOne: "Check this account",
     stopRun: "Stop",
     recheck: "Re-check model",
-    checkOne: "Check",
     deleteResult: "Delete result",
     deleteResultTitle: "Delete routing check result for this account",
     deleteFiltered: (n) => `Delete filtered (${n})`,
@@ -183,7 +178,6 @@ const COPY = {
     summaryMismatch: "Mismatch",
     summaryIncomplete: "Incomplete",
     summaryError: "Failed",
-    summaryUnchecked: "Unchecked",
     searchLabel: "Search account, provider, or model",
     searchPlaceholder: "Search account, model, id…",
     filterProviderLabel: "Filter provider",
@@ -193,7 +187,6 @@ const COPY = {
     filterResultLabel: "Filter result",
     filterAll: "All results",
     filterDisabled: "Disabled accounts",
-    filterUnchecked: "Unchecked",
     verdictNoSbFilter: "No Safety Buffering (Codex)",
     enabled: "Enabled",
     disabled: "Disabled",
@@ -203,7 +196,6 @@ const COPY = {
       model_mismatch: "Mismatch",
       incomplete: "Incomplete",
       error: "Failed",
-      unchecked: "Unchecked",
     },
     calibratedTag: (used, total) => `${used}/${total} cal.`,
     partialTag: (used, total) => `${used}/${total} raw`,
@@ -258,13 +250,13 @@ const COPY = {
     noHeaders: "No headers captured.",
     detailsLink: "Details ↗",
     emptyAccounts: "No provider accounts configured for testing.",
-    emptyFiltered: "No matching accounts or routing check results.",
+    emptyResults: "No routing check results yet. Select an account and model above to start.",
+    emptyFiltered: "No routing check results match the current filters.",
+    runningNotice: "Routing check in progress. Completed results will appear below…",
     doneNotice: (n, aborted) => aborted ? `Stopped. Completed ${n}.` : `Checked ${n} account(s).`,
     deletedNotice: (name) => `Deleted routing check result for ${name}.`,
     deletedBatchNotice: (n) => `Deleted ${n} routing check result(s).`,
     loading: "Loading…",
-    uncheckPrompt: "Not checked",
-    uncheckHint: "Run a check to view candidate probabilities and metrics here.",
     errorTitle: "Check failed",
     ruleNote: "Note: All providers run the same local 90-model offline fingerprint bank (3 numeric challenges). Only Codex accounts are evaluated for x-codex-safety-buffering-* and turn-state headers; non-Codex providers are never flagged for lacking safety buffering.",
   },
@@ -276,7 +268,6 @@ const VERDICT_STYLES = {
   model_mismatch: "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25",
   incomplete: "bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/25",
   error: "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25",
-  unchecked: "bg-surface-2 text-text-muted border-border",
 };
 
 function useLocaleCopy() {
@@ -453,7 +444,9 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
 
   return (
     <article
-      data-routing-card={account.id}
+      data-routing-card={result.id || `${account.id}:${requestedModel}:${result.effort || ""}`}
+      data-connection-id={account.id}
+      data-model={requestedModel}
       data-provider={providerId}
       data-verdict={verdict}
       className={`${panel} flex min-w-0 flex-col overflow-hidden`}
@@ -487,13 +480,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
 
       {/* 2. Center Canvas (model comparison + candidate percentage bars) */}
       <div className="flex min-h-[14.5rem] flex-1 flex-col border-y border-border bg-surface-2/60 p-4">
-        {!result ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
-            <span className="material-symbols-outlined text-[34px] text-text-muted">query_stats</span>
-            <p className="text-sm font-medium text-text-main">{t.uncheckPrompt}</p>
-            <p className="text-xs text-text-muted">{t.uncheckHint}</p>
-          </div>
-        ) : fatalOnlyError ? (
+        {fatalOnlyError ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
             <span className="material-symbols-outlined text-[34px] text-red-500">error_outline</span>
             <p className="text-sm font-medium text-text-main">{t.errorTitle}</p>
@@ -657,7 +644,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
             disabled={busy}
             onClick={() => onCheckAccount(account, result)}
           >
-            {result ? t.recheck : t.checkOne}
+            {t.recheck}
           </Button>
           {result && (
             <Button
@@ -679,8 +666,10 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
               icon="delete_outline"
               disabled={busy || deleting}
               title={t.deleteResultTitle}
-              aria-label={`${t.deleteResult} ${providerName} ${account.name}`}
-              onClick={() => onDelete(account)}
+              aria-label={locale === "en"
+                ? `Delete ${providerName} ${account.name} ${requestedModel} result`
+                : `删除 ${providerName} ${account.name} 的 ${requestedModel} 检测结果`}
+              onClick={() => onDelete(account, result)}
             >
               {t.deleteResult}
             </Button>
@@ -914,6 +903,17 @@ export default function CodexRoutingCheckPanel() {
     });
   };
 
+  const cards = useMemo(() => (
+    accounts
+      .flatMap((acc) => {
+        const list = Array.isArray(acc.results) && acc.results.length
+          ? acc.results
+          : acc.result ? [acc.result] : [];
+        return list.map((res) => ({ ...acc, result: res }));
+      })
+      .sort((a, b) => Date.parse(b.result?.checkedAt || 0) - Date.parse(a.result?.checkedAt || 0))
+  ), [accounts]);
+
   const resultProviders = useMemo(() => {
     const map = new Map();
     for (const acc of accounts) {
@@ -923,39 +923,34 @@ export default function CodexRoutingCheckPanel() {
     return [...map.entries()];
   }, [accounts]);
 
-  const providerFilteredAccounts = useMemo(
-    () => accounts.filter((acc) => !providerFilter || (acc.provider || "codex") === providerFilter),
-    [accounts, providerFilter]
+  const providerCards = useMemo(
+    () => cards.filter((acc) => !providerFilter || (acc.provider || "codex") === providerFilter),
+    [cards, providerFilter]
   );
 
   const resultModels = useMemo(() => {
     const set = new Set();
-    for (const acc of providerFilteredAccounts) {
+    for (const acc of providerCards) {
       const m = acc.result?.expectedModel || acc.result?.requestedModel;
       if (m) set.add(m);
     }
     if (modelFilter) set.add(modelFilter);
     return [...set].sort();
-  }, [providerFilteredAccounts, modelFilter]);
+  }, [providerCards, modelFilter]);
 
   const counts = useMemo(() => {
-    const c = { total: providerFilteredAccounts.length, checked: 0, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0, unchecked: 0 };
-    for (const acc of providerFilteredAccounts) {
+    const c = { total: cards.length, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0 };
+    for (const acc of cards) {
       const v = acc.result?.verdict;
-      if (!v) {
-        c.unchecked++;
-        continue;
-      }
-      c.checked++;
-      if (v in c) c[v]++;
+      if (v && v in c) c[v]++;
     }
     return c;
-  }, [providerFilteredAccounts]);
+  }, [cards]);
 
-  const visibleAccounts = useMemo(() => {
+  const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return providerFilteredAccounts.filter((acc) => {
-      const v = acc.result?.verdict || "unchecked";
+    return providerCards.filter((acc) => {
+      const v = acc.result?.verdict;
       if (verdictFilter === "disabled") {
         if (acc.enabled) return false;
       } else if (verdictFilter !== "all" && v !== verdictFilter) {
@@ -980,12 +975,9 @@ export default function CodexRoutingCheckPanel() {
       ].filter(Boolean).join(" ").toLowerCase();
       return haystack.includes(q);
     });
-  }, [providerFilteredAccounts, search, verdictFilter, modelFilter]);
+  }, [providerCards, search, verdictFilter, modelFilter]);
 
-  const deletableVisible = useMemo(
-    () => visibleAccounts.filter((acc) => Boolean(acc.result)),
-    [visibleAccounts]
-  );
+  const deletableVisible = visible;
 
   async function runCheck({ providerId, modelId, effortValue, ids, all }) {
     setRunning(true);
@@ -1052,20 +1044,21 @@ export default function CodexRoutingCheckPanel() {
     } catch { /* best effort stop */ }
   }
 
-  async function deleteOne(account) {
-    if (!account?.id || deletingId || running) return;
-    setDeletingId(account.id);
+  async function deleteOne(account, result) {
+    const deleteKey = result?.id || account?.id;
+    if (!deleteKey || deletingId || running) return;
+    setDeletingId(deleteKey);
     setError("");
     setNotice("");
     try {
       const res = await fetch("/api/codex-routing-check", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: account.id }),
+        body: JSON.stringify({ id: deleteKey }),
       });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || "Delete failed.");
-      setNotice(t.deletedNotice(account.name));
+      setNotice(t.deletedNotice(`${account.name}${result?.requestedModel ? ` · ${result.requestedModel}` : ""}`));
       await load(false);
     } catch (cause) {
       setError(cause.message);
@@ -1076,7 +1069,7 @@ export default function CodexRoutingCheckPanel() {
 
   async function deleteFilteredBatch() {
     if (!deleteSelection?.length || running) return;
-    const ids = deleteSelection.map((acc) => acc.id);
+    const ids = deleteSelection.map((card) => card.result?.id || card.id);
     setDeleteSelection(null);
     setError("");
     setNotice("");
@@ -1260,9 +1253,6 @@ export default function CodexRoutingCheckPanel() {
       {error && (
         <p role="alert" className="rounded-xl border border-red-500/20 bg-red-500/5 px-4 py-3 text-sm text-red-700 dark:text-red-300">{error}</p>
       )}
-      {notice && (
-        <p role="status" className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-300">{notice}</p>
-      )}
 
       {/* Summary + Filter Bar (unified with Pelican Test) */}
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1273,7 +1263,6 @@ export default function CodexRoutingCheckPanel() {
           <span className="text-red-600 dark:text-red-400">{t.summaryMismatch} {counts.model_mismatch}</span>
           <span className="text-amber-700 dark:text-amber-300">{t.summaryIncomplete} {counts.incomplete}</span>
           <span className="text-red-600 dark:text-red-400">{t.summaryError} {counts.error}</span>
-          {counts.unchecked > 0 && <span className="text-text-muted">{t.summaryUnchecked} {counts.unchecked}</span>}
         </p>
 
         <div className="flex w-full flex-wrap items-end gap-3">
@@ -1324,13 +1313,12 @@ export default function CodexRoutingCheckPanel() {
               onChange={(e) => setVerdictFilter(e.target.value)}
             >
               <option value="all">{t.filterAll}</option>
+              <option value="disabled">{t.filterDisabled}</option>
               <option value="matched">{t.verdicts.matched}</option>
               <option value="no_safety_buffering">{t.verdictNoSbFilter}</option>
               <option value="model_mismatch">{t.verdicts.model_mismatch}</option>
               <option value="incomplete">{t.verdicts.incomplete}</option>
               <option value="error">{t.verdicts.error}</option>
-              <option value="disabled">{t.filterDisabled}</option>
-              <option value="unchecked">{t.filterUnchecked}</option>
             </select>
           </label>
           <Button
@@ -1343,30 +1331,35 @@ export default function CodexRoutingCheckPanel() {
             {t.deleteFiltered(deletableVisible.length)}
           </Button>
         </div>
+        {running && <p role="status" className="w-full text-xs text-blue-600 dark:text-blue-400">{t.runningNotice}</p>}
+        {notice && <p role="status" className="w-full text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
       </div>
 
       <p className="-mt-2 text-xs leading-5 text-text-muted">{t.ruleNote}</p>
 
       {!data ? (
         <div role="status" className={`${panel} p-12 text-center text-sm text-text-muted`}>{t.loading}</div>
-      ) : visibleAccounts.length === 0 ? (
+      ) : visible.length === 0 ? (
         <div className={`${panel} p-12 text-center text-sm text-text-muted`}>
-          {accounts.length === 0 ? t.emptyAccounts : t.emptyFiltered}
+          {!accounts.length ? t.emptyAccounts : cards.length ? t.emptyFiltered : t.emptyResults}
         </div>
       ) : (
         <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
-          {visibleAccounts.map((account) => (
-            <RoutingCard
-              key={account.id}
-              account={account}
-              busy={running}
-              deleting={deletingId === account.id}
-              t={t}
-              locale={locale}
-              onCheckAccount={runAccountCheck}
-              onDelete={deleteOne}
-            />
-          ))}
+          {visible.map((card) => {
+            const cardKey = card.result?.id || `${card.id}:${card.result?.requestedModel || ""}:${card.result?.effort || ""}`;
+            return (
+              <RoutingCard
+                key={cardKey}
+                account={card}
+                busy={running}
+                deleting={deletingId === (card.result?.id || card.id)}
+                t={t}
+                locale={locale}
+                onCheckAccount={runAccountCheck}
+                onDelete={deleteOne}
+              />
+            );
+          })}
         </div>
       )}
 

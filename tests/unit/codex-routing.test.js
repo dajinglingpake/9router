@@ -995,7 +995,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
 
     const ui = mountPanel(data, "zh-CN");
     const initialNodes = ui.renderNodes();
-    const fpCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-fp");
+    const fpCard = initialNodes.find((n) => n.props?.["data-connection-id"] === "acc-fp");
     const fpText = ui.textOf(fpCard);
     expect(fpText).toContain("输出 tok/s");
     expect(fpText).toContain("98.4");
@@ -1010,20 +1010,34 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(initialNodes.find((n) => n.props?.["data-routing-tech-details"])).toBeUndefined();
 
     // Legacy card missing outputTokPerSec computes 1200 / ((5.5-0.5)*3) = 80.0
-    const legacyCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-legacy");
+    const legacyCard = initialNodes.find((n) => n.props?.["data-connection-id"] === "acc-legacy");
     expect(ui.textOf(legacyCard)).toContain("80.0");
     expect(ui.textOf(legacyCard)).toContain("回算");
 
     // Protocol card shows HTTP 200 for effective samples and — for tok/s
-    const protoCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-proto");
+    const protoCard = initialNodes.find((n) => n.props?.["data-connection-id"] === "acc-proto");
     const protoText = ui.textOf(protoCard);
     expect(protoText).toContain("HTTP 200");
     expect(protoText).toContain("协议");
 
-    // Toggle technical details on fingerprint card
-    const toggleBtn = initialNodes.find((n) => n.type === "button" && n.props?.["aria-expanded"] === false);
-    expect(toggleBtn).toBeTruthy();
-    toggleBtn.props.onClick();
+    // Toggle technical details on fingerprint card directly
+    const fpToggle = fpCard.props ? ui.textOf(fpCard) && (() => {
+      const findIn = (node) => {
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = findIn(child);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        if (!node || typeof node !== "object") return null;
+        if (node.type === "button" && node.props?.["aria-expanded"] === false) return node;
+        return findIn(node.props?.children);
+      };
+      return findIn(fpCard);
+    })() : null;
+    expect(fpToggle).toBeTruthy();
+    fpToggle.props.onClick();
 
     const expandedNodes = ui.renderNodes();
     const techDrawer = expandedNodes.find((n) => n.props?.["data-routing-tech-details"]);
@@ -1039,7 +1053,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(techText).toContain("原始响应头（2）");
 
     // Single-card delete calls DELETE /api/codex-routing-check with { id }
-    const deleteBtn = expandedNodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除结果 codex Pro Verified");
+    const deleteBtn = expandedNodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除 codex Pro Verified 的 gpt-6.3-astra 检测结果");
     expect(deleteBtn).toBeTruthy();
     await deleteBtn.props.onClick();
     const deleteCall = ui.fetchMock.mock.calls.find(([, opts]) => opts?.method === "DELETE");
@@ -1049,7 +1063,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
 
     // Check English labels render correctly
     const enUi = mountPanel(data, "en");
-    const enText = enUi.textOf(enUi.renderNodes().find((n) => n.props?.["data-routing-card"] === "acc-fp"));
+    const enText = enUi.textOf(enUi.renderNodes().find((n) => n.props?.["data-connection-id"] === "acc-fp"));
     expect(enText).toContain("Output tok/s");
     expect(enText).toContain("Output tokens");
     expect(enText).toContain("Total time");
@@ -1163,7 +1177,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(ui.textOf(providerSelect)).toContain("Claude Code");
 
     // Non-Codex protocol card must NOT display "无安全缓冲" or amber warning text
-    const dsCard = nodes.find((n) => n.props?.["data-routing-card"] === "ds-1");
+    const dsCard = nodes.find((n) => n.props?.["data-connection-id"] === "ds-1");
     expect(dsCard.props["data-provider"]).toBe("deepseek");
     expect(dsCard.props["data-verdict"]).toBe("matched");
     const dsText = ui.textOf(dsCard);
@@ -1173,7 +1187,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(dsText).not.toContain("未返回安全缓冲信号");
     expect(dsText).not.toContain("无安全缓冲");
 
-    // Technical details for non-Codex shows non-Codex protocol note instead of turn-state
+    // Technical details for non-Codex shows non-Codex protocol note instead of turn-state (cl-1 is 01:24, ds-1 is 01:23, cx-1 is 01:22)
     const dsToggle = nodes
       .filter((n) => n.type === "button" && n.props?.["aria-expanded"] === false)[1];
     dsToggle.props.onClick();
@@ -1186,7 +1200,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     filterProviderSelect.props.onChange({ target: { value: "deepseek" } });
     const filteredNodes = ui.renderNodes();
     const visibleCards = filteredNodes.filter((n) => n.props?.["data-routing-card"]);
-    expect(visibleCards.map((c) => c.props["data-routing-card"])).toEqual(["ds-1"]);
+    expect(visibleCards.map((c) => c.props["data-connection-id"])).toEqual(["ds-1"]);
 
     const batchDeleteBtn = filteredNodes.find((n) => n.type === "button" && ui.textOf(n).includes("删除筛选结果（1）"));
     expect(batchDeleteBtn).toBeTruthy();
@@ -1198,9 +1212,190 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(batchDeleteCall).toBeTruthy();
     expect(JSON.parse(batchDeleteCall[1].body)).toEqual({ ids: ["ds-1"] });
   });
+
+  it("hides untested accounts, excludes them from counts, renders multiple models per account, and shows empty state", async () => {
+    const data = {
+      fingerprintBank: { available: true, modelCount: 90, builtAt: "2026-12-20T00:00:00Z" },
+      defaultProvider: "codex",
+      providers: [
+        { id: "codex", name: "OpenAI Codex", defaultModel: "gpt-6.3-astra", models: [{ id: "gpt-6.3-astra" }, { id: "gpt-6.2-sol" }] },
+        { id: "deepseek", name: "DeepSeek", defaultModel: "deepseek-chat", models: [{ id: "deepseek-chat" }] },
+      ],
+      accounts: [
+        {
+          id: "cx-multi",
+          name: "Codex Multi",
+          email: "multi@example.com",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          results: [
+            {
+              id: "hash-astra-low",
+              connectionId: "cx-multi",
+              provider: "codex",
+              requestedModel: "gpt-6.3-astra",
+              expectedModel: "gpt-6.3-astra",
+              actualModel: "gpt-6.3-astra",
+              effort: "low",
+              probeMode: "protocol",
+              status: 200,
+              checkedAt: "2026-12-30T02:00:00.000Z",
+              verdict: "matched",
+            },
+            {
+              id: "hash-sol-low",
+              connectionId: "cx-multi",
+              provider: "codex",
+              requestedModel: "gpt-6.2-sol",
+              expectedModel: "gpt-6.2-sol",
+              actualModel: "gpt-6.2-sol",
+              effort: "low",
+              probeMode: "protocol",
+              status: 200,
+              checkedAt: "2026-12-30T01:55:00.000Z",
+              verdict: "matched",
+            },
+          ],
+          result: {
+            id: "hash-astra-low",
+            connectionId: "cx-multi",
+            requestedModel: "gpt-6.3-astra",
+            verdict: "matched",
+          },
+        },
+        { id: "cx-untested-1", name: "Untested 1", enabled: true, provider: "codex", providerName: "OpenAI Codex", results: [], result: null },
+        { id: "ds-untested-2", name: "Untested 2", enabled: true, provider: "deepseek", providerName: "DeepSeek", results: [], result: null },
+        { id: "ds-untested-3", name: "Untested 3", enabled: false, provider: "deepseek", providerName: "DeepSeek", results: [], result: null },
+      ],
+    };
+
+    const ui = mountPanel(data, "zh-CN");
+    const nodes = ui.renderNodes();
+    const renderedCards = nodes.filter((n) => n.props?.["data-routing-card"]);
+    // Only 2 real result cards render; 0 untested cards render
+    expect(renderedCards.map((c) => c.props["data-routing-card"])).toEqual(["hash-astra-low", "hash-sol-low"]);
+
+    const summary = nodes.find((n) => n.type === "p" && n.props?.["aria-live"] === "polite");
+    expect(ui.textOf(summary)).toContain("全部结果 2");
+    expect(ui.textOf(summary)).not.toContain("未检测");
+
+    // Top account selector still includes all matching accounts
+    const accountSelect = nodes.find((n) => n.type === "select" && n.props?.["aria-label"] === "测试账号");
+    expect(ui.textOf(accountSelect)).toContain("Codex Multi");
+    expect(ui.textOf(accountSelect)).toContain("Untested 1");
+
+    // Deleting the gpt-6.2-sol card sends its exact composite result id, not connectionId
+    const delSolBtn = nodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除 OpenAI Codex Codex Multi 的 gpt-6.2-sol 检测结果");
+    expect(delSolBtn).toBeTruthy();
+    await delSolBtn.props.onClick();
+    const delCall = ui.fetchMock.mock.calls.find(([, opts]) => opts?.method === "DELETE");
+    expect(JSON.parse(delCall[1].body)).toEqual({ id: "hash-sol-low" });
+
+    // Empty state when pool has accounts but zero results
+    const emptyUi = mountPanel({
+      ...data,
+      accounts: data.accounts.map((a) => ({ ...a, results: [], result: null })),
+    }, "zh-CN");
+    const emptyNodes = emptyUi.renderNodes();
+    expect(emptyNodes.filter((n) => n.props?.["data-routing-card"])).toHaveLength(0);
+    expect(emptyUi.textOf(emptyNodes)).toContain("暂无检测结果。可在上方选择账号和模型开始检测。");
+  });
 });
 
 describe("multi-provider routing utilities and store", () => {
+  it("stores independent results per provider + connectionId + model + effort and deletes only the targeted key", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-composite-key-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const cxConn = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "CX Multi",
+        accessToken: "cx-tok",
+        isActive: true,
+      });
+      const legacyConn = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "CX Legacy",
+        accessToken: "cx-legacy-tok",
+        isActive: true,
+      });
+      await db.createProviderConnection({
+        provider: "deepseek",
+        authType: "apikey",
+        name: "DS Untested",
+        apiKey: "ds-tok",
+        isActive: true,
+      });
+
+      // Seed legacy single-connectionId keyed record without `provider` or `id`
+      fs.writeFileSync(path.join(tmpDir, "codex-routing-checks.json"), JSON.stringify({
+        [legacyConn.id]: {
+          connectionId: legacyConn.id,
+          requestedModel: "gpt-6.1-sol",
+          expectedModel: "gpt-6.1-sol",
+          actualModel: "gpt-6.1-sol",
+          status: 200,
+          verdict: "matched",
+          checkedAt: "2026-12-29T00:00:00.000Z",
+        },
+      }));
+
+      const store = await import("@/lib/codexRoutingCheck/store");
+      await store.runCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.3-astra", effort: "low", fingerprint: false, ids: [cxConn.id] },
+        { probeFn: async ({ connectionId, model, effort }) => ({ connectionId, provider: "codex", requestedModel: model, expectedModel: model, actualModel: model, effort, status: 200, verdict: "matched", checkedAt: "2026-12-30T02:00:00.000Z" }) }
+      );
+      await store.runCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.2-sol", effort: "low", fingerprint: false, ids: [cxConn.id] },
+        { probeFn: async ({ connectionId, model, effort }) => ({ connectionId, provider: "codex", requestedModel: model, expectedModel: model, actualModel: model, effort, status: 200, verdict: "matched", checkedAt: "2026-12-30T02:01:00.000Z" }) }
+      );
+      await store.runCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.3-astra", effort: "high", fingerprint: false, ids: [cxConn.id] },
+        { probeFn: async ({ connectionId, model, effort }) => ({ connectionId, provider: "codex", requestedModel: model, expectedModel: model, actualModel: model, effort, status: 200, verdict: "matched", checkedAt: "2026-12-30T02:02:00.000Z" }) }
+      );
+
+      const listed = await store.listCodexRoutingChecks();
+      const multiAcc = listed.accounts.find((a) => a.id === cxConn.id);
+      expect(multiAcc.results).toHaveLength(3);
+      expect(new Set(multiAcc.results.map((r) => r.id)).size).toBe(3);
+
+      // Legacy migrated record is intact and has composite id
+      const legacyAcc = listed.accounts.find((a) => a.id === legacyConn.id);
+      expect(legacyAcc.results).toHaveLength(1);
+      expect(legacyAcc.results[0].provider).toBe("codex");
+      expect(legacyAcc.results[0].id).toBe(store.buildRoutingCheckResultId({
+        provider: "codex",
+        connectionId: legacyConn.id,
+        model: "gpt-6.1-sol",
+        effort: "",
+      }));
+
+      // Delete only gpt-6.2-sol (low); both gpt-6.3-astra records remain untouched
+      const solId = multiAcc.results.find((r) => r.requestedModel === "gpt-6.2-sol").id;
+      expect(store.deleteCodexRoutingChecks({ id: solId })).toEqual({ deleted: 1 });
+      const afterSingleDelete = await store.listCodexRoutingChecks();
+      const remaining = afterSingleDelete.accounts.find((a) => a.id === cxConn.id).results;
+      expect(remaining).toHaveLength(2);
+      expect(remaining.every((r) => r.requestedModel === "gpt-6.3-astra")).toBe(true);
+
+      // Legacy delete by bare connectionId still clears that account's migrated record
+      expect(store.deleteCodexRoutingChecks({ id: legacyConn.id })).toEqual({ deleted: 1 });
+      const afterLegacyDelete = await store.listCodexRoutingChecks();
+      expect(afterLegacyDelete.accounts.find((a) => a.id === legacyConn.id).results).toHaveLength(0);
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
   it("normalizes non-codex model ids without stripping effort-like model suffixes", () => {
     expect(normalizeRoutingModelId("codex", "cx/gpt-6.2-sol-xhigh")).toBe("gpt-6.2-sol");
     expect(normalizeRoutingModelId("qwen", "qwen/qwen3-max")).toBe("qwen3-max");

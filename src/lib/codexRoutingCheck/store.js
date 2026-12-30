@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DATA_DIR } from "@/lib/dataDir";
 import { getProviderConnectionById, getProviderConnections, getProviderNodes, updateProviderConnection } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
@@ -63,6 +63,35 @@ const state = globalThis.__ninerouterCodexRoutingChecks ||= {
   controller: null,
 };
 
+export function buildRoutingCheckResultId({ provider = "codex", connectionId, model, effort = "" } = {}) {
+  const normProvider = typeof provider === "string" && provider.trim() ? provider.trim() : "codex";
+  const normConn = String(connectionId || "").trim();
+  const normModel = String(model || "").trim();
+  const normEffort = typeof effort === "string" ? effort.trim() : "";
+  return createHash("sha256")
+    .update(JSON.stringify([normProvider, normConn, normModel, normEffort]))
+    .digest("hex");
+}
+
+function normalizeStoredResult(key, value) {
+  if (!value || typeof value !== "object") return null;
+  const connectionId = typeof value.connectionId === "string" && value.connectionId.trim()
+    ? value.connectionId.trim()
+    : String(key || "").trim();
+  if (!connectionId) return null;
+  const provider = typeof value.provider === "string" && value.provider.trim()
+    ? value.provider.trim()
+    : "codex";
+  const model = typeof value.requestedModel === "string" && value.requestedModel.trim()
+    ? value.requestedModel.trim()
+    : typeof value.expectedModel === "string" ? value.expectedModel.trim() : "";
+  const effort = typeof value.effort === "string" ? value.effort.trim() : "";
+  const id = typeof value.id === "string" && value.id.trim() && value.id !== connectionId
+    ? value.id.trim()
+    : buildRoutingCheckResultId({ provider, connectionId, model, effort });
+  return { ...value, id, connectionId, provider, effort };
+}
+
 function initialize() {
   if (state.loaded) return;
   try {
@@ -70,7 +99,8 @@ function initialize() {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
         for (const [key, value] of Object.entries(parsed)) {
-          if (value && typeof value === "object") state.results.set(key, value);
+          const normalized = normalizeStoredResult(key, value);
+          if (normalized) state.results.set(normalized.id, normalized);
         }
       }
     }
@@ -1133,9 +1163,10 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
   if (!state.running) {
     const liveIds = new Set(allConnections.map((c) => c.id));
     let pruned = false;
-    for (const storedId of state.results.keys()) {
-      if (!liveIds.has(storedId)) {
-        state.results.delete(storedId);
+    for (const [storedKey, record] of state.results.entries()) {
+      const ownerConnectionId = record?.connectionId || storedKey;
+      if (!liveIds.has(ownerConnectionId)) {
+        state.results.delete(storedKey);
         pruned = true;
       }
     }
@@ -1152,6 +1183,13 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
     models[0]?.id ||
     "";
 
+  const resultsByConnection = new Map();
+  for (const [storedKey, stored] of state.results.entries()) {
+    const ownerId = stored?.connectionId || storedKey;
+    if (!resultsByConnection.has(ownerId)) resultsByConnection.set(ownerId, []);
+    resultsByConnection.get(ownerId).push(stored);
+  }
+
   return {
     serverNow: Date.now(),
     running: state.running,
@@ -1164,22 +1202,17 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
       const providerId = connection.provider || "codex";
       const providerInfo = providerMap.get(providerId);
       const accountPlan = providerId === "codex" ? getAccountPlan(connection) : null;
-      return {
-        id: connection.id,
-        name: connection.displayName || connection.name || connection.email || connection.id,
-        email: connection.email || "",
-        enabled: connection.isActive !== false,
-        provider: providerId,
-        providerName: providerInfo?.name || providerId,
-        ...(accountPlan ? { accountPlan } : {}),
-        ...getAccountQualityMetadata(connection),
-        appealHistory: providerId === "codex" ? appeals[connection.id] || null : null,
-        result: (() => {
-          const stored = state.results.get(connection.id);
-          if (!stored) return null;
-          // Legacy records without provider default to codex (or the live connection's provider).
+      const results = (resultsByConnection.get(connection.id) || [])
+        .map((stored) => {
           const normalized = {
             ...stored,
+            id: stored.id || buildRoutingCheckResultId({
+              provider: stored.provider || providerId || "codex",
+              connectionId: connection.id,
+              model: stored.requestedModel || stored.expectedModel || "",
+              effort: typeof stored.effort === "string" ? stored.effort : "",
+            }),
+            connectionId: connection.id,
             provider: stored.provider || providerId || "codex",
             providerName: stored.providerName || providerInfo?.name || stored.provider || providerId || "codex",
           };
@@ -1190,7 +1223,20 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
             outputTokPerSec: computed,
             ...(computed !== null ? { outputTokPerSecEstimated: true } : {}),
           };
-        })(),
+        })
+        .sort((a, b) => Date.parse(b.checkedAt || 0) - Date.parse(a.checkedAt || 0));
+      return {
+        id: connection.id,
+        name: connection.displayName || connection.name || connection.email || connection.id,
+        email: connection.email || "",
+        enabled: connection.isActive !== false,
+        provider: providerId,
+        providerName: providerInfo?.name || providerId,
+        ...(accountPlan ? { accountPlan } : {}),
+        ...getAccountQualityMetadata(connection),
+        appealHistory: providerId === "codex" ? appeals[connection.id] || null : null,
+        results,
+        result: results[0] || null,
       };
     }),
   };
@@ -1247,12 +1293,30 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
     if (!targetIds.length) {
       throw Object.assign(new Error("请选择至少一个匹配的账号。"), { status: 400 });
     }
+    const connMap = new Map(connections.map((c) => [c.id, c]));
     const workers = Array.from({ length: Math.min(parallel, targetIds.length) }, async () => {
       while (cursor < targetIds.length && !batchSignal.aborted) {
         const id = targetIds[cursor++];
+        const conn = connMap.get(id);
         const result = await probeFn({ connectionId: id, model, effort, fingerprint, signal: batchSignal });
-        state.results.set(id, result);
-        results.push(result);
+        const resultProvider = result?.provider || conn?.provider || "codex";
+        const resultModel = result?.requestedModel || model;
+        const resultEffort = typeof result?.effort === "string" ? result.effort : effort;
+        const resultId = buildRoutingCheckResultId({
+          provider: resultProvider,
+          connectionId: id,
+          model: resultModel,
+          effort: resultEffort,
+        });
+        const storedRecord = {
+          ...result,
+          id: resultId,
+          connectionId: id,
+          provider: resultProvider,
+          effort: resultEffort,
+        };
+        state.results.set(resultId, storedRecord);
+        results.push(storedRecord);
       }
     });
     await Promise.all(workers);
@@ -1263,6 +1327,19 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
   }
 
   return { count: results.length, aborted: batchSignal.aborted, results };
+}
+
+function deleteByKeyOrLegacyConnectionId(target) {
+  if (typeof target !== "string" || !target) return 0;
+  if (state.results.delete(target)) return 1;
+  let removed = 0;
+  for (const [key, record] of state.results.entries()) {
+    if (record?.connectionId === target) {
+      state.results.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 export function deleteCodexRoutingChecks({ id = null, ids = null, all = false } = {}) {
@@ -1279,16 +1356,15 @@ export function deleteCodexRoutingChecks({ id = null, ids = null, all = false } 
   if (Array.isArray(ids)) {
     let deleted = 0;
     for (const item of new Set(ids)) {
-      if (typeof item === "string" && item && state.results.delete(item)) {
-        deleted += 1;
-      }
+      deleted += deleteByKeyOrLegacyConnectionId(item);
     }
     if (deleted > 0) persist();
     return { deleted };
   }
-  if (id && state.results.delete(id)) {
-    persist();
-    return { deleted: 1 };
+  if (id) {
+    const deleted = deleteByKeyOrLegacyConnectionId(id);
+    if (deleted > 0) persist();
+    return { deleted };
   }
   return { deleted: 0 };
 }
