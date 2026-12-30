@@ -17,6 +17,7 @@ import { getApiKeyBinding, bindApiKey, getApiKeyBindingCounts } from "./apiKeyRo
 import { filterAccountPoolForRequest } from "../services/accountApiKeyAccess.js";
 import { recoverCodexRateLimitLocks } from "../services/codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks } from "../services/claudeQuotaRecovery.js";
+import { getDriftOwner } from "./accountRisk.js";
 
 // Share selection state across route bundles and development reloads.
 const selectionState = globalThis.__ninerouterAccountSelection ||= {
@@ -121,17 +122,24 @@ async function selectProviderCredentials(provider, excludeConnectionIds, model, 
       && (!options.authType || c.authType === options.authType));
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
 
+    // Preserve the original Codex session binding when strict drift reopen guards it
+    // so temporarily disabling the old account cannot overwrite it with a blocked fallback.
+    const lockedDriftOwner = providerId === "codex" ? getDriftOwner(sessionKey) : null;
     // A deleted or replaced connection cannot serve the old sticky session.
     const boundConnection = binding ? await getProviderConnectionById(binding.connectionId) : null;
     if (binding && !boundConnection) {
-      if (!apiKeyKey) await clearSessionBinding(sessionKey, providerId);
-      log.info("AUTH", `${provider} | cleared stale session binding ${binding.connectionId?.slice(0, 8) || "unknown"}`);
+      if (!apiKeyKey && !(lockedDriftOwner && binding.connectionId === lockedDriftOwner)) {
+        await clearSessionBinding(sessionKey, providerId);
+        log.info("AUTH", `${provider} | cleared stale session binding ${binding.connectionId?.slice(0, 8) || "unknown"}`);
+      }
       binding = null;
     }
     // A manually disabled account cannot serve its sessions. Persist the new
     // binding only after a replacement passes the usual availability filters.
     if (binding && (!boundConnection.isActive || !connections.some(c => c.id === binding.connectionId))) {
-      if (!apiKeyKey) await clearSessionBinding(sessionKey, providerId);
+      if (!apiKeyKey && !(lockedDriftOwner && binding.connectionId === lockedDriftOwner)) {
+        await clearSessionBinding(sessionKey, providerId);
+      }
       binding = null;
     }
 
@@ -351,7 +359,9 @@ async function selectProviderCredentials(provider, excludeConnectionIds, model, 
     const resolvedProxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
     if (apiKeyKey && !binding) await bindApiKey(apiKeyKey, providerId, connection.id, options.apiKeyRecordId);
     if (sessionKey && (apiKeyKey ? sessionBinding?.connectionId !== connection.id : !binding)) {
-      await bindSession(sessionKey, providerId, connection.id);
+      if (!(lockedDriftOwner && connection.id !== lockedDriftOwner)) {
+        await bindSession(sessionKey, providerId, connection.id);
+      }
     }
     let releaseSelection;
     if (apiKeyKey || sessionKey || options.fillFirst) {

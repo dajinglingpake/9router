@@ -22,7 +22,7 @@ import {
 } from "../services/concurrencyLimiter.js";
 import * as log from "../utils/logger.js";
 import { getRequestId, rejectChatRequest, buildConcurrencyMetadata, getProviderCapacityState } from "./requestContext.js";
-import { configureAccountRisk, inspectAccountRisk, waitForRiskInterval } from "./accountRisk.js";
+import { commitDriftOwner, configureAccountRisk, inspectAccountRisk, waitForRiskInterval } from "./accountRisk.js";
 import { getCodexRoutingPolicy } from "./routingPolicy.js";
 import { isCodexQuotaError, getAccountQuotaState, loadCodexQuotaSnapshot, formatCodexQuotaDetails } from "./quotaRouting.js";
 import { handleLocalCombo } from "./comboRouting.js";
@@ -160,6 +160,11 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
       request, credentials, caller: clientRawRequest, provider, sessionKey,
     });
     if (risk?.blocked) {
+      if (risk.blocked.action === "reopen") {
+        const message = "当前对话对应的账号已切换，为避免旧会话跨账号续聊触发风控降智，请直接新开一个对话继续使用。";
+        return rejectChatRequest(400, message, clientRawRequest, "router",
+          { "x-9router-risk-rule": risk.blocked.rule }, { skipHint: true });
+      }
       const seconds = Math.max(1, Math.ceil((risk.blocked.expiresAt - Date.now()) / 1000));
       const waitText = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
       let message;
@@ -349,6 +354,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
         });
       },
       onRequestSuccess: async () => {
+        commitDriftOwner(risk?.ctx);
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
@@ -364,6 +370,7 @@ export async function handleSingleModelChat(body, modelStr, clientRawRequest = n
     }
 
     if (result.success) {
+      commitDriftOwner(risk?.ctx);
       resumeAccountQueue(credentials.connectionId);
       const response = holdConcurrencyUntilResponseDone(result.response, () => {
         accountPermit.release();

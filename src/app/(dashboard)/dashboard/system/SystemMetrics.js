@@ -262,7 +262,7 @@ export default function SystemMetrics() {
         </div>
       </div>
 
-      <RiskGuards guards={metrics?.riskGuards} onRelease={riskGuards => {
+      <RiskGuards guards={metrics?.riskGuards} driftOwnerCount={metrics?.driftOwnerCount} onRelease={riskGuards => {
         setMetrics(previous => ({ ...previous, riskGuards }));
         setRefreshTick(value => value + 1);
       }} />

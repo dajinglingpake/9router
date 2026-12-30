@@ -5,9 +5,9 @@ import { getActiveRequests, getRuntimeRequestErrors } from "@/lib/usageDb.js";
 import { getRecentUsageOutcomes } from "@/lib/db/repos/usageRepo.js";
 import fs from "node:fs/promises";
 import { getTrafficSnapshot } from "@/lib/runtimeTraffic.js";
-import { getRiskGuards } from "@/sse/local/accountRisk.js";
+import { configureAccountRisk, getDriftOwnerCount, getRiskGuards } from "@/sse/local/accountRisk.js";
 import { getConcurrencySnapshot } from "@/sse/services/concurrencyLimiter.js";
-import { getProviderConnections, getApiKeys } from "@/lib/localDb";
+import { getProviderConnections, getApiKeys, getSettings } from "@/lib/localDb";
 import { getRequestErrorInfo } from "@/lib/requestErrorInfo.js";
 import { getModelRequestStats, getModelRequestErrors } from "@/lib/runtimeModelStats.js";
 import { getRecentRequestErrorCount } from "@/lib/db/repos/requestErrorsRepo.js";
@@ -129,6 +129,8 @@ async function getSystemMetrics() {
   const systemTotal = os.totalmem();
   const systemFree = os.freemem();
 
+  const settings = await getSettings();
+  configureAccountRisk(settings.accountRisk);
   return {
     pid: process.pid,
     node: process.version,
@@ -156,6 +158,7 @@ async function getSystemMetrics() {
     traffic: getTrafficSnapshot(),
     concurrencyLimits,
     riskGuards: getRiskGuards(),
+    driftOwnerCount: getDriftOwnerCount(),
     runtime: { threads: await getThreadCount() },
     requestStats: { ...requestStats, errorCount: await getRecentRequestErrorCount(), outputTokensPerSecond: undefined },
     requestErrors,

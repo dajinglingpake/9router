@@ -7,7 +7,7 @@ import { RISK_TITLES } from "@/shared/utils/accountRiskConfig.js";
 
 const scopeNames = { account: "Account protection", apiKey: "API Key protection", session: "Session protection" };
 
-export default function RiskGuards({ guards, onRelease }) {
+export default function RiskGuards({ guards, driftOwnerCount = 0, onRelease }) {
   const [releasing, setReleasing] = useState(null);
   const [error, setError] = useState(false);
   async function release(id) {
@@ -27,11 +27,16 @@ export default function RiskGuards({ guards, onRelease }) {
     </div>
     {!guards ? <p className="mt-2 text-sm text-text-muted">Loading protections…</p>
       : !guards.length && <p className="mt-2 text-sm text-text-muted">No active slowdowns or blocks.</p>}
+    {driftOwnerCount > 0 && <p className="mt-2 text-xs text-text-muted">
+      <span>Tracked session bindings</span>{" "}
+      <span data-i18n-skip>{driftOwnerCount}</span>{" · "}
+      <span>retained up to 7 days idle</span>
+    </p>}
     {guards?.map(guard => <div key={guard.id} className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3">
       <div className="min-w-0 space-y-1 break-words">
         <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-          <span className={`rounded-full px-2 py-1 text-xs ${guard.action === "block" ? "bg-red-500/10 text-red-600" : "bg-amber-500/10 text-amber-700 dark:text-amber-400"}`}>
-            {guard.action === "block" ? "Temporary block" : "Temporary slowdown"}
+          <span className={`rounded-full px-2 py-1 text-xs ${guard.action === "block" || guard.action === "reopen" ? "bg-red-500/10 text-red-600" : "bg-amber-500/10 text-amber-700 dark:text-amber-400"}`}>
+            {guard.action === "reopen" ? "Require new chat" : guard.action === "block" ? "Temporary block" : "Temporary slowdown"}
           </span>
           <span>{RISK_TITLES[guard.rule]}</span>
           <span className="text-xs text-text-muted">{scopeNames[guard.scope]}</span>
@@ -43,7 +48,9 @@ export default function RiskGuards({ guards, onRelease }) {
         </p>
         <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-text-muted">
           {guard.intervalMs && <span><span>Minimum interval</span> {guard.intervalMs} <span>ms</span></span>}
-          <span><span>Automatic release</span> <time dateTime={new Date(guard.expiresAt).toISOString()}>{new Date(guard.expiresAt).toLocaleString()}</time></span>
+          {guard.expiresAt == null
+            ? <span>Stays active until released or expired (7 days idle)</span>
+            : <span><span>Automatic release</span> <time dateTime={new Date(guard.expiresAt).toISOString()}>{new Date(guard.expiresAt).toLocaleString()}</time></span>}
         </p>
       </div>
       <Button variant="outline" size="sm" disabled={!!releasing} loading={releasing === guard.id} onClick={() => release(guard.id)}>Release now</Button>

@@ -22,13 +22,25 @@ const scopes = [
   { value: "account", label: "Per account" }, { value: "apiKey", label: "Per API Key" },
   { value: "both", label: "Account and API Key separately" },
 ];
-const actions = [{ value: "block", label: "Block new accounts for this session" }, { value: "cooldown", label: "Slow down this session" }];
+const actions = [
+  { value: "block", label: "Block new accounts for this session" },
+  { value: "cooldown", label: "Slow down this session" },
+  { value: "reopen", label: "Force old sessions to start a new chat" },
+];
 
 function RiskRule({ rule, value, change }) {
-  const protect = value.mode === "protect";
+  const protect = value.mode === "protect" || value.mode === "protectOnly";
   const action = rule === "multiIp" ? "block" : value.action || "cooldown";
-  const protectLabel = rule === "drift" ? "Alert and protect" : action === "block" ? "Alert and block" : "Alert and slow down";
-  const options = [{ value: "off", label: "Off" }, { value: "alert", label: "Alert only" }, { value: "protect", label: protectLabel }];
+  const strictReopen = rule === "drift" && protect && action === "reopen";
+  const protectLabel = rule === "drift"
+    ? (action === "reopen" ? "Alert and require new chat" : "Alert and protect")
+    : action === "block" ? "Alert and block" : "Alert and slow down";
+  const options = [
+    { value: "off", label: "Off" },
+    { value: "alert", label: "Alert only" },
+    { value: "protectOnly", label: "Protect only (no alert)" },
+    { value: "protect", label: protectLabel },
+  ];
   const number = key => {
     const [min, max] = riskBounds(rule, key);
     return <Input key={key} label={key === "threshold" ? thresholds[rule] : fields[key]} type="number"
@@ -43,16 +55,17 @@ function RiskRule({ rule, value, change }) {
         <p className="mt-1 text-xs leading-relaxed text-text-muted">{descriptions[rule]}</p>
       </div>
       <Select aria-labelledby={`risk-${rule}`} options={options} value={value.mode}
-        className="shrink-0 sm:w-52" onChange={event => change("mode", event.target.value)} />
+        className="shrink-0 sm:w-56" onChange={event => change("mode", event.target.value)} />
     </div>
     {value.mode !== "off" && <div className="grid grid-cols-1 items-end gap-3 rounded-xl bg-surface-2 p-3 sm:grid-cols-2">
       {value.scope && <Select className="sm:col-span-2" label="Monitor by" options={scopes} value={value.scope}
         onChange={event => change("scope", event.target.value)} />}
-      {rule === "frequency" ? ["hourlyRequests", "lowRequests", "windowSeconds", "maxGapSeconds"].map(number)
-        : ["threshold", "windowSeconds"].map(number)}
+      {!strictReopen && (rule === "frequency" ? ["hourlyRequests", "lowRequests", "windowSeconds", "maxGapSeconds"].map(number)
+        : ["threshold", "windowSeconds"].map(number))}
       {protect && rule === "drift" && <Select className="sm:col-span-2" label="Protection" options={actions} value={value.action}
         onChange={event => change("action", event.target.value)} />}
-      {protect && number("durationMinutes")}
+      {strictReopen && <p className="sm:col-span-2 text-xs leading-relaxed text-text-muted">Each Codex session stays bound to its first account for 7 days (persisted across restarts). Switching accounts blocks old sessions with HTTP 400 and asks the user to start a new chat; new chats work on the new account immediately.</p>}
+      {protect && !strictReopen && number("durationMinutes")}
       {protect && action === "cooldown" && number("intervalMs")}
     </div>}
   </section>;
@@ -101,12 +114,12 @@ export default function AccountRiskSettings({ wecomEnabled }) {
       <h2 id="account-risk-title" className="text-lg font-semibold">Account risk monitoring</h2>
       <Link className="text-sm font-medium text-primary hover:underline" href="/dashboard/system#risk-guards">View active protections</Link>
     </div>
-    <p className="mt-2 text-sm leading-relaxed text-text-muted">Each rule uses a rolling window. Protections end automatically and can be lifted early on the system status page.</p>
+    <p className="mt-2 text-sm leading-relaxed text-text-muted">Protections can be viewed and lifted early on the system status page. Temporary rules use a rolling window and release automatically.</p>
     {!loaded && !error && <p role="status" className="mt-3 text-sm">Loading risk rules…</p>}
     {loaded && <form onSubmit={save}>
       <p className="mb-4 mt-2 text-xs leading-relaxed text-text-muted">{(wecomEnabled ?? loaded.notificationsEnabled)
         ? "Alerts use the WeCom bot and repeat interval above. Each message identifies the caller by @API Key name."
-        : "WeCom alerts are off. Enable them above to receive messages. Temporary protections work independently."}</p>
+        : "WeCom alerts are off. Enable them above to receive messages. Protections work independently."}</p>
       <fieldset disabled={busy} className="min-w-0">
         {RISK_RULES.map(rule => <RiskRule key={rule} rule={rule} value={loaded.config[rule]}
           change={(key, value) => change(rule, key, value)} />)}

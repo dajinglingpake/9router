@@ -6,7 +6,7 @@ import Button from "@/shared/components/Button";
 import { ConfirmModal } from "@/shared/components/Modal";
 import AccountQualityBadge from "@/shared/components/AccountQualityBadge";
 import AccountPlanBadge from "@/shared/components/AccountPlanBadge";
-import { resolveCodexOutputTokPerSec } from "@/shared/utils/codexRouting.js";
+import { ensureFingerprintProbabilities, resolveCodexOutputTokPerSec } from "@/shared/utils/codexRouting.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
@@ -334,12 +334,10 @@ function FieldRow({ label, children, mono = true, breakAll = false }) {
   );
 }
 
-function CandidateBar({ item, index, maxScore, calibrated, requestedModel, isTopMismatch, t }) {
-  const pct = calibrated && typeof item.probability === "number"
+function CandidateBar({ item, index, requestedModel, isTopMismatch, t }) {
+  const pct = typeof item.probability === "number" && Number.isFinite(item.probability)
     ? item.probability * 100
-    : maxScore > 0 && typeof item.score === "number"
-      ? Math.max(0, (item.score / maxScore) * 100)
-      : 0;
+    : 0;
   const width = Math.min(100, Math.max(pct > 0 ? 1.5 : 0, pct));
   const isRequested = item.model === requestedModel;
   const isTop = index === 0;
@@ -363,11 +361,9 @@ function CandidateBar({ item, index, maxScore, calibrated, requestedModel, isTop
             )}
           </span>
           <span className="shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
-            {calibrated && typeof item.probability === "number"
+            {typeof item.probability === "number" && Number.isFinite(item.probability)
               ? `${(item.probability * 100).toFixed(2)}%`
-              : typeof item.score === "number"
-                ? t.scoreLabel(item.score)
-                : "—"}
+              : "—"}
           </span>
         </div>
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
@@ -388,12 +384,10 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
   const verdictStyle = VERDICT_STYLES[verdict] || VERDICT_STYLES.unchecked;
   const rawHeaderEntries = result?.rawHeaders ? Object.entries(result.rawHeaders) : [];
   const mismatch = verdict === "model_mismatch";
-  const fp = result?.fingerprint || null;
+  const fp = result?.fingerprint ? ensureFingerprintProbabilities(result.fingerprint) : null;
   const candidates = Array.isArray(fp?.candidates) ? fp.candidates : [];
-  const calibrated = fp?.probabilityStatus === "reference_calibrated" && fp?.probability != null;
   const top5 = candidates.slice(0, 5);
   const rest = candidates.slice(5);
-  const maxScore = candidates[0]?.score || 1;
   const requestedModel = result?.expectedModel || result?.requestedModel || "";
   const effortMap = EFFORT_LABELS[locale === "en" ? "en" : "zh-CN"];
   const hasSafetySignal = Boolean(
@@ -413,12 +407,13 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
       !Number.isFinite(result.outputTokPerSec)
     )
   );
-  const compactStat = fp?.prediction
-    ? calibrated
-      ? `${(fp.probability * 100).toFixed(2)}%`
-      : fp.rankingScore != null
-        ? `${fp.usedOutputs}/${fp.expectedOutputs} · ${t.scoreLabel(fp.rankingScore)}`
-        : `${fp.usedOutputs}/${fp.expectedOutputs}`
+  const topProbability = typeof fp?.probability === "number" && Number.isFinite(fp.probability)
+    ? fp.probability
+    : typeof candidates[0]?.probability === "number" && Number.isFinite(candidates[0].probability)
+      ? candidates[0].probability
+      : null;
+  const compactStat = fp?.prediction && topProbability !== null
+    ? `${(topProbability * 100).toFixed(2)}%`
     : null;
   const checkedCompact = formatCheckedAtCompact(result?.checkedAt, locale);
 
@@ -433,7 +428,6 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
     } else if (fp?.expectedOutputs > 0) {
       const used = fp.usedOutputs ?? 0;
       sampleValue = `${used}/${fp.expectedOutputs}`;
-      sampleSub = calibrated ? t.metricSamplesCal : used < fp.expectedOutputs ? t.metricSamplesPartial : t.metricSamplesRaw;
       sampleDanger = used === 0;
     } else if (typeof result.totalSamples === "number" && result.totalSamples > 0) {
       const ok = result.okSamples ?? 0;
@@ -520,8 +514,8 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
                 )}
               </div>
               {fp?.prediction ? (
-                <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
-                  {calibrated ? t.calibratedTag(fp.usedOutputs, fp.expectedOutputs) : t.partialTag(fp.usedOutputs, fp.expectedOutputs)}
+                <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-text-muted">
+                  {fp.usedOutputs}/{fp.expectedOutputs}
                 </span>
               ) : isProtocolOnly ? (
                 <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
@@ -537,8 +531,6 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
                     key={item.model}
                     item={item}
                     index={idx}
-                    maxScore={maxScore}
-                    calibrated={calibrated}
                     requestedModel={requestedModel}
                     isTopMismatch={mismatch}
                     t={t}
@@ -562,11 +554,9 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
                             )}
                           </span>
                           <span className="shrink-0 tabular-nums text-text-muted">
-                            {calibrated && typeof item.probability === "number"
+                            {typeof item.probability === "number" && Number.isFinite(item.probability)
                               ? `${(item.probability * 100).toFixed(2)}%`
-                              : typeof item.score === "number"
-                                ? t.scoreLabel(item.score)
-                                : "—"}
+                              : "—"}
                           </span>
                         </div>
                       ))}

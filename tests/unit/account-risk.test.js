@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({ settings: {}, meta: new Map(), post: vi.fn() }));
@@ -13,7 +16,8 @@ vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => ({
 
 import { RISK_DEFAULTS, normalizeRiskConfig } from "@/shared/utils/accountRiskConfig.js";
 import { GET, PATCH, DELETE } from "@/app/api/settings/account-risk/route.js";
-import { configureAccountRisk, inspectAccountRisk, recordRiskResponse, waitForRiskInterval, getRiskGuards, releaseRiskGuard } from "@/sse/local/accountRisk.js";
+import { configureAccountRisk, inspectAccountRisk, recordRiskResponse, waitForRiskInterval, getRiskGuards, releaseRiskGuard, getDriftOwnerCount, commitDriftOwner, flushDriftOwners, DRIFT_OWNER_MAX_ENTRIES, DRIFT_OWNER_TTL_MS, DRIFT_OWNER_TOUCH_INTERVAL_MS, DRIFT_OWNER_RETRY_BACKOFF_MS } from "@/sse/local/accountRisk.js";
+import { getRequestErrorInfo } from "@/lib/requestErrorInfo.js";
 import { queueAlert } from "@/lib/alerts/wecom.js";
 import { getSessionRoutingKey } from "@/sse/services/sessionRouting.js";
 import { handleComboChat } from "open-sse/services/combo.js";
@@ -44,9 +48,13 @@ function visit({ id = "A", key = "K1", ip = ip1, level = "high", provider = "cod
 const received = (result, options) => recordRiskResponse(visit(options).ctx, result);
 const advance = ms => vi.setSystemTime(Date.now() + ms);
 
+let tmpDataDir;
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-12-27T08:00:00Z"));
+  tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-risk-test-"));
+  vi.stubEnv("DATA_DIR", tmpDataDir);
   db.meta.clear();
   db.post.mockReset().mockResolvedValue({ ok: true, json: async () => ({ errcode: 0 }) });
   db.settings = { wecomAlerts: { enabled: true, webhookUrl, cooldownMinutes: 10 } };
@@ -54,9 +62,14 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await flush();
+  await flushDriftOwners();
   configureAccountRisk({});
   vi.unstubAllEnvs();
   vi.useRealTimers();
+  if (tmpDataDir) {
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    tmpDataDir = null;
+  }
 });
 
 describe("account risk settings", () => {
@@ -521,5 +534,293 @@ describe("WeCom delivery and fail-open", () => {
     expect(configureAccountRisk({ drift: { mode: "unknown" } })).toBe(false);
     expect(inspectAccountRisk(db.settings, { get credentials() { throw new Error("unexpected"); } })).toBeUndefined();
     expect(() => recordRiskResponse(visit().ctx, { get status() { throw new Error("unexpected"); } })).not.toThrow();
+  });
+});
+
+describe("protectOnly mode and persistent drift reopen", () => {
+  const ownerFile = () => path.join(tmpDataDir, "drift-session-owners.json");
+
+  it("enforces protectOnly for all rules with zero WeCom notifications even when alerts are enabled", async () => {
+    configure({
+      frequency: { mode: "protectOnly", scope: "apiKey", hourlyRequests: 2 },
+      upstream: { mode: "protectOnly", threshold: 1 },
+      multiIp: { mode: "protectOnly", threshold: 2 },
+      drift: { mode: "protectOnly", action: "block" },
+    });
+    visit({ id: "A", ip: ip1 });
+    expect(visit({ id: "A", ip: ip2 }).blocked).toMatchObject({ rule: "multiIp", action: "block" });
+    expect(visit({ id: "B", session: "s-drift", key: "K2" }).blocked).toBeUndefined();
+    expect(visit({ id: "C", session: "s-drift", key: "K2" }).blocked).toMatchObject({ rule: "drift", action: "block" });
+    visit({ id: "A", ip: ip1, key: "K4", session: "s-freq-1" });
+    visit({ id: "A", ip: ip1, key: "K4", session: "s-freq-2" });
+    received({ status: 429 }, { id: "D", key: "K3", session: "s-up" });
+    await flush();
+    expect(getRiskGuards().map(g => g.rule).sort()).toEqual(["drift", "frequency", "multiIp", "upstream"]);
+    expect(db.post).not.toHaveBeenCalled();
+    // Direct queueAlert double-check also refuses protectOnly rules.
+    expect(await queueAlert({ key: "risk:drift:direct", type: "risk", riskRule: "drift", content: "should not send" })).toBe(false);
+    expect(db.post).not.toHaveBeenCalled();
+  });
+
+  it("accepts protectOnly and reopen, keeps old configs 100% compatible", async () => {
+    expect((await patch({ drift: { mode: "protect" } })).ok).toBe(true);
+    expect((await (await GET()).json()).config.drift).toMatchObject({ mode: "protect", action: "block" });
+    expect((await patch({ drift: { mode: "protectOnly", action: "reopen" } })).ok).toBe(true);
+    expect((await (await GET()).json()).config.drift).toMatchObject({ mode: "protectOnly", action: "reopen" });
+    expect((await patch({ drift: { mode: "off" } })).ok).toBe(true);
+    expect((await (await GET()).json()).config.drift).toMatchObject({ mode: "off", action: "reopen" });
+    expect((await patch({ frequency: { mode: "protectOnly" } })).ok).toBe(true);
+    expect((await (await GET()).json()).config.frequency.mode).toBe("protectOnly");
+  });
+
+  it("persists first-owner digest, blocks after 5m/10m/restart, allows new session and original account, and never leaks raw ids", async () => {
+    configure({ drift: { mode: "protectOnly", action: "reopen" } });
+    // First-turn inspect alone is read-only until upstream succeeds (prevents retry self-kill).
+    const first = visit({ id: "A", session: cache });
+    expect(first.blocked).toBeUndefined();
+    expect(getDriftOwnerCount()).toBe(0);
+    // Retrying on B before A succeeds is allowed.
+    const retryOnB = visit({ id: "B", session: cache });
+    expect(retryOnB.blocked).toBeUndefined();
+    // Commit on A (simulating A succeeded upstream).
+    expect(commitDriftOwner(first.ctx)).toBe(true);
+    await flushDriftOwners();
+    expect(getDriftOwnerCount()).toBe(1);
+    const rawDisk = fs.readFileSync(ownerFile(), "utf8");
+    expect(rawDisk).not.toContain(cache);
+    expect(rawDisk).not.toContain("private-token");
+    expect(rawDisk).not.toContain("private-key");
+    const parsed = JSON.parse(rawDisk);
+    expect(parsed.version).toBe(1);
+    expect(Object.keys(parsed.entries)).toEqual([getSessionRoutingKey({}, { prompt_cache_key: cache }, "K1")]);
+    expect(Object.values(parsed.entries)[0]).toMatchObject({ c: "A" });
+
+    // Non-digest raw session string passed directly is hashed before persistence and guard labeling.
+    const rawRes = inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "A", connectionName: "账号A" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "测试", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: "raw-unhashed-session-secret",
+    });
+    commitDriftOwner(rawRes.ctx);
+    await flushDriftOwners();
+    expect(fs.readFileSync(ownerFile(), "utf8")).not.toContain("raw-unhashed-session-secret");
+    const rawBlocked = inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "B", connectionName: "账号B" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "测试", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: "raw-unhashed-session-secret",
+    });
+    expect(rawBlocked.blocked).toMatchObject({ rule: "drift", action: "reopen" });
+    expect(rawBlocked.blocked.session).not.toContain("raw-unhashed");
+    releaseRiskGuard(rawBlocked.blocked.id);
+    await flushDriftOwners();
+    const rawRebind = inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "A", connectionName: "账号A" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "测试", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: "raw-unhashed-session-secret",
+    });
+    commitDriftOwner(rawRebind.ctx);
+    await flushDriftOwners();
+
+    // Past 5 minutes and 10 minutes: still blocked on account B.
+    advance(5 * 60 * 1000 + 1000);
+    expect(visit({ id: "B", session: cache }).blocked).toMatchObject({ rule: "drift", action: "reopen", expiresAt: null });
+    advance(10 * 60 * 1000);
+    expect(visit({ id: "B", session: cache }).blocked).toMatchObject({ rule: "drift", action: "reopen", expiresAt: null });
+    // Original account A remains allowed.
+    expect(visit({ id: "A", session: cache }).blocked).toBeUndefined();
+    // New session works immediately on account B.
+    expect(visit({ id: "B", session: "brand-new-chat" }).blocked).toBeUndefined();
+    await flush();
+    expect(db.post).not.toHaveBeenCalled();
+
+    // Simulate container restart by dropping in-memory state and re-importing module.
+    await flushDriftOwners();
+    delete globalThis.__ninerouterAccountRisk;
+    vi.resetModules();
+    const restarted = await import("@/sse/local/accountRisk.js");
+    restarted.configureAccountRisk(db.settings.accountRisk);
+    expect(restarted.getDriftOwnerCount()).toBe(2);
+    const blockedAfterRestart = restarted.inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "B", connectionName: "账号B", accessToken: "private-token" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "李伟业", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: getSessionRoutingKey({}, { prompt_cache_key: cache }, "K1"),
+    });
+    expect(blockedAfterRestart.blocked).toMatchObject({ rule: "drift", action: "reopen", expiresAt: null });
+    expect(restarted.getRiskGuards()).toHaveLength(1);
+
+    // Switching between protect and protectOnly preserves persisted owners.
+    db.settings.accountRisk = normalizeRiskConfig({ drift: { mode: "protect", action: "reopen" } });
+    restarted.configureAccountRisk(db.settings.accountRisk);
+    expect(restarted.getDriftOwnerCount()).toBe(2);
+    const alertBlocked = restarted.inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "B", connectionName: "账号B" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "李伟业", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: getSessionRoutingKey({}, { prompt_cache_key: cache }, "K1"),
+    });
+    expect(alertBlocked.blocked).toMatchObject({ rule: "drift", action: "reopen", expiresAt: null });
+    await flush();
+    expect(db.post).toHaveBeenCalledOnce();
+    expect(messages()[0].content).toContain("强制重开新对话");
+
+    // Manual release clears both the active guard and persisted owner binding.
+    restarted.releaseRiskGuard(alertBlocked.blocked.id);
+    await restarted.flushDriftOwners();
+    expect(restarted.getRiskGuards()).toEqual([]);
+    expect(restarted.getDriftOwnerCount()).toBe(1);
+    const rebound = restarted.inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "B", connectionName: "账号B" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "李伟业", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: getSessionRoutingKey({}, { prompt_cache_key: cache }, "K1"),
+    });
+    expect(rebound.blocked).toBeUndefined();
+    restarted.commitDriftOwner(rebound.ctx);
+    await restarted.flushDriftOwners();
+    expect(restarted.getDriftOwnerCount()).toBe(2);
+  });
+
+  it("enforces bounded LRU capacity, 7-day TTL expiration, and synced reopen guard cleanup", async () => {
+    const base = Date.now() - 10 * 60 * 1000;
+    const entries = {};
+    for (let i = 0; i < DRIFT_OWNER_MAX_ENTRIES; i++) {
+      const digest = getSessionRoutingKey({}, { prompt_cache_key: `sess-${i}` }, "K1");
+      entries[digest] = { c: "A", b: base + i, u: base + i };
+    }
+    fs.writeFileSync(ownerFile(), JSON.stringify({ version: 1, entries }), "utf8");
+    delete globalThis.__ninerouterAccountRisk;
+    vi.resetModules();
+    const fresh = await import("@/sse/local/accountRisk.js");
+    fresh.configureAccountRisk(normalizeRiskConfig({ drift: { mode: "protectOnly", action: "reopen" } }));
+    const sendAs = (id, session) => fresh.inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: id, connectionName: "账号" + id },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "李伟业", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: getSessionRoutingKey({}, { prompt_cache_key: session }, "K1"),
+    });
+    expect(fresh.getDriftOwnerCount()).toBe(DRIFT_OWNER_MAX_ENTRIES);
+    // Trigger a reopen guard for sess-1 (the next LRU eviction victim).
+    expect(sendAs("B", "sess-1").blocked).toMatchObject({ rule: "drift", action: "reopen" });
+    expect(fresh.getRiskGuards()).toHaveLength(1);
+    // Keep sess-0 hot before committing one more session, so sess-1 AND its guard are evicted.
+    expect(sendAs("A", "sess-0").blocked).toBeUndefined();
+    const overflow = sendAs("A", "sess-overflow");
+    expect(overflow.blocked).toBeUndefined();
+    fresh.commitDriftOwner(overflow.ctx);
+    await fresh.flushDriftOwners();
+    expect(fresh.getDriftOwnerCount()).toBe(DRIFT_OWNER_MAX_ENTRIES);
+    expect(fresh.getRiskGuards()).toEqual([]);
+    const saved = JSON.parse(fs.readFileSync(ownerFile(), "utf8"));
+    expect(Object.keys(saved.entries)).toHaveLength(DRIFT_OWNER_MAX_ENTRIES);
+    // Hot sess-0 still blocks switching to B; evicted sess-1 can bind fresh to B.
+    expect(sendAs("B", "sess-0").blocked).toMatchObject({ rule: "drift", action: "reopen" });
+    expect(fresh.getRiskGuards()).toHaveLength(1);
+    expect(sendAs("B", "sess-1").blocked).toBeUndefined();
+
+    // After 7 days idle, sess-0 and its guard both expire and flush cleanly to disk.
+    advance(DRIFT_OWNER_TTL_MS + 1);
+    expect(fresh.getRiskGuards()).toEqual([]);
+    await fresh.flushDriftOwners();
+    expect(sendAs("B", "sess-0").blocked).toBeUndefined();
+    expect(fresh.getDriftOwnerCount()).toBe(0);
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries).toEqual({});
+  });
+
+  it("refreshes savedU during frequent active turns, flushes empty map on final expiry, and backs off on write errors", async () => {
+    configure({ drift: { mode: "protectOnly", action: "reopen" } });
+    const digest = getSessionRoutingKey({}, { prompt_cache_key: "active-chat" }, "K1");
+    const t0 = Date.now();
+    commitDriftOwner(visit({ id: "A", session: "active-chat" }).ctx);
+    await flushDriftOwners();
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries[digest].u).toBe(t0);
+
+    // Send messages every 60s (< 5m interval) for 6 minutes.
+    for (let i = 1; i <= 4; i++) {
+      advance(60 * 1000);
+      visit({ id: "A", session: "active-chat" });
+      await flushDriftOwners();
+    }
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries[digest].u).toBe(t0);
+    advance(60 * 1000); // 5 minutes since savedU
+    visit({ id: "A", session: "active-chat" });
+    await flushDriftOwners();
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries[digest].u).toBe(t0 + DRIFT_OWNER_TOUCH_INTERVAL_MS);
+
+    // Write failure backoff: force write error and confirm no write storm within 60s.
+    const writeSpy = vi.spyOn(fs.promises, "writeFile").mockRejectedValue(new Error("ENOSPC"));
+    advance(DRIFT_OWNER_TOUCH_INTERVAL_MS);
+    visit({ id: "A", session: "active-chat" });
+    await flushDriftOwners();
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    visit({ id: "A", session: "active-chat" });
+    await flushDriftOwners();
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    // In-memory protection continues working despite disk failure.
+    expect(visit({ id: "B", session: "active-chat" }).blocked).toMatchObject({ rule: "drift", action: "reopen" });
+    // After backoff expires, disk write resumes and succeeds.
+    writeSpy.mockRestore();
+    advance(DRIFT_OWNER_RETRY_BACKOFF_MS);
+    visit({ id: "A", session: "active-chat" });
+    await flushDriftOwners();
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries[digest].u).toBe(t0 + 2 * DRIFT_OWNER_TOUCH_INTERVAL_MS + DRIFT_OWNER_RETRY_BACKOFF_MS);
+
+    // Final expiry via sweep() flushes an empty entries map to disk.
+    advance(DRIFT_OWNER_TTL_MS + 1);
+    visit({ id: "A", session: null });
+    await flushDriftOwners();
+    expect(JSON.parse(fs.readFileSync(ownerFile(), "utf8")).entries).toEqual({});
+  });
+
+  it("classifies router HTTP 400 drift reopen rejections as client risk blocks", () => {
+    const info = getRequestErrorInfo({
+      status: "FAILED 400",
+      source: "router",
+      message: "当前对话对应的账号已切换，为避免旧会话跨账号续聊触发风控降智，请直接新开一个对话继续使用。",
+    });
+    expect(info).toEqual({
+      category: "client",
+      summary: "风控拦截：旧会话跨账号，请新开对话",
+      statusCode: 400,
+    });
+    expect(getRequestErrorInfo({ status: "FAILED 400", source: "router", message: "other" })).toMatchObject({
+      category: "client",
+      summary: "请求被路由策略拒绝",
+    });
+  });
+
+  it("continues rejecting old sessions past MAX_GUARDS_PER_RULE and fails open on corrupt store", async () => {
+    configure({ drift: { mode: "protectOnly", action: "reopen" } });
+    for (let i = 0; i < 260; i++) {
+      const first = visit({ id: "A", session: `mass-${i}` });
+      commitDriftOwner(first.ctx);
+      expect(visit({ id: "B", session: `mass-${i}` }).blocked).toMatchObject({ rule: "drift", action: "reopen" });
+    }
+    await flushDriftOwners();
+    expect(getRiskGuards()).toHaveLength(256);
+
+    // Corrupt store on restart fails open cleanly.
+    fs.writeFileSync(ownerFile(), "{not-valid-json", "utf8");
+    delete globalThis.__ninerouterAccountRisk;
+    vi.resetModules();
+    const restarted = await import("@/sse/local/accountRisk.js");
+    expect(restarted.configureAccountRisk(db.settings.accountRisk)).toBe(true);
+    expect(restarted.getDriftOwnerCount()).toBe(0);
+    expect(restarted.inspectAccountRisk(db.settings, {
+      request: {}, provider: "codex",
+      credentials: { connectionId: "B", connectionName: "账号B" },
+      caller: { apiKeyRecordId: "K1", apiKeyName: "李伟业", clientIp: ip1, thinkingLevel: "high" },
+      sessionKey: getSessionRoutingKey({}, { prompt_cache_key: "mass-0" }, "K1"),
+    }).blocked).toBeUndefined();
+  });
+
+  it("never falls back across combo models on a drift HTTP 400 response", async () => {
+    const rejected = new Response(null, { status: 400, headers: { "x-9router-risk-rule": "drift" } });
+    const handleSingleModel = vi.fn().mockResolvedValue(rejected);
+    expect(await handleComboChat({ body: {}, models: ["a", "b"], handleSingleModel, log: { info: vi.fn() } })).toBe(rejected);
+    expect(handleSingleModel).toHaveBeenCalledOnce();
   });
 });

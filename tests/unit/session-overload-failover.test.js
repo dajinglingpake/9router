@@ -181,6 +181,66 @@ describe("risk protection in the Codex dispatch path", () => {
     expect(getRiskGuards()[0].session).toBe(sessionKey("session-a").slice(0, 12));
   });
 
+  it("blocks old sessions with non-retryable HTTP 400 in protectOnly reopen mode without calling the new account", async () => {
+    const a = await account("strict-original");
+    const { getRiskGuards, getDriftOwnerCount, releaseRiskGuard, flushDriftOwners } = await import("@/sse/local/accountRisk.js");
+    const { getSessionBinding } = await import("@/sse/services/sessionRouting.js");
+    await db.updateSettings({ accountRisk: { drift: { mode: "protectOnly", action: "reopen" } } });
+    upstream.mockResolvedValue(success());
+    expect((await send("strict-session-a")).status).toBe(200);
+    await flushDriftOwners();
+    await account("strict-replacement");
+    await db.updateProviderConnection(a.id, { isActive: false });
+    const blocked = await send("strict-session-a");
+    expect(blocked.status).toBe(400);
+    expect(blocked.headers.get("retry-after")).toBeNull();
+    expect(blocked.headers.get("x-9router-risk-rule")).toBe("drift");
+    expect(blocked.headers.get("x-9router-error-source")).toBe("router");
+    expect((await blocked.json()).error.message).toBe(
+      "当前对话对应的账号已切换，为避免旧会话跨账号续聊触发风控降智，请直接新开一个对话继续使用。"
+    );
+    // Original SQLite session binding must stay pinned to A while reopen blocks B.
+    expect((await getSessionBinding(sessionKey("strict-session-a"), "codex"))?.connectionId).toBe(a.id);
+    expect(upstream).toHaveBeenCalledOnce();
+    // Re-enabling original account A resumes the session seamlessly.
+    await db.updateProviderConnection(a.id, { isActive: true });
+    expect((await send("strict-session-a")).status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    // Disabling A again blocks B; brand-new session B succeeds immediately on B.
+    await db.updateProviderConnection(a.id, { isActive: false });
+    expect((await send("strict-session-b")).status).toBe(200);
+    expect(upstream).toHaveBeenCalledTimes(3);
+    expect(getRiskGuards()).toMatchObject([{ rule: "drift", action: "reopen", expiresAt: null, session: sessionKey("strict-session-a").slice(0, 12) }]);
+    expect(getDriftOwnerCount()).toBeGreaterThanOrEqual(2);
+    releaseRiskGuard(getRiskGuards()[0].id);
+    await flushDriftOwners();
+  });
+
+  it("does not self-block a brand-new session when its first account fails and retries onto another account", async () => {
+    const a = await account("retry-first");
+    const b = await account("retry-second");
+    const { getDriftOwner, flushDriftOwners } = await import("@/sse/local/accountRisk.js");
+    await db.updateSettings({
+      accountRisk: { drift: { mode: "protectOnly", action: "reopen" } },
+      localCodexRouting: { accountStrategy: "least-loaded", quotaFailover: true },
+    });
+    // First attempt picks A, hits quota exhaustion, retries onto B -> succeeds and locks to B.
+    upstream
+      .mockResolvedValueOnce({ status: 429, error: "You hit your usage limit", response: new Response(null, { status: 429 }) })
+      .mockResolvedValueOnce(success());
+    expect((await send("retry-new-session")).status).toBe(200);
+    await flushDriftOwners();
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(getDriftOwner(sessionKey("retry-new-session"))).toBe(b.id);
+    // Later switching away from B to a healthy replacement C is blocked with HTTP 400.
+    await account("retry-third");
+    await db.updateProviderConnection(b.id, { isActive: false });
+    const blocked = await send("retry-new-session");
+    expect(blocked.status).toBe(400);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(a.id).not.toBe(b.id);
+  });
+
   it("distinguishes an upstream 429 from the subsequent account cooldown response", async () => {
     await account("limited");
     const { getRiskGuards } = await import("@/sse/local/accountRisk.js");

@@ -3,6 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { DATA_DIR } from "@/lib/dataDir";
+import { ensureFingerprintProbabilities } from "@/shared/utils/codexRouting.js";
 
 const require = createRequire(import.meta.url);
 const state = globalThis.__ninerouterLmfpdState ||= {
@@ -120,8 +121,11 @@ export function normalizeFingerprintAnalysis(analysis, { expectedOutputs = 3, bu
         probability: typeof item.probability === "number" && Number.isFinite(item.probability) ? Number(item.probability.toFixed(6)) : null,
       }))
     : [];
+  const calibrationTau = typeof analysis.calibration?.tau === "number" && Number.isFinite(analysis.calibration.tau)
+    ? analysis.calibration.tau
+    : null;
 
-  return {
+  return ensureFingerprintProbabilities({
     decision: analysis.decision || "unscorable",
     prediction: analysis.prediction || null,
     predictionName: analysis.prediction_name || analysis.prediction || null,
@@ -130,11 +134,12 @@ export function normalizeFingerprintAnalysis(analysis, { expectedOutputs = 3, bu
     rankingScore: typeof analysis.ranking_score === "number" && Number.isFinite(analysis.ranking_score) ? Number(analysis.ranking_score.toFixed(4)) : null,
     probability: typeof analysis.probability === "number" && Number.isFinite(analysis.probability) ? Number(analysis.probability.toFixed(6)) : null,
     probabilityStatus: analysis.probability_status || "unavailable",
+    ...(calibrationTau !== null ? { calibrationTau } : {}),
     usedOutputs: typeof analysis.used_outputs === "number" ? analysis.used_outputs : 0,
     expectedOutputs,
     builtAt,
     candidates,
-  };
+  });
 }
 
 export async function scoreFingerprintOutputs(outputs, { expectedOutputs = 3 } = {}) {

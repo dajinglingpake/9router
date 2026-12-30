@@ -24,10 +24,13 @@ export function riskBounds(rule, field) {
 }
 
 const choices = {
-  mode: ["off", "alert", "protect"],
+  mode: ["off", "alert", "protect", "protectOnly"],
   scope: ["account", "apiKey", "both"],
-  action: ["block", "cooldown"],
+  action: ["block", "cooldown", "reopen"],
 };
+
+export const isProtectRiskMode = mode => mode === "protect" || mode === "protectOnly";
+export const isAlertRiskMode = mode => mode === "alert" || mode === "protect";
 
 export function normalizeRiskConfig(input = {}, previous = RISK_DEFAULTS) {
   const isRecord = value => value && typeof value === "object" && !Array.isArray(value);

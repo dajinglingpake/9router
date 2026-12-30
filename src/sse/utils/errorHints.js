@@ -60,8 +60,9 @@ function classifyError(status, message, { source, networkCode }) {
 }
 
 export function appendChatErrorHint(status, message, options = {}) {
+  if (!message || options.skipHint) return message;
   const category = classifyError(Number(status), message || "", options);
-  if (!message || !HINTS[category]) return message;
+  if (!HINTS[category]) return message;
   const seconds = Number(options.retryAfterSeconds);
   const wait = !options.quotaDetails && RETRYABLE.has(category) && Number.isFinite(seconds) && seconds > 0
     ? ` 请在 ${Math.ceil(seconds)} 秒后重试。` : "";

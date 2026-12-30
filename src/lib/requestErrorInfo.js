@@ -33,9 +33,12 @@ export function getRequestErrorInfo(entry) {
     503: "上游服务繁忙或暂不可用",
     504: "等待上游响应超时",
   } : {
+    400: /旧会话跨账号续聊|请直接新开一个对话/.test(entry.message || "")
+      ? "风控拦截：旧会话跨账号，请新开对话"
+      : "请求被路由策略拒绝",
     404: "未配置可用的提供商账号",
     429: "服务端繁忙，排队等待超时",
     503: "暂无可用的提供商账号",
   };
-  return { category: "server", summary: reasons[statusCode] || "服务处理失败", statusCode };
+  return { category: source === "router" && statusCode === 400 ? "client" : "server", summary: reasons[statusCode] || "服务处理失败", statusCode };
 }

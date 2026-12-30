@@ -30,6 +30,7 @@ import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { refreshProviderCredentials, shouldRefreshCredentials } from "open-sse/services/oauthCredentialManager.js";
 import {
   computeCodexOutputTokPerSecFromSamples,
+  ensureFingerprintProbabilities,
   evaluateCodexRoutingCheck,
   extractCodexRoutingHeaders,
   normalizeCodexModelId,
@@ -941,102 +942,107 @@ export async function probeCodexAccountRouting({
     };
   }
 
-  const sampleResults = await Promise.all(
-    challenges.map(async (challenge) => {
-      const cStart = Date.now();
-      const challengeSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS)])
-        : AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS);
-      const cProxyOptions = { ...proxyOptions, signal: challengeSignal };
+  // Run the 3 fingerprint challenges sequentially per account to avoid triggering
+  // per-account rate limits/queue timeouts on throttled accounts (multi-account
+  // runs still execute concurrently via the worker pool).
+  const sampleResults = [];
+  for (const challenge of challenges) {
+    if (signal?.aborted) break;
+    const cStart = Date.now();
+    const challengeSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS)])
+      : AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS);
+    const cProxyOptions = { ...proxyOptions, signal: challengeSignal };
 
-      try {
-        let response;
-        if (isCodex) {
-          const sessionId = randomUUID();
-          const headers = buildProbeHeaders(connection, accessToken, sessionId);
-          const { body } = buildProbePayload(model, effort, sessionId, challenge.prompt);
-          response = await fetchImpl(
-            PROVIDERS.codex.baseUrl,
-            {
-              method: "POST",
-              headers,
-              body: JSON.stringify(body),
-              signal: challengeSignal,
-            },
-            cProxyOptions
-          );
-        } else {
-          const req = buildUnifiedProbeRequest({
-            connection: effectiveConnection,
-            accessToken,
-            provider,
-            requestedModel: model,
-            upstreamModel,
-            effort: normalizedEffort,
-            promptText: challenge.prompt,
-            includeUsage: true,
-          });
-          response = await sendUnifiedProbe({
-            executor: req.executor,
-            credentials: req.credentials,
-            provider,
-            upstreamModel,
-            translatedBody: req.translatedBody,
+    try {
+      let response;
+      if (isCodex) {
+        const sessionId = randomUUID();
+        const headers = buildProbeHeaders(connection, accessToken, sessionId);
+        const { body } = buildProbePayload(model, effort, sessionId, challenge.prompt);
+        response = await fetchImpl(
+          PROVIDERS.codex.baseUrl,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
             signal: challengeSignal,
-            proxyOptions: cProxyOptions,
-            fetchImpl,
-          });
-        }
-        const ttfbMs = Date.now() - cStart;
-        const headerInfo = extractCodexRoutingHeaders(response.headers);
-        if (!response.ok) {
-          const errorText = await response.text().catch(() => "");
-          return {
-            expected_count: challenge.expected_count,
-            status: response.status,
-            ttfbMs,
-            elapsedMs: Date.now() - cStart,
-            headerInfo,
-            sseModels: [],
-            sseSafetyBuffering: undefined,
-            serviceTier: null,
-            sseReasoning: null,
-            text: "",
-            usage: null,
-            error: summarizeErrorBody(errorText, response.status),
-          };
-        }
-        const sse = isCodex
-          ? await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS)
-          : await readUnifiedResponse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { full: true });
-        return {
+          },
+          cProxyOptions
+        );
+      } else {
+        const req = buildUnifiedProbeRequest({
+          connection: effectiveConnection,
+          accessToken,
+          provider,
+          requestedModel: model,
+          upstreamModel,
+          effort: normalizedEffort,
+          promptText: challenge.prompt,
+          includeUsage: true,
+        });
+        response = await sendUnifiedProbe({
+          executor: req.executor,
+          credentials: req.credentials,
+          provider,
+          upstreamModel,
+          translatedBody: req.translatedBody,
+          signal: challengeSignal,
+          proxyOptions: cProxyOptions,
+          fetchImpl,
+        });
+      }
+      const ttfbMs = Date.now() - cStart;
+      const headerInfo = extractCodexRoutingHeaders(response.headers);
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => "");
+        sampleResults.push({
           expected_count: challenge.expected_count,
           status: response.status,
           ttfbMs,
           elapsedMs: Date.now() - cStart,
           headerInfo,
-          ...sse,
-        };
-      } catch (error) {
-        const isCancelled = Boolean(signal?.aborted);
-        const isTimeout = !isCancelled && (error?.name === "TimeoutError" || error?.name === "AbortError");
-        return {
-          expected_count: challenge.expected_count,
-          status: null,
-          ttfbMs: null,
-          elapsedMs: Date.now() - cStart,
-          headerInfo: null,
           sseModels: [],
           sseSafetyBuffering: undefined,
           serviceTier: null,
           sseReasoning: null,
           text: "",
           usage: null,
-          error: (isCancelled ? "检测已取消。" : isTimeout ? "指纹采样超时。" : error?.message || "网络请求失败。").slice(0, 300),
-        };
+          error: summarizeErrorBody(errorText, response.status),
+        });
+        continue;
       }
-    })
-  );
+      const sse = isCodex
+        ? await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS)
+        : await readUnifiedResponse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { full: true });
+      sampleResults.push({
+        expected_count: challenge.expected_count,
+        status: response.status,
+        ttfbMs,
+        elapsedMs: Date.now() - cStart,
+        headerInfo,
+        ...sse,
+      });
+    } catch (error) {
+      const isCancelled = Boolean(signal?.aborted);
+      const isTimeout = !isCancelled && (error?.name === "TimeoutError" || error?.name === "AbortError");
+      sampleResults.push({
+        expected_count: challenge.expected_count,
+        status: null,
+        ttfbMs: null,
+        elapsedMs: Date.now() - cStart,
+        headerInfo: null,
+        sseModels: [],
+        sseSafetyBuffering: undefined,
+        serviceTier: null,
+        sseReasoning: null,
+        text: "",
+        usage: null,
+        error: (isCancelled ? "检测已取消。" : isTimeout ? "指纹采样超时。" : error?.message || "网络请求失败。").slice(0, 300),
+      });
+      if (isCancelled) break;
+    }
+  }
 
   const okSample = sampleResults.find((s) => s.status >= 200 && s.status < 300) || null;
   const anyWithHeaders = okSample || sampleResults.find((s) => s.headerInfo) || null;
@@ -1215,6 +1221,7 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
             connectionId: connection.id,
             provider: stored.provider || providerId || "codex",
             providerName: stored.providerName || providerInfo?.name || stored.provider || providerId || "codex",
+            ...(stored.fingerprint ? { fingerprint: ensureFingerprintProbabilities(stored.fingerprint) } : {}),
           };
           if (normalized.outputTokPerSec !== undefined) return normalized;
           const computed = resolveCodexOutputTokPerSec(normalized);

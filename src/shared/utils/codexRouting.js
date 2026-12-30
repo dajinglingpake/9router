@@ -430,6 +430,59 @@ export function computeCodexOutputTokPerSecFromSamples(samples) {
   };
 }
 
+export const DEFAULT_FINGERPRINT_TAU = 4.319277081571435;
+
+/**
+ * Ensures fingerprint candidates always carry normalized closed-set probabilities
+ * summing to ~1.0 (matching lmfpd-sdk ranking-temperature softmax), including for
+ * 1/3 or 2/3 partial runs and legacy persisted results that only stored raw scores.
+ */
+export function ensureFingerprintProbabilities(fingerprint, defaultTau = DEFAULT_FINGERPRINT_TAU) {
+  if (!fingerprint || typeof fingerprint !== "object") return fingerprint;
+  const rawCandidates = Array.isArray(fingerprint.candidates) ? fingerprint.candidates : [];
+  if (!rawCandidates.length) return fingerprint;
+
+  const hasValidProbs = rawCandidates.every(
+    (item) => typeof item?.probability === "number" && Number.isFinite(item.probability) && item.probability >= 0
+  ) && rawCandidates.some((item) => item.probability > 0);
+
+  if (hasValidProbs) {
+    return typeof fingerprint.probability === "number" && Number.isFinite(fingerprint.probability)
+      ? fingerprint
+      : { ...fingerprint, probability: rawCandidates[0].probability };
+  }
+
+  const tauCandidate = Number(fingerprint.calibrationTau);
+  const tau = Number.isFinite(tauCandidate) && tauCandidate >= 0.001 && tauCandidate <= 1000
+    ? tauCandidate
+    : defaultTau;
+
+  const scored = rawCandidates.map((item) => (
+    typeof item?.score === "number" && Number.isFinite(item.score) ? item.score : null
+  ));
+  if (scored.every((s) => s === null)) return fingerprint;
+
+  const finiteScores = scored.filter((s) => s !== null);
+  const minScore = Math.min(...finiteScores);
+  const logits = scored.map((s) => tau * (s === null ? minScore - 5 : s));
+  const maxLogit = Math.max(...logits);
+  const weights = logits.map((v) => Math.exp(v - maxLogit));
+  const sum = weights.reduce((acc, v) => acc + v, 0);
+  if (!Number.isFinite(sum) || sum <= 0) return fingerprint;
+
+  const candidates = rawCandidates.map((item, idx) => ({
+    ...item,
+    probability: Number((weights[idx] / sum).toFixed(6)),
+  }));
+  const topProb = candidates[0]?.probability ?? null;
+  return {
+    ...fingerprint,
+    probability: topProb,
+    calibrationTau: tau,
+    candidates,
+  };
+}
+
 /**
  * Resolves output tok/s from a routing check result, safely back-calculating
  * legacy persisted records that lack an explicit `outputTokPerSec` field.

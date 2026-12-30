@@ -6,7 +6,9 @@ import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest
 import {
   buildCodexRoutingMeta,
   computeCodexOutputTokPerSecFromSamples,
+  DEFAULT_FINGERPRINT_TAU,
   describeTurnState,
+  ensureFingerprintProbabilities,
   evaluateCodexRoutingCheck,
   extractCodexRoutingHeaders,
   hasSafetyBufferingSignal,
@@ -855,7 +857,7 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
       if (name === "@/shared/components/Modal") return { ConfirmModal: "confirm-modal" };
       if (name === "@/shared/components/AccountQualityBadge") return "quality-badge";
       if (name === "@/shared/components/AccountPlanBadge") return "plan-badge";
-      if (name === "@/shared/utils/codexRouting.js") return { resolveCodexOutputTokPerSec };
+      if (name === "@/shared/utils/codexRouting.js") return { ensureFingerprintProbabilities, resolveCodexOutputTokPerSec };
       if (name === "open-sse/providers/thinkingLevels.js") return { getThinkingLevels: () => ["low", "medium", "high"] };
       if (name === "@/i18n/preference") return { getPreferredLocale: () => locale };
       if (name === "@/i18n/runtime") return { onLocaleChange: () => () => {} };
@@ -1301,9 +1303,267 @@ describe("CodexRoutingCheckPanel card metrics and interactions", () => {
     expect(emptyNodes.filter((n) => n.props?.["data-routing-card"])).toHaveLength(0);
     expect(emptyUi.textOf(emptyNodes)).toContain("暂无检测结果。可在上方选择账号和模型开始检测。");
   });
+
+  it("renders normalized percentages for 1/3 and legacy score-only partial cards with zero 评分 text", () => {
+    const data = {
+      fingerprintBank: { available: true, modelCount: 90, builtAt: "2026-12-20T00:00:00Z" },
+      defaultProvider: "codex",
+      providers: [{ id: "codex", name: "OpenAI Codex", defaultModel: "gpt-6.3-astra", models: [{ id: "gpt-6.3-astra" }] }],
+      accounts: [
+        {
+          id: "cx-part",
+          name: "Codex Partial",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          results: [
+            {
+              id: "hash-part-1",
+              connectionId: "cx-part",
+              provider: "codex",
+              requestedModel: "gpt-6.3-astra",
+              expectedModel: "gpt-6.3-astra",
+              actualModel: "gpt-6-luna",
+              effort: "low",
+              probeMode: "fingerprint",
+              status: 200,
+              checkedAt: "2026-12-30T02:40:00.000Z",
+              verdict: "model_mismatch",
+              fingerprint: {
+                decision: "partial",
+                prediction: "gpt-6-luna",
+                rankingScore: 3.79,
+                probability: null,
+                probabilityStatus: "unavailable",
+                usedOutputs: 1,
+                expectedOutputs: 3,
+                candidates: [
+                  { model: "gpt-6-luna", displayName: "gpt-6-luna", score: 3.79, probability: null },
+                  { model: "gpt-6.3-astra", displayName: "gpt-6.3-astra", score: 3.12, probability: null },
+                  { model: "gpt-6.2-sol", displayName: "gpt-6.2-sol", score: 2.55, probability: null },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const ui = mountPanel(data, "zh-CN");
+    const card = ui.renderNodes().find((n) => n.props?.["data-routing-card"] === "hash-part-1");
+    const text = ui.textOf(card);
+    expect(text).toMatch(/\d+\.\d{2}%/);
+    expect(text).toContain("1/3");
+    expect(text).not.toContain("评分");
+    expect(text).not.toContain("校准");
+    expect(text).not.toContain("3.79");
+  });
 });
 
 describe("multi-provider routing utilities and store", () => {
+  it("normalizes partial 1/3 and 2/3 fingerprint scores to probabilities summing to ~1.0", () => {
+    const partial = ensureFingerprintProbabilities({
+      decision: "partial",
+      prediction: "gpt-6-luna",
+      rankingScore: 3.79,
+      probability: null,
+      probabilityStatus: "unavailable",
+      usedOutputs: 1,
+      expectedOutputs: 3,
+      candidates: [
+        { model: "gpt-6-luna", score: 3.79, probability: null },
+        { model: "gpt-6.3-astra", score: 3.12, probability: null },
+        { model: "gpt-6.2-sol", score: 2.55, probability: null },
+      ],
+    });
+    expect(partial.calibrationTau).toBe(DEFAULT_FINGERPRINT_TAU);
+    expect(partial.probability).toBeCloseTo(partial.candidates[0].probability, 6);
+    const sum = partial.candidates.reduce((acc, item) => acc + item.probability, 0);
+    expect(sum).toBeCloseTo(1, 5);
+    expect(partial.candidates[0].probability).toBeGreaterThan(partial.candidates[1].probability);
+    expect(partial.candidates[1].probability).toBeGreaterThan(partial.candidates[2].probability);
+  });
+
+  it("runs the 3 fingerprint challenges sequentially per account and stops immediately on abort", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-seq-fp-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const conn = await db.createProviderConnection({
+        provider: "deepseek",
+        authType: "apikey",
+        name: "DS Seq",
+        apiKey: "sk-seq-test",
+        isActive: true,
+      });
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const order = [];
+      const seqFetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const label = body.messages[0].content;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        order.push(`start:${label}`);
+        await new Promise((r) => setTimeout(r, 15));
+        order.push(`end:${label}`);
+        inFlight -= 1;
+        return new Response(
+          'data: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"delta":{"content":"1 2 3"}}]}\n\n' +
+          'data: [DONE]\n\n',
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      });
+
+      await store.probeCodexAccountRouting({
+        connectionId: conn.id,
+        model: "deepseek-chat",
+        effort: "",
+        fingerprint: true,
+        fetchImpl: seqFetch,
+        challengeGenerator: async () => [
+          { prompt: "c1", expected_count: 3 },
+          { prompt: "c2", expected_count: 3 },
+          { prompt: "c3", expected_count: 3 },
+        ],
+        fingerprintScorer: async () => ({
+          decision: "scored",
+          prediction: "deepseek-chat",
+          probability: 0.9,
+          probabilityStatus: "reference_calibrated",
+          usedOutputs: 3,
+          expectedOutputs: 3,
+          candidates: [{ model: "deepseek-chat", probability: 0.9 }],
+        }),
+      });
+
+      expect(maxInFlight).toBe(1);
+      expect(order).toEqual(["start:c1", "end:c1", "start:c2", "end:c2", "start:c3", "end:c3"]);
+
+      // Verify abort stops before starting challenge 2 or 3
+      const abortController = new AbortController();
+      const abortFetch = vi.fn(async () => {
+        abortController.abort();
+        throw new DOMException("aborted", "AbortError");
+      });
+      const abortedRes = await store.probeCodexAccountRouting({
+        connectionId: conn.id,
+        model: "deepseek-chat",
+        effort: "",
+        fingerprint: true,
+        signal: abortController.signal,
+        fetchImpl: abortFetch,
+        challengeGenerator: async () => [
+          { prompt: "c1", expected_count: 3 },
+          { prompt: "c2", expected_count: 3 },
+          { prompt: "c3", expected_count: 3 },
+        ],
+      });
+      expect(abortFetch).toHaveBeenCalledTimes(1);
+      expect(abortedRes.sampleErrors).toContain("检测已取消。");
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("completely overwrites the previous result on re-check without mixing old samples or scores", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-fresh-recheck-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const conn = await db.createProviderConnection({
+        provider: "deepseek",
+        authType: "apikey",
+        name: "DS Recheck",
+        apiKey: "sk-recheck-test",
+        isActive: true,
+      });
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      // Run 1: returns gpt-6-luna / 95% / 3/3 / usage 900
+      let runNumber = 1;
+      const runFetch = vi.fn(async () => new Response(
+        runNumber === 1
+          ? 'data: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"delta":{"content":"run1"}}]}\n\ndata: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":300}}\n\ndata: [DONE]\n\n'
+          : 'data: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"delta":{"content":"run2"}}]}\n\ndata: {"object":"chat.completion.chunk","model":"deepseek-chat","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream", "x-request-id": `req-run-${runNumber}` } }
+      ));
+      const seenOutputs = [];
+      const scorer = vi.fn(async (outputs) => {
+        seenOutputs.push(outputs);
+        return runNumber === 1
+          ? {
+              decision: "scored",
+              prediction: "gpt-6-luna",
+              probability: 0.95,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [{ model: "gpt-6-luna", score: 4.1, probability: 0.95 }],
+            }
+          : {
+              decision: "scored",
+              prediction: "deepseek-chat",
+              probability: 0.82,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [{ model: "deepseek-chat", score: 3.4, probability: 0.82 }],
+            };
+      });
+
+      const probe = (opts) => store.probeCodexAccountRouting({
+        ...opts,
+        fetchImpl: runFetch,
+        challengeGenerator: async () => [
+          { prompt: `r${runNumber}-1`, expected_count: 3 },
+          { prompt: `r${runNumber}-2`, expected_count: 3 },
+          { prompt: `r${runNumber}-3`, expected_count: 3 },
+        ],
+        fingerprintScorer: scorer,
+      });
+
+      await store.runCodexRoutingChecks(
+        { provider: "deepseek", model: "deepseek-chat", effort: "", fingerprint: true, ids: [conn.id] },
+        { probeFn: probe }
+      );
+
+      // Run 2: same key, brand new outputs and score
+      runNumber = 2;
+      await store.runCodexRoutingChecks(
+        { provider: "deepseek", model: "deepseek-chat", effort: "", fingerprint: true, ids: [conn.id] },
+        { probeFn: probe }
+      );
+
+      const listed = await store.listCodexRoutingChecks();
+      const results = listed.accounts.find((a) => a.id === conn.id).results;
+      expect(results).toHaveLength(1);
+      expect(seenOutputs[1].map((o) => o.text)).toEqual(["run2", "run2", "run2"]);
+      expect(results[0].requestId).toBe("req-run-2");
+      expect(results[0].actualModel).toBe("deepseek-chat");
+      expect(results[0].verdict).toBe("matched");
+      expect(results[0].usage).toEqual({ input_tokens: 30, output_tokens: 60, reasoning_tokens: 0 });
+      expect(results[0].fingerprint.prediction).toBe("deepseek-chat");
+      expect(results[0].fingerprint.probability).toBe(0.82);
+      expect(results[0].fingerprint.candidates).toEqual([{ model: "deepseek-chat", score: 3.4, probability: 0.82 }]);
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
   it("stores independent results per provider + connectionId + model + effort and deletes only the targeted key", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-composite-key-"));
     const prevDataDir = process.env.DATA_DIR;
