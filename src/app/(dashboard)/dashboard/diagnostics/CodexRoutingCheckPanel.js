@@ -6,11 +6,17 @@ import Button from "@/shared/components/Button";
 import { ConfirmModal } from "@/shared/components/Modal";
 import AccountQualityBadge from "@/shared/components/AccountQualityBadge";
 import AccountPlanBadge from "@/shared/components/AccountPlanBadge";
+import { resolveCodexOutputTokPerSec } from "@/shared/utils/codexRouting.js";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
 
 const panel = "rounded-2xl border border-border bg-surface shadow-[var(--shadow-soft)]";
 const control = "min-h-10 w-full rounded-lg border border-border bg-surface px-2.5 text-sm text-text-main outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50";
+
+const EFFORT_LABELS = {
+  "zh-CN": { none: "无", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" },
+  en: { none: "none", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+};
 
 const COPY = {
   "zh-CN": {
@@ -29,6 +35,8 @@ const COPY = {
     runOne: "检测",
     stopRun: "停止",
     recheck: "重测",
+    deleteResult: "删除结果",
+    deleteResultTitle: "删除此账号的路由检测结果",
     clearAll: "清空",
     clearConfirmTitle: "清空路由检测结果",
     clearConfirmMsg: "将清除全部已保存的路由检测记录，不影响账号配置、额度或鹈鹕测试结果。",
@@ -67,12 +75,31 @@ const COPY = {
     sbHeaderEnabled: "enabled",
     sbHeaderFaster: "faster",
     sbSse: "sse",
+    sbPresent: "已返回安全缓冲信号",
+    sbAbsent: "未返回安全缓冲信号",
+    protocolOnlyLabel: "仅协议头",
+    protocolOnlyShort: "协议",
+    protocolOnlyHint: "已核验响应头与 SSE 模型",
     requestId: "request_id",
     cfRay: "CF-Ray",
     planLimit: "Plan / Limit",
     latency: "TTFB / 耗时",
     usage: "Token",
-    usageMeta: (u) => `${u.input_tokens} in / ${u.output_tokens} out${u.reasoning_tokens ? ` (思考 ${u.reasoning_tokens})` : ""}`,
+    usageMeta: (u) => `${u.input_tokens ?? 0} in / ${u.output_tokens ?? 0} out${u.reasoning_tokens ? ` (思考 ${u.reasoning_tokens})` : ""}`,
+    metricTps: "输出 tok/s",
+    metricTpsTitle: "单路有效生成速率（输出 tokens ÷ 有效生成耗时，并行采样不叠加）",
+    metricTpsLegacyTitle: "历史记录估算值（旧结果无单样本生成耗时，按并行样本数回算）",
+    metricTpsLegacySub: "回算",
+    metricOutputTokens: "输出 tokens",
+    metricTokensSub: (u) => `${(u.input_tokens ?? 0).toLocaleString("zh-CN")} in${u.reasoning_tokens ? ` · ${u.reasoning_tokens.toLocaleString("zh-CN")} 思考` : ""}`,
+    metricElapsed: "总耗时",
+    metricTtfbSub: (ms) => `TTFB ${ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`}`,
+    metricSamples: "有效样本",
+    metricSamplesCal: "校准",
+    metricSamplesRaw: "评分",
+    metricSamplesPartial: "部分",
+    metricCheckedAt: "检测时间",
+    genDuration: "生成耗时 / tok/s",
     httpStatus: "HTTP",
     serviceTier: "service_tier",
     checkedAt: "时间",
@@ -84,9 +111,12 @@ const COPY = {
     emptyAccounts: "尚未配置 Codex 账号。",
     emptyFiltered: "没有符合筛选条件的账号。",
     doneNotice: (n, aborted) => aborted ? `已停止，完成 ${n} 个账号。` : `已完成 ${n} 个账号检测。`,
+    deletedNotice: (name) => `已删除 ${name} 的检测结果。`,
     clearedNotice: (n) => `已清空 ${n} 条记录。`,
     loading: "加载中…",
-    uncheckPrompt: "未检测",
+    uncheckPrompt: "等待检测",
+    uncheckHint: "点击检测后，候选模型与指标将显示在这里。",
+    errorTitle: "本次检测未完成",
   },
   en: {
     title: "Codex Routing Check",
@@ -104,6 +134,8 @@ const COPY = {
     runOne: "Check",
     stopRun: "Stop",
     recheck: "Re-check",
+    deleteResult: "Delete",
+    deleteResultTitle: "Delete routing check result for this account",
     clearAll: "Clear",
     clearConfirmTitle: "Clear Routing Check Results",
     clearConfirmMsg: "Deletes all saved routing check results. Account settings, quotas, and Pelican tests are untouched.",
@@ -142,12 +174,31 @@ const COPY = {
     sbHeaderEnabled: "enabled",
     sbHeaderFaster: "faster",
     sbSse: "sse",
+    sbPresent: "Safety buffering signal present",
+    sbAbsent: "Safety buffering signal absent",
+    protocolOnlyLabel: "Protocol only",
+    protocolOnlyShort: "Protocol",
+    protocolOnlyHint: "Checked response headers and SSE model",
     requestId: "request_id",
     cfRay: "CF-Ray",
     planLimit: "Plan / Limit",
     latency: "TTFB / Total",
     usage: "Tokens",
-    usageMeta: (u) => `${u.input_tokens} in / ${u.output_tokens} out${u.reasoning_tokens ? ` (${u.reasoning_tokens} reasoning)` : ""}`,
+    usageMeta: (u) => `${u.input_tokens ?? 0} in / ${u.output_tokens ?? 0} out${u.reasoning_tokens ? ` (${u.reasoning_tokens} reasoning)` : ""}`,
+    metricTps: "Output tok/s",
+    metricTpsTitle: "Per-stream output tokens per effective generation second",
+    metricTpsLegacyTitle: "Estimated from legacy record (no per-sample duration stored)",
+    metricTpsLegacySub: "est.",
+    metricOutputTokens: "Output tokens",
+    metricTokensSub: (u) => `${(u.input_tokens ?? 0).toLocaleString("en-US")} in${u.reasoning_tokens ? ` · ${u.reasoning_tokens.toLocaleString("en-US")} reason` : ""}`,
+    metricElapsed: "Total time",
+    metricTtfbSub: (ms) => `TTFB ${ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`}`,
+    metricSamples: "Samples",
+    metricSamplesCal: "cal.",
+    metricSamplesRaw: "raw",
+    metricSamplesPartial: "partial",
+    metricCheckedAt: "Checked",
+    genDuration: "Gen time / tok/s",
     httpStatus: "HTTP",
     serviceTier: "service_tier",
     checkedAt: "Time",
@@ -159,9 +210,12 @@ const COPY = {
     emptyAccounts: "No Codex accounts configured.",
     emptyFiltered: "No matching accounts.",
     doneNotice: (n, aborted) => aborted ? `Stopped. Completed ${n}.` : `Checked ${n} account(s).`,
+    deletedNotice: (name) => `Deleted routing check result for ${name}.`,
     clearedNotice: (n) => `Cleared ${n} record(s).`,
     loading: "Loading…",
-    uncheckPrompt: "Unchecked",
+    uncheckPrompt: "Not checked",
+    uncheckHint: "Run a check to view candidate probabilities and metrics here.",
+    errorTitle: "Check failed",
   },
 };
 
@@ -186,6 +240,47 @@ function useLocaleCopy() {
 function formatMs(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
   return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+}
+
+function formatElapsed(ms, locale) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  const isEn = locale === "en";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} ${isEn ? "s" : "秒"}`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.floor((ms % 60_000) / 1000);
+  return isEn ? `${m}m ${s}s` : `${m} 分 ${s} 秒`;
+}
+
+function formatNumber(value, locale) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString(locale === "en" ? "en-US" : "zh-CN")
+    : "—";
+}
+
+function formatCheckedAtCompact(iso, locale) {
+  if (!iso) return { time: "—", date: null, full: undefined };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { time: "—", date: null, full: undefined };
+  const loc = locale === "en" ? "en-US" : "zh-CN";
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    time: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+    date: `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`,
+    full: d.toLocaleString(loc, { hour12: false }),
+  };
+}
+
+function Metric({ label, children, sub = null, title = undefined, danger = false, compact = false }) {
+  return (
+    <div className="min-w-0" title={title}>
+      <dt className="truncate text-[11px] text-text-muted">{label}</dt>
+      <dd className={`mt-1 truncate ${compact ? "text-sm" : "text-base"} font-semibold tabular-nums ${danger ? "text-red-600 dark:text-red-400" : "text-text-main"}`}>
+        {children}
+      </dd>
+      {sub && <dd className="mt-0.5 truncate text-[10px] leading-tight text-text-muted tabular-nums">{sub}</dd>}
+    </div>
+  );
 }
 
 function FieldRow({ label, children, mono = true, breakAll = false }) {
@@ -233,7 +328,7 @@ function CandidateBar({ item, index, maxScore, calibrated, requestedModel, isTop
                 : "—"}
           </span>
         </div>
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
           <div className={`h-full rounded-full ${barColor}`} style={{ width: `${width}%` }} />
         </div>
       </div>
@@ -241,7 +336,7 @@ function CandidateBar({ item, index, maxScore, calibrated, requestedModel, isTop
   );
 }
 
-function RoutingCard({ account, busy, t, locale, onCheck }) {
+function RoutingCard({ account, busy, deleting, t, locale, onCheck, onDelete }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const result = account.result;
   const verdict = result?.verdict || "unchecked";
@@ -255,6 +350,24 @@ function RoutingCard({ account, busy, t, locale, onCheck }) {
   const rest = candidates.slice(5);
   const maxScore = candidates[0]?.score || 1;
   const requestedModel = result?.expectedModel || result?.requestedModel || "";
+  const effortMap = EFFORT_LABELS[locale === "en" ? "en" : "zh-CN"];
+  const hasSafetySignal = Boolean(
+    result && (
+      result.safetyBufferingEnabled != null ||
+      result.safetyBufferingFasterModel != null ||
+      result.sseSafetyBuffering != null
+    )
+  );
+  const isProtocolOnly = result?.probeMode === "protocol";
+  const fatalOnlyError = Boolean(result?.error && top5.length === 0 && !result.actualModel);
+  const tokPerSec = result ? resolveCodexOutputTokPerSec(result) : null;
+  const isLegacyTpsEstimate = Boolean(
+    result && tokPerSec !== null && (
+      result.outputTokPerSecEstimated === true ||
+      typeof result.outputTokPerSec !== "number" ||
+      !Number.isFinite(result.outputTokPerSec)
+    )
+  );
   const compactStat = fp?.prediction
     ? calibrated
       ? `${(fp.probability * 100).toFixed(2)}%`
@@ -262,50 +375,91 @@ function RoutingCard({ account, busy, t, locale, onCheck }) {
         ? `${fp.usedOutputs}/${fp.expectedOutputs} · ${t.scoreLabel(fp.rankingScore)}`
         : `${fp.usedOutputs}/${fp.expectedOutputs}`
     : null;
+  const checkedCompact = formatCheckedAtCompact(result?.checkedAt, locale);
+
+  let sampleValue = "—";
+  let sampleSub = null;
+  let sampleDanger = false;
+  if (result) {
+    if (isProtocolOnly) {
+      sampleValue = typeof result.status === "number" ? `HTTP ${result.status}` : t.protocolOnlyShort;
+      sampleSub = typeof result.status === "number" ? t.protocolOnlyShort : null;
+      sampleDanger = typeof result.status === "number" ? result.status < 200 || result.status >= 300 : verdict === "error";
+    } else if (fp?.expectedOutputs > 0) {
+      const used = fp.usedOutputs ?? 0;
+      sampleValue = `${used}/${fp.expectedOutputs}`;
+      sampleSub = calibrated ? t.metricSamplesCal : used < fp.expectedOutputs ? t.metricSamplesPartial : t.metricSamplesRaw;
+      sampleDanger = used === 0;
+    } else if (typeof result.totalSamples === "number" && result.totalSamples > 0) {
+      const ok = result.okSamples ?? 0;
+      sampleValue = `${ok}/${result.totalSamples}`;
+      sampleDanger = ok === 0;
+    }
+  }
 
   return (
     <article data-routing-card={account.id} data-verdict={verdict} className={`${panel} flex min-w-0 flex-col overflow-hidden`}>
-      {/* 1. Header */}
-      <div className="flex items-start justify-between gap-2 px-4 pt-3.5 pb-2.5">
+      {/* 1. Header (aligned with Pelican AccountCard) */}
+      <div className="flex items-start justify-between gap-3 p-4">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <h2 className="truncate text-sm font-semibold text-text-main" title={account.email || account.name}>{account.name}</h2>
+          <h2 className="truncate text-sm font-semibold text-text-main" title={account.email || account.name}>
+            {account.name}
+          </h2>
+          <p className="mt-1 truncate text-xs font-medium text-text-muted" title={account.id}>
+            Codex · {account.email && account.email !== account.name ? account.email : account.id.slice(0, 8)}
+          </p>
+          {result && requestedModel && (
+            <p className="mt-1 break-all text-sm font-medium text-primary">
+              {requestedModel} · {effortMap[result.effort] || result.effort || "—"}
+            </p>
+          )}
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${account.enabled ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-surface-2 text-text-muted"}`}>
               {account.enabled ? t.enabled : t.disabled}
             </span>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
             <AccountPlanBadge connection={account} locale={locale} />
             <AccountQualityBadge connection={account} />
           </div>
         </div>
-        <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-xs font-medium ${verdictStyle}`}>
+        <span className={`shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium ${verdictStyle}`}>
           {t.verdicts[verdict] || verdict}
         </span>
       </div>
 
-      {/* 2. Core: model comparison + probability bars */}
-      <div className="flex-1 px-4 pb-3">
+      {/* 2. Center Canvas (replaces Pelican SVG slot with model comparison + candidate percentage bars) */}
+      <div className="flex min-h-[14.5rem] flex-1 flex-col border-y border-border bg-surface-2/60 p-4">
         {!result ? (
-          <p className="py-5 text-center text-xs text-text-muted">{t.uncheckPrompt}</p>
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
+            <span className="material-symbols-outlined text-[34px] text-text-muted">query_stats</span>
+            <p className="text-sm font-medium text-text-main">{t.uncheckPrompt}</p>
+            <p className="text-xs text-text-muted">{t.uncheckHint}</p>
+          </div>
+        ) : fatalOnlyError ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
+            <span className="material-symbols-outlined text-[34px] text-red-500">error_outline</span>
+            <p className="text-sm font-medium text-text-main">{t.errorTitle}</p>
+            <p role="alert" className="max-h-24 max-w-full overflow-auto whitespace-pre-wrap break-words text-xs leading-5 text-red-600 dark:text-red-400">
+              {result.error}
+            </p>
+          </div>
         ) : (
-          <div className="space-y-3">
+          <div className="flex flex-1 flex-col gap-3">
             {result.error && (
               <p role="alert" className="rounded-lg border border-red-500/20 bg-red-500/5 px-2.5 py-1.5 text-xs text-red-700 dark:text-red-300 break-words">
                 {result.error}
               </p>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-2/50 px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface px-3 py-2">
               <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs sm:text-sm">
                 <span className="text-text-main">{requestedModel || "—"}</span>
                 <span className="text-text-muted">→</span>
-                <span className={`rounded px-1.5 py-0.5 border font-semibold ${
+                <span className={`rounded border px-1.5 py-0.5 font-semibold ${
                   mismatch
                     ? "border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300"
                     : result.actualModel
                       ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                      : "border-border bg-surface text-text-muted"
+                      : "border-border bg-surface-2 text-text-muted"
                 }`}>
                   {result.actualModel || t.absent}
                 </span>
@@ -319,14 +473,18 @@ function RoutingCard({ account, busy, t, locale, onCheck }) {
                   </span>
                 )}
               </div>
-              {fp?.prediction && (
-                <span className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-medium text-text-muted border border-border-subtle">
+              {fp?.prediction ? (
+                <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
                   {calibrated ? t.calibratedTag(fp.usedOutputs, fp.expectedOutputs) : t.partialTag(fp.usedOutputs, fp.expectedOutputs)}
                 </span>
-              )}
+              ) : isProtocolOnly ? (
+                <span className="rounded border border-border-subtle bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
+                  {t.protocolOnlyLabel}
+                </span>
+              ) : null}
             </div>
 
-            {top5.length > 0 && (
+            {top5.length > 0 ? (
               <div className="space-y-1.5" data-fingerprint-probs>
                 {top5.map((item, idx) => (
                   <CandidateBar
@@ -345,7 +503,7 @@ function RoutingCard({ account, busy, t, locale, onCheck }) {
                     <summary className="cursor-pointer select-none text-[11px] font-medium text-primary hover:underline">
                       {t.moreCandidates(rest.length)}
                     </summary>
-                    <div className="mt-1.5 max-h-48 space-y-1 overflow-auto rounded-lg border border-border-subtle bg-surface-2/40 p-2">
+                    <div className="mt-1.5 max-h-48 space-y-1 overflow-auto rounded-lg border border-border bg-surface p-2">
                       {rest.map((item, idx) => (
                         <div key={item.model} className="flex items-center justify-between gap-2 font-mono text-[11px]">
                           <span className="truncate text-text-main">
@@ -370,100 +528,161 @@ function RoutingCard({ account, busy, t, locale, onCheck }) {
                   </details>
                 )}
               </div>
-            )}
-
-            {/* 3. Collapsible Technical Details (collapsed by default) */}
-            {detailsOpen && (
-              <div data-routing-tech-details className="space-y-3 rounded-xl border border-border-subtle bg-surface-2/40 p-3">
-                <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3">
-                  <FieldRow label={t.headerModel}>{result.headerModel || t.absent}</FieldRow>
-                  <FieldRow label={t.sseModel}>{result.sseModels?.length ? result.sseModels.join(", ") : t.absent}</FieldRow>
-                  <FieldRow label={t.safetyBuffering}>
-                    {result.safetyBufferingEnabled != null || result.safetyBufferingFasterModel != null || result.sseSafetyBuffering != null ? (
-                      <span className="flex flex-col gap-0.5">
-                        <span>{t.sbHeaderEnabled}: {result.safetyBufferingEnabled ?? t.absent}</span>
-                        <span>{t.sbHeaderFaster}: {result.safetyBufferingFasterModel ?? t.absent}</span>
-                        <span>{t.sbSse}: {result.sseSafetyBuffering === null || result.sseSafetyBuffering === undefined ? t.absent : String(result.sseSafetyBuffering)}</span>
-                      </span>
-                    ) : (
-                      <span className="text-amber-700 dark:text-amber-300">{t.absent}</span>
-                    )}
-                  </FieldRow>
-                  <FieldRow label={t.turnState}>
-                    {result.turnState?.present ? t.turnStateMeta(result.turnState) : t.absent}
-                  </FieldRow>
-                  <FieldRow label={t.latency}>{formatMs(result.ttfbMs)} / {formatMs(result.elapsedMs)}</FieldRow>
-                  {result.usage && (
-                    <FieldRow label={t.usage} mono={false}>{t.usageMeta(result.usage)}</FieldRow>
-                  )}
-                  <FieldRow label={t.requestId} breakAll>{result.requestId || "—"}</FieldRow>
-                  <FieldRow label={t.cfRay}>{result.cfRay ? `${result.cfRay}${result.cfPop ? ` (${result.cfPop})` : ""}` : "—"}</FieldRow>
-                  <FieldRow label={t.planLimit}>{result.planType || result.activeLimit ? `${result.planType || "—"} / ${result.activeLimit || "—"}` : "—"}</FieldRow>
-                  <FieldRow label={t.httpStatus}>{result.status ?? "—"}</FieldRow>
-                  <FieldRow label={t.serviceTier}>{result.serviceTier || "—"}</FieldRow>
-                  <FieldRow label={t.checkedAt} mono={false}>
-                    {result.checkedAt ? new Date(result.checkedAt).toLocaleString(locale === "en" ? "en-US" : "zh-CN", { hour12: false }) : "—"}
-                  </FieldRow>
-                  {result.sampleErrors?.length > 0 && (
-                    <FieldRow label={t.sampleErrors} mono={false}>
-                      <span className="text-amber-700 dark:text-amber-300">{result.sampleErrors.length} ({[...new Set(result.sampleErrors)].join("; ")})</span>
-                    </FieldRow>
-                  )}
-                </dl>
-
-                <details className="rounded-lg border border-border-subtle bg-surface">
-                  <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11px] font-medium text-text-muted hover:text-text-main">
-                    {t.rawHeadersToggle(rawHeaderEntries.length)}
-                  </summary>
-                  <div className="max-h-52 overflow-auto border-t border-border-subtle px-2.5 py-1.5">
-                    {rawHeaderEntries.length === 0 ? (
-                      <p className="text-[11px] text-text-muted">{t.noHeaders}</p>
-                    ) : (
-                      <table className="w-full text-left font-mono text-[11px]">
-                        <tbody>
-                          {rawHeaderEntries.map(([k, v]) => (
-                            <tr key={k} className="border-b border-border-subtle last:border-b-0">
-                              <th className="whitespace-nowrap py-1 pr-3 align-top font-semibold text-text-muted">{k}</th>
-                              <td className="break-all py-1 text-text-main">{v}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
-                </details>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 py-4 text-center">
+                <span className={`material-symbols-outlined text-[28px] ${
+                  hasSafetySignal ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"
+                }`}>
+                  {hasSafetySignal ? "verified_user" : "warning"}
+                </span>
+                <p className="text-xs font-medium text-text-main">
+                  {hasSafetySignal ? t.sbPresent : t.sbAbsent}
+                </p>
+                {isProtocolOnly && <p className="text-[11px] text-text-muted">{t.protocolOnlyHint}</p>}
               </div>
             )}
           </div>
         )}
       </div>
 
-      {/* 4. Compact Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-2.5">
-        {result ? (
-          <button
-            type="button"
-            aria-expanded={detailsOpen}
-            onClick={() => setDetailsOpen((open) => !open)}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-text-muted hover:bg-surface-2 hover:text-text-main"
+      {/* 3. Exposed Metrics Bar + Actions (aligned with Pelican AccountCard) */}
+      <div className="p-4">
+        <dl className="grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-2" data-routing-metrics>
+          <Metric
+            label={t.metricTps}
+            title={isLegacyTpsEstimate ? t.metricTpsLegacyTitle : t.metricTpsTitle}
+            sub={isLegacyTpsEstimate ? t.metricTpsLegacySub : null}
           >
-            <span className={`material-symbols-outlined text-[16px] transition-transform ${detailsOpen ? "rotate-90" : ""}`}>chevron_right</span>
-            {t.technicalDetails}
-          </button>
-        ) : (
-          <span />
-        )}
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="secondary" icon="query_stats" disabled={busy} onClick={() => onCheck([account.id])}>
+            {tokPerSec !== null ? tokPerSec.toFixed(1) : "—"}
+          </Metric>
+          <Metric
+            label={t.metricOutputTokens}
+            title={result?.usage ? t.usageMeta(result.usage) : undefined}
+            sub={result?.usage ? t.metricTokensSub(result.usage) : null}
+          >
+            {formatNumber(result?.usage?.output_tokens, locale)}
+          </Metric>
+          <Metric
+            label={t.metricElapsed}
+            title={result ? `${formatMs(result.ttfbMs)} / ${formatMs(result.elapsedMs)}` : undefined}
+            sub={result && typeof result.ttfbMs === "number" ? t.metricTtfbSub(result.ttfbMs) : null}
+          >
+            {formatElapsed(result?.elapsedMs, locale)}
+          </Metric>
+          <Metric label={t.metricSamples} danger={sampleDanger} sub={sampleSub}>
+            {sampleValue}
+          </Metric>
+          <Metric label={t.metricCheckedAt} title={checkedCompact.full} sub={checkedCompact.date} compact>
+            {checkedCompact.time}
+          </Metric>
+        </dl>
+
+        {/* 4. Footer Actions */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="play_arrow"
+            disabled={busy}
+            onClick={() => onCheck([account.id])}
+          >
             {result ? t.recheck : t.runOne}
           </Button>
+          {result && (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((open) => !open)}
+            >
+              <span className="inline-flex items-center gap-0.5">
+                <span className={`material-symbols-outlined text-[16px] transition-transform ${detailsOpen ? "rotate-90" : ""}`}>chevron_right</span>
+                {t.technicalDetails}
+              </span>
+            </Button>
+          )}
+          {result && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="delete_outline"
+              disabled={busy || deleting}
+              title={t.deleteResultTitle}
+              aria-label={`${t.deleteResult} ${account.name}`}
+              onClick={() => onDelete(account)}
+            >
+              {t.deleteResult}
+            </Button>
+          )}
           <Link
-            className="px-1 py-1 text-xs font-medium text-primary hover:underline"
+            className="ml-auto py-1 text-xs font-medium text-primary hover:underline"
             href={`/dashboard/diagnostics?focusConnectionId=${encodeURIComponent(account.id)}`}
           >
             {t.detailsLink}
           </Link>
         </div>
+
+        {/* 5. Collapsible Technical Details (default collapsed) */}
+        {result && detailsOpen && (
+          <div data-routing-tech-details className="mt-3 space-y-3 rounded-xl border border-border bg-surface-2/60 p-3">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3">
+              <FieldRow label={t.headerModel}>{result.headerModel || t.absent}</FieldRow>
+              <FieldRow label={t.sseModel}>{result.sseModels?.length ? result.sseModels.join(", ") : t.absent}</FieldRow>
+              <FieldRow label={t.safetyBuffering}>
+                {hasSafetySignal ? (
+                  <span className="flex flex-col gap-0.5">
+                    <span>{t.sbHeaderEnabled}: {result.safetyBufferingEnabled ?? t.absent}</span>
+                    <span>{t.sbHeaderFaster}: {result.safetyBufferingFasterModel ?? t.absent}</span>
+                    <span>{t.sbSse}: {result.sseSafetyBuffering === null || result.sseSafetyBuffering === undefined ? t.absent : String(result.sseSafetyBuffering)}</span>
+                  </span>
+                ) : (
+                  <span className="text-amber-700 dark:text-amber-300">{t.absent}</span>
+                )}
+              </FieldRow>
+              <FieldRow label={t.turnState}>
+                {result.turnState?.present ? t.turnStateMeta(result.turnState) : t.absent}
+              </FieldRow>
+              <FieldRow label={t.latency}>{formatMs(result.ttfbMs)} / {formatMs(result.elapsedMs)}</FieldRow>
+              <FieldRow label={t.genDuration}>
+                {`${formatMs(result.generationMs)} / ${tokPerSec !== null ? `${tokPerSec.toFixed(1)} tok/s` : "—"}`}
+              </FieldRow>
+              {result.usage && (
+                <FieldRow label={t.usage} mono={false}>{t.usageMeta(result.usage)}</FieldRow>
+              )}
+              <FieldRow label={t.requestId} breakAll>{result.requestId || "—"}</FieldRow>
+              <FieldRow label={t.cfRay}>{result.cfRay ? `${result.cfRay}${result.cfPop ? ` (${result.cfPop})` : ""}` : "—"}</FieldRow>
+              <FieldRow label={t.planLimit}>{result.planType || result.activeLimit ? `${result.planType || "—"} / ${result.activeLimit || "—"}` : "—"}</FieldRow>
+              <FieldRow label={t.httpStatus}>{result.status ?? "—"}</FieldRow>
+              <FieldRow label={t.serviceTier}>{result.serviceTier || "—"}</FieldRow>
+              <FieldRow label={t.checkedAt} mono={false}>{checkedCompact.full || "—"}</FieldRow>
+              {result.sampleErrors?.length > 0 && (
+                <FieldRow label={t.sampleErrors} mono={false}>
+                  <span className="text-amber-700 dark:text-amber-300">{result.sampleErrors.length} ({[...new Set(result.sampleErrors)].join("; ")})</span>
+                </FieldRow>
+              )}
+            </dl>
+
+            <details className="rounded-lg border border-border-subtle bg-surface">
+              <summary className="cursor-pointer select-none px-2.5 py-1.5 text-[11px] font-medium text-text-muted hover:text-text-main">
+                {t.rawHeadersToggle(rawHeaderEntries.length)}
+              </summary>
+              <div className="max-h-52 overflow-auto border-t border-border-subtle px-2.5 py-1.5">
+                {rawHeaderEntries.length === 0 ? (
+                  <p className="text-[11px] text-text-muted">{t.noHeaders}</p>
+                ) : (
+                  <dl className="divide-y divide-border-subtle font-mono text-[11px]">
+                    {rawHeaderEntries.map(([k, v]) => (
+                      <div key={k} className="grid grid-cols-1 gap-x-3 gap-y-0.5 py-1 sm:grid-cols-[minmax(0,44%)_minmax(0,1fr)]">
+                        <dt className="break-words font-semibold text-text-muted [overflow-wrap:anywhere]">{k}</dt>
+                        <dd className="break-words text-text-main [overflow-wrap:anywhere]">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+              </div>
+            </details>
+          </div>
+        )}
       </div>
     </article>
   );
@@ -480,6 +699,7 @@ export default function CodexRoutingCheckPanel() {
   const [search, setSearch] = useState("");
   const [verdictFilter, setVerdictFilter] = useState("all");
   const [running, setRunning] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
@@ -582,6 +802,28 @@ export default function CodexRoutingCheckPanel() {
         body: JSON.stringify({ action: "stop" }),
       });
     } catch { /* best effort stop */ }
+  }
+
+  async function deleteOne(account) {
+    if (!account?.id || deletingId || running) return;
+    setDeletingId(account.id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/codex-routing-check", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: account.id }),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(payload.error || "Delete failed.");
+      setNotice(t.deletedNotice(account.name));
+      await load(false);
+    } catch (cause) {
+      setError(cause.message);
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   async function clearAll() {
@@ -707,7 +949,7 @@ export default function CodexRoutingCheckPanel() {
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <input
             aria-label={t.searchPlaceholder}
-            className={`${control} sm:!w-56`}
+            className={`${control} sm:!w-64`}
             placeholder={t.searchPlaceholder}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -744,15 +986,17 @@ export default function CodexRoutingCheckPanel() {
           {accounts.length === 0 ? t.emptyAccounts : t.emptyFiltered}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
           {visibleAccounts.map((account) => (
             <RoutingCard
               key={account.id}
               account={account}
               busy={running}
+              deleting={deletingId === account.id}
               t={t}
               locale={locale}
               onCheck={runCheck}
+              onDelete={deleteOne}
             />
           ))}
         </div>

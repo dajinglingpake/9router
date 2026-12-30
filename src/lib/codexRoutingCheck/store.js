@@ -15,11 +15,13 @@ import { isCodexSparkModel } from "open-sse/config/codexConstants.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { refreshProviderCredentials, shouldRefreshCredentials } from "open-sse/services/oauthCredentialManager.js";
 import {
+  computeCodexOutputTokPerSecFromSamples,
   evaluateCodexRoutingCheck,
   extractCodexRoutingHeaders,
   normalizeCodexModelId,
   parseCodexSseRoutingSnapshot,
   resolveActualCodexModel,
+  resolveCodexOutputTokPerSec,
 } from "@/shared/utils/codexRouting.js";
 import {
   generateFingerprintChallenges,
@@ -455,6 +457,10 @@ export async function probeCodexAccountRouting({
           sseReasoning: null,
           fingerprint: null,
           usage: null,
+          generationMs: null,
+          outputTokPerSec: null,
+          okSamples: 0,
+          totalSamples: 1,
           verdict: evaluation.verdict,
           reasons: evaluation.reasons,
           error: summarizeErrorBody(errorText, response.status),
@@ -491,6 +497,10 @@ export async function probeCodexAccountRouting({
         status: response.status,
         ttfbMs,
         elapsedMs: Date.now() - startedAt,
+        generationMs: null,
+        outputTokPerSec: null,
+        okSamples: 1,
+        totalSamples: 1,
         checkedAt,
         ...headerInfo,
         sseModels: sse.sseModels,
@@ -582,6 +592,7 @@ export async function probeCodexAccountRouting({
             expected_count: challenge.expected_count,
             status: response.status,
             ttfbMs,
+            elapsedMs: Date.now() - cStart,
             headerInfo,
             sseModels: [],
             sseSafetyBuffering: undefined,
@@ -597,6 +608,7 @@ export async function probeCodexAccountRouting({
           expected_count: challenge.expected_count,
           status: response.status,
           ttfbMs,
+          elapsedMs: Date.now() - cStart,
           headerInfo,
           ...sse,
         };
@@ -607,6 +619,7 @@ export async function probeCodexAccountRouting({
           expected_count: challenge.expected_count,
           status: null,
           ttfbMs: null,
+          elapsedMs: Date.now() - cStart,
           headerInfo: null,
           sseModels: [],
           sseSafetyBuffering: undefined,
@@ -689,6 +702,10 @@ export async function probeCodexAccountRouting({
     error: fatalError,
   });
 
+  const okSamples = sampleResults.filter((s) => s.status >= 200 && s.status < 300).length;
+  const totalSamples = challenges.length;
+  const throughput = computeCodexOutputTokPerSecFromSamples(sampleResults);
+
   return {
     connectionId,
     accountName,
@@ -701,6 +718,10 @@ export async function probeCodexAccountRouting({
     status,
     ttfbMs,
     elapsedMs: Date.now() - startedAt,
+    generationMs: throughput.generationMs,
+    outputTokPerSec: throughput.outputTokPerSec,
+    okSamples,
+    totalSamples,
     checkedAt,
     ...headerInfo,
     sseModels: allSseModels,
@@ -766,7 +787,17 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
         ...(accountPlan ? { accountPlan } : {}),
         ...getAccountQualityMetadata(connection),
         appealHistory: appeals[connection.id] || null,
-        result: state.results.get(connection.id) || null,
+        result: (() => {
+          const stored = state.results.get(connection.id);
+          if (!stored) return null;
+          if (stored.outputTokPerSec !== undefined) return stored;
+          const computed = resolveCodexOutputTokPerSec(stored);
+          return {
+            ...stored,
+            outputTokPerSec: computed,
+            ...(computed !== null ? { outputTokPerSecEstimated: true } : {}),
+          };
+        })(),
       };
     }),
   };

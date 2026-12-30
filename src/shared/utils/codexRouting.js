@@ -312,3 +312,99 @@ export function parseCodexSseRoutingSnapshot(payload) {
     reasoning,
   };
 }
+
+const MIN_GENERATION_WINDOW_MS = 100;
+
+function effectiveSampleGenerationMs(elapsedMs, ttfbMs) {
+  if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs <= 0) return null;
+  if (typeof ttfbMs === "number" && Number.isFinite(ttfbMs) && ttfbMs >= 0 && ttfbMs < elapsedMs) {
+    const genMs = elapsedMs - ttfbMs;
+    if (genMs >= MIN_GENERATION_WINDOW_MS) return genMs;
+  }
+  return elapsedMs;
+}
+
+/**
+ * Computes weighted per-stream output tokens/sec across completed samples.
+ * Summing per-sample durations avoids multiplying throughput on parallel probes.
+ */
+export function computeCodexOutputTokPerSecFromSamples(samples) {
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return { outputTokPerSec: null, generationMs: null, measuredSamples: 0 };
+  }
+  let totalOutputTokens = 0;
+  let totalGenerationMs = 0;
+  let measuredSamples = 0;
+
+  for (const sample of samples) {
+    if (!sample || typeof sample !== "object") continue;
+    if (sample.status !== undefined && (typeof sample.status !== "number" || sample.status < 200 || sample.status >= 300)) {
+      continue;
+    }
+    const outTokens = sample.usage?.output_tokens ?? sample.outputTokens;
+    if (typeof outTokens !== "number" || !Number.isFinite(outTokens) || outTokens <= 0) continue;
+    const genMs = effectiveSampleGenerationMs(sample.elapsedMs, sample.ttfbMs);
+    if (genMs === null) continue;
+    totalOutputTokens += outTokens;
+    totalGenerationMs += genMs;
+    measuredSamples += 1;
+  }
+
+  if (measuredSamples === 0 || totalGenerationMs <= 0 || totalOutputTokens <= 0) {
+    return { outputTokPerSec: null, generationMs: null, measuredSamples: 0 };
+  }
+
+  return {
+    outputTokPerSec: Number((totalOutputTokens / (totalGenerationMs / 1000)).toFixed(2)),
+    generationMs: Math.round(totalGenerationMs),
+    measuredSamples,
+  };
+}
+
+/**
+ * Resolves output tok/s from a routing check result, safely back-calculating
+ * legacy persisted records that lack an explicit `outputTokPerSec` field.
+ */
+export function resolveCodexOutputTokPerSec(result) {
+  if (!result || typeof result !== "object") return null;
+  if (typeof result.outputTokPerSec === "number" && Number.isFinite(result.outputTokPerSec) && result.outputTokPerSec >= 0) {
+    return result.outputTokPerSec;
+  }
+  if (Array.isArray(result.samples)) {
+    return computeCodexOutputTokPerSecFromSamples(result.samples).outputTokPerSec;
+  }
+
+  const outTokens = result.usage?.output_tokens;
+  if (typeof outTokens !== "number" || !Number.isFinite(outTokens) || outTokens <= 0) {
+    return null;
+  }
+
+  if (typeof result.generationMs === "number" && Number.isFinite(result.generationMs) && result.generationMs > 0) {
+    return Number((outTokens / (result.generationMs / 1000)).toFixed(2));
+  }
+
+  const perSampleMs = effectiveSampleGenerationMs(result.elapsedMs, result.ttfbMs);
+  if (perSampleMs === null) return null;
+
+  let parallelCount = 1;
+  if (result.probeMode === "fingerprint") {
+    const okSamples = Number.isInteger(result.okSamples) && result.okSamples > 0 ? result.okSamples : null;
+    const expected = Number.isInteger(result.fingerprint?.expectedOutputs) && result.fingerprint.expectedOutputs > 0
+      ? result.fingerprint.expectedOutputs
+      : null;
+    const errCount = Array.isArray(result.sampleErrors) ? result.sampleErrors.length : null;
+    const used = Number.isInteger(result.fingerprint?.usedOutputs) && result.fingerprint.usedOutputs > 0
+      ? result.fingerprint.usedOutputs
+      : null;
+
+    if (okSamples !== null) {
+      parallelCount = okSamples;
+    } else if (expected !== null && errCount !== null) {
+      parallelCount = Math.max(1, expected - errCount);
+    } else if (used !== null) {
+      parallelCount = used;
+    }
+  }
+
+  return Number((outTokens / ((perSampleMs * parallelCount) / 1000)).toFixed(2));
+}

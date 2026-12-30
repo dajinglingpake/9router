@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { createRequire } from "node:module";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import {
   buildCodexRoutingMeta,
+  computeCodexOutputTokPerSecFromSamples,
   describeTurnState,
   evaluateCodexRoutingCheck,
   extractCodexRoutingHeaders,
@@ -12,6 +14,7 @@ import {
   normalizeCodexModelId,
   parseCodexSseRoutingSnapshot,
   resolveActualCodexModel,
+  resolveCodexOutputTokPerSec,
   sanitizeRoutingMeta,
 } from "@/shared/utils/codexRouting.js";
 import { convertResponsesStreamToJson } from "open-sse/transformer/streamToJsonConverter.js";
@@ -254,6 +257,62 @@ describe("codexRouting utilities", () => {
       serviceTier: "auto",
       reasoning: null,
     });
+  });
+
+  it("computes accurate per-stream output tok/s from parallel samples and falls back safely", () => {
+    const empty = computeCodexOutputTokPerSecFromSamples([]);
+    expect(empty).toEqual({ outputTokPerSec: null, generationMs: null, measuredSamples: 0 });
+
+    // 3 parallel samples: genMs = 2500, 3400, 8300 => total 14200ms; total out = 1050 => 73.94 tok/s
+    // (NOT 1050 / 9.0s = 116.7 tok/s or 3x inflated!)
+    const parallel = computeCodexOutputTokPerSecFromSamples([
+      { status: 200, ttfbMs: 500, elapsedMs: 3000, usage: { output_tokens: 300 } },
+      { status: 200, ttfbMs: 600, elapsedMs: 4000, usage: { output_tokens: 350 } },
+      { status: 200, ttfbMs: 700, elapsedMs: 9000, usage: { output_tokens: 400 } },
+      // Failed / empty samples ignored
+      { status: 429, ttfbMs: 100, elapsedMs: 200, usage: { output_tokens: 999 } },
+      { status: 200, ttfbMs: 100, elapsedMs: 500, usage: { output_tokens: 0 } },
+    ]);
+    expect(parallel.measuredSamples).toBe(3);
+    expect(parallel.generationMs).toBe(14200);
+    expect(parallel.outputTokPerSec).toBeCloseTo(73.94, 2);
+
+    // Buffered response where headers arrive with final chunk (elapsed - ttfb < 100ms): uses elapsedMs
+    const buffered = computeCodexOutputTokPerSecFromSamples([
+      { status: 200, ttfbMs: 980, elapsedMs: 1000, usage: { output_tokens: 50 } },
+    ]);
+    expect(buffered.generationMs).toBe(1000);
+    expect(buffered.outputTokPerSec).toBe(50);
+
+    // Persisted value wins directly
+    expect(resolveCodexOutputTokPerSec({ outputTokPerSec: 88.5, elapsedMs: 1000, usage: { output_tokens: 999 } })).toBe(88.5);
+
+    // Legacy 3-sample fingerprint record missing outputTokPerSec (no 3x inflation)
+    expect(resolveCodexOutputTokPerSec({
+      probeMode: "fingerprint",
+      ttfbMs: 500,
+      elapsedMs: 3500,
+      usage: { output_tokens: 900 },
+      fingerprint: { expectedOutputs: 3, usedOutputs: 3 },
+      sampleErrors: [],
+    })).toBe(100); // 900 / ((3.0s) * 3)
+
+    // Legacy partial fingerprint record (2 failed => divisor 1)
+    expect(resolveCodexOutputTokPerSec({
+      probeMode: "fingerprint",
+      ttfbMs: 500,
+      elapsedMs: 4500,
+      usage: { output_tokens: 400 },
+      fingerprint: { expectedOutputs: 3, usedOutputs: 1 },
+      sampleErrors: ["timeout", "timeout"],
+    })).toBe(100); // 400 / 4.0s
+
+    // Legacy protocol / missing usage / invalid values => null
+    expect(resolveCodexOutputTokPerSec({ probeMode: "protocol", status: 200, elapsedMs: 500, usage: null })).toBeNull();
+    expect(resolveCodexOutputTokPerSec({ usage: { output_tokens: 0 }, elapsedMs: 1000 })).toBeNull();
+    expect(resolveCodexOutputTokPerSec({ usage: { output_tokens: 100 }, elapsedMs: 0 })).toBeNull();
+    expect(resolveCodexOutputTokPerSec({ outputTokPerSec: Number.NaN })).toBeNull();
+    expect(resolveCodexOutputTokPerSec(null)).toBeNull();
   });
 
   it("keeps safety_buffering off standard Responses JSON and delivers it via onRouting callback", async () => {
@@ -611,9 +670,55 @@ describe("codexRouting store, persistence, and legacy DB compatibility", () => {
     expect(res.actualModel).toBe("gpt-5.6-luna");
     expect(res.sseModels).toEqual(["gpt-6.3-astra"]);
     expect(res.sampleErrors).toHaveLength(2);
+    expect(res.okSamples).toBe(1);
+    expect(res.totalSamples).toBe(3);
+    expect(typeof res.outputTokPerSec === "number" || res.outputTokPerSec === null).toBe(true);
     expect(res.usage).toEqual({ input_tokens: 210, output_tokens: 1032, reasoning_tokens: 104 });
     expect(res.turnState.length).toBe(780);
     expect(JSON.stringify(res)).not.toContain(FAKE_TURN_STATE);
+  });
+
+  it("computes outputTokPerSec cleanly on persisted legacy results without modifying disk", async () => {
+    const conn = await db.createProviderConnection({
+      provider: "codex",
+      authType: "oauth",
+      name: "legacy-tps@example.com",
+      email: "legacy-tps@example.com",
+      accessToken: "valid-token",
+      expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+    });
+    const storePath = path.join(tempDir, "codex-routing-checks.json");
+    const existing = fs.existsSync(storePath) ? JSON.parse(fs.readFileSync(storePath, "utf8")) : {};
+    existing[conn.id] = {
+      connectionId: conn.id,
+      probeMode: "fingerprint",
+      requestedModel: "gpt-6.3-astra",
+      expectedModel: "gpt-6.3-astra",
+      effort: "low",
+      status: 200,
+      ttfbMs: 500,
+      elapsedMs: 5500,
+      checkedAt: "2026-12-30T01:00:00.000Z",
+      usage: { input_tokens: 600, output_tokens: 1200, reasoning_tokens: 150 },
+      fingerprint: { decision: "scored", prediction: "gpt-6.3-astra", probability: 0.99, probabilityStatus: "reference_calibrated", usedOutputs: 3, expectedOutputs: 3, candidates: [] },
+      sampleErrors: [],
+      verdict: "matched",
+      reasons: ["model_matched"],
+    };
+    fs.writeFileSync(storePath, JSON.stringify(existing));
+
+    delete globalThis.__ninerouterCodexRoutingChecks;
+    vi.resetModules();
+    const freshStore = await import("@/lib/codexRoutingCheck/store.js");
+    const listed = await freshStore.listCodexRoutingChecks();
+    const legacyAcc = listed.accounts.find((a) => a.id === conn.id);
+    // 1200 / ((5.5 - 0.5) * 3) = 80 tok/s
+    expect(legacyAcc.result.outputTokPerSec).toBe(80);
+    expect(legacyAcc.result.outputTokPerSecEstimated).toBe(true);
+
+    // Ensure disk JSON was NOT rewritten on read
+    const afterDisk = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    expect(afterDisk[conn.id].outputTokPerSec).toBeUndefined();
   });
 
   it("scores replies offline via bundled lmfpd-sdk and lmfpd-data with zero network calls", async () => {
@@ -692,5 +797,261 @@ describe("codexRouting store, persistence, and legacy DB compatibility", () => {
     expect(diagLive.routing.actualModel).toBe("gpt-6-luna");
     expect(diagLive.routing.mismatch).toBe(true);
     expect(diagLive.requestId).toBe("req-live-1");
+  });
+});
+
+describe("CodexRoutingCheckPanel card metrics and interactions", () => {
+  const require = createRequire(import.meta.url);
+  let code;
+
+  beforeAll(async () => {
+    const swc = require("next/dist/build/swc");
+    await swc.loadBindings();
+    const source = fs.readFileSync(
+      new URL("../../src/app/(dashboard)/dashboard/diagnostics/CodexRoutingCheckPanel.js", import.meta.url),
+      "utf8"
+    );
+    ({ code } = await swc.transform(source, {
+      filename: "CodexRoutingCheckPanel.js",
+      jsc: { parser: { syntax: "ecmascript", jsx: true }, transform: { react: { runtime: "automatic" } } },
+      module: { type: "commonjs" },
+    }));
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  function mountPanel(data, locale = "zh-CN") {
+    const fetchMock = vi.fn(async (_url, options) => ({
+      ok: true,
+      json: async () => options?.method === "DELETE" ? { deleted: 1 } : data,
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const states = [];
+    let cursor = 0;
+    const mod = { exports: {} };
+    const scopedRequire = (name) => {
+      if (name === "react") {
+        return {
+          ...require("react"),
+          useEffect: () => {},
+          useCallback: (fn) => fn,
+          useMemo: (fn) => fn(),
+          useRef: (value) => ({ current: value }),
+          useState: (initial) => {
+            const index = cursor++;
+            if (!Object.hasOwn(states, index)) {
+              states[index] = index === 0 ? locale : index === 1 ? data : (typeof initial === "function" ? initial() : initial);
+            }
+            return [states[index], (value) => { states[index] = typeof value === "function" ? value(states[index]) : value; }];
+          },
+        };
+      }
+      if (name === "react/jsx-runtime") return require(name);
+      if (name === "next/link") return "a";
+      if (name === "@/shared/components/Button") return "button";
+      if (name === "@/shared/components/Modal") return { ConfirmModal: "confirm-modal" };
+      if (name === "@/shared/components/AccountQualityBadge") return "quality-badge";
+      if (name === "@/shared/components/AccountPlanBadge") return "plan-badge";
+      if (name === "@/shared/utils/codexRouting.js") return { resolveCodexOutputTokPerSec };
+      if (name === "@/i18n/preference") return { getPreferredLocale: () => locale };
+      if (name === "@/i18n/runtime") return { onLocaleChange: () => () => {} };
+      return name;
+    };
+    new Function("require", "module", "exports", code)(scopedRequire, mod, mod.exports);
+
+    const walk = (node) => {
+      if (Array.isArray(node)) return node.flatMap(walk);
+      if (!node || typeof node !== "object") return [];
+      if (typeof node.type === "function") return walk(node.type(node.props));
+      return [node, ...walk(node.props?.children)];
+    };
+    const renderNodes = () => {
+      cursor = 0;
+      const root = mod.exports.default();
+      return walk(root);
+    };
+    const textOf = (node) => {
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(textOf).join("");
+      if (!node || typeof node !== "object") return "";
+      if (typeof node.type === "function") return textOf(node.type(node.props));
+      return textOf(node.props?.children);
+    };
+    return { fetchMock, renderNodes, textOf };
+  }
+
+  it("renders exposed bottom metrics for fingerprint, legacy, and protocol cards and toggles technical details", async () => {
+    const data = {
+      fingerprintBank: { available: true, modelCount: 90, builtAt: "2026-12-01" },
+      defaultModel: "gpt-6.3-astra",
+      models: [{ id: "gpt-6.3-astra", name: "gpt-6.3-astra", efforts: ["low", "medium", "high"] }],
+      accounts: [
+        {
+          id: "acc-fp",
+          name: "Pro Verified",
+          email: "pro@example.com",
+          enabled: true,
+          provider: "codex",
+          result: {
+            connectionId: "acc-fp",
+            probeMode: "fingerprint",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            actualModel: "gpt-6.3-astra",
+            effort: "low",
+            status: 200,
+            ttfbMs: 620,
+            elapsedMs: 4200,
+            generationMs: 10500,
+            outputTokPerSec: 98.4,
+            okSamples: 3,
+            totalSamples: 3,
+            checkedAt: "2026-12-30T01:20:00.000Z",
+            headerModel: "gpt-6.3-astra",
+            sseModels: ["gpt-6.3-astra"],
+            safetyBufferingEnabled: "true",
+            turnState: { present: true, length: 780, decodedBytes: 585, looksBase64: true, prefix: "gAAA" },
+            requestId: "req-fp-99",
+            cfRay: "abc123-KIX",
+            cfPop: "KIX",
+            planType: "prolite",
+            activeLimit: "premium",
+            serviceTier: "auto",
+            usage: { input_tokens: 630, output_tokens: 1032, reasoning_tokens: 104 },
+            rawHeaders: { "openai-model": "gpt-6.3-astra", "cf-ray": "abc123-KIX" },
+            fingerprint: {
+              decision: "scored",
+              prediction: "gpt-6.3-astra",
+              probability: 0.996,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [
+                { model: "gpt-6.3-astra", displayName: "gpt-6.3-astra", probability: 0.996, score: 4.5 },
+                { model: "gpt-6.2-sol", displayName: "gpt-6.2-sol", probability: 0.003, score: 1.2 },
+              ],
+            },
+            verdict: "matched",
+          },
+        },
+        {
+          id: "acc-legacy",
+          name: "Legacy Account",
+          email: "legacy@example.com",
+          enabled: true,
+          provider: "codex",
+          result: {
+            connectionId: "acc-legacy",
+            probeMode: "fingerprint",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            actualModel: "gpt-6.3-astra",
+            effort: "low",
+            status: 200,
+            ttfbMs: 500,
+            elapsedMs: 5500,
+            checkedAt: "2026-12-29T23:10:00.000Z",
+            usage: { input_tokens: 500, output_tokens: 1200, reasoning_tokens: 0 },
+            fingerprint: {
+              decision: "scored",
+              prediction: "gpt-6.3-astra",
+              probability: 0.91,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [],
+            },
+            sampleErrors: [],
+            verdict: "matched",
+          },
+        },
+        {
+          id: "acc-proto",
+          name: "Protocol Account",
+          email: "proto@example.com",
+          enabled: true,
+          provider: "codex",
+          result: {
+            connectionId: "acc-proto",
+            probeMode: "protocol",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            actualModel: "gpt-6.3-astra",
+            effort: "low",
+            status: 200,
+            ttfbMs: 320,
+            elapsedMs: 410,
+            outputTokPerSec: null,
+            checkedAt: "2026-12-30T01:22:00.000Z",
+            verdict: "no_safety_buffering",
+          },
+        },
+      ],
+    };
+
+    const ui = mountPanel(data, "zh-CN");
+    const initialNodes = ui.renderNodes();
+    const fpCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-fp");
+    const fpText = ui.textOf(fpCard);
+    expect(fpText).toContain("输出 tok/s");
+    expect(fpText).toContain("98.4");
+    expect(fpText).toContain("输出 tokens");
+    expect(fpText).toContain("1,032");
+    expect(fpText).toContain("总耗时");
+    expect(fpText).toContain("4.2 秒");
+    expect(fpText).toContain("TTFB 620 ms");
+    expect(fpText).toContain("有效样本");
+    expect(fpText).toContain("3/3");
+    expect(fpText).toContain("检测时间");
+    expect(initialNodes.find((n) => n.props?.["data-routing-tech-details"])).toBeUndefined();
+
+    // Legacy card missing outputTokPerSec computes 1200 / ((5.5-0.5)*3) = 80.0
+    const legacyCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-legacy");
+    expect(ui.textOf(legacyCard)).toContain("80.0");
+    expect(ui.textOf(legacyCard)).toContain("回算");
+
+    // Protocol card shows HTTP 200 for effective samples and — for tok/s
+    const protoCard = initialNodes.find((n) => n.props?.["data-routing-card"] === "acc-proto");
+    const protoText = ui.textOf(protoCard);
+    expect(protoText).toContain("HTTP 200");
+    expect(protoText).toContain("协议");
+
+    // Toggle technical details on fingerprint card
+    const toggleBtn = initialNodes.find((n) => n.type === "button" && n.props?.["aria-expanded"] === false);
+    expect(toggleBtn).toBeTruthy();
+    toggleBtn.props.onClick();
+
+    const expandedNodes = ui.renderNodes();
+    const techDrawer = expandedNodes.find((n) => n.props?.["data-routing-tech-details"]);
+    expect(techDrawer).toBeTruthy();
+    const techText = ui.textOf(techDrawer);
+    expect(techText).toContain("openai-model");
+    expect(techText).toContain("SSE model");
+    expect(techText).toContain("x-codex-turn-state");
+    expect(techText).toContain("req-fp-99");
+    expect(techText).toContain("abc123-KIX");
+    expect(techText).toContain("prolite / premium");
+    expect(techText).toContain("auto");
+    expect(techText).toContain("原始响应头（2）");
+
+    // Single-card delete calls DELETE /api/codex-routing-check with { id }
+    const deleteBtn = expandedNodes.find((n) => n.type === "button" && n.props?.["aria-label"] === "删除结果 Pro Verified");
+    expect(deleteBtn).toBeTruthy();
+    await deleteBtn.props.onClick();
+    const deleteCall = ui.fetchMock.mock.calls.find(([, opts]) => opts?.method === "DELETE");
+    expect(deleteCall).toBeTruthy();
+    expect(deleteCall[0]).toBe("/api/codex-routing-check");
+    expect(JSON.parse(deleteCall[1].body)).toEqual({ id: "acc-fp" });
+
+    // Check English labels render correctly
+    const enUi = mountPanel(data, "en");
+    const enText = enUi.textOf(enUi.renderNodes().find((n) => n.props?.["data-routing-card"] === "acc-fp"));
+    expect(enText).toContain("Output tok/s");
+    expect(enText).toContain("Output tokens");
+    expect(enText).toContain("Total time");
+    expect(enText).toContain("Samples");
+    expect(enText).toContain("Checked");
+    expect(enText).toContain("Technical Details");
+    expect(enText).toContain("Delete");
   });
 });
