@@ -1308,4 +1308,500 @@ describe("Help Center DOM inspection & automation", () => {
     expect(() => new Function(`return (${performAppealDomAction.toString()})`)()).not.toThrow();
     expect(() => new Function(`return (${applyHelpIdentity.toString()})`)()).not.toThrow();
   });
+
+  it("sync waits for delayed OOPIF hydration instead of failing immediately with history_button_not_found", async () => {
+    const kids = [];
+    const clockSvg = createFakeElement("svg", {
+      children: [createFakeElement("circle"), createFakeElement("polyline")],
+    });
+    const closeBtn = createFakeElement("button", {
+      text: "×",
+      attrs: { "aria-label": "关闭" },
+      rect: { left: 360, top: 12, right: 392, bottom: 44, width: 32, height: 32 },
+    });
+    const clockBtn = createFakeElement("button", {
+      text: "",
+      children: [clockSvg],
+      rect: { left: 320, top: 12, right: 352, bottom: 44, width: 32, height: 32 },
+      onClick: () => {
+        kids.length = 0;
+        const weekHeader = createFakeElement("h4", { text: "Last 7 days" });
+        const row = createFakeElement("div", {
+          text: "Delayed ticket 500VU00001Le6baYAB",
+          attrs: { tabindex: "0" },
+          onClick: () => {
+            kids.length = 0;
+            kids.push(createFakeElement("div", { text: "Support reply ready", attrs: { "data-message-role": "assistant" } }));
+          },
+        });
+        kids.push(createFakeElement("div", { text: "Chat history" }), createFakeElement("div", { children: [weekHeader, row] }));
+      },
+    });
+    installPage({ bodyText: "", bodyChildren: kids });
+    setTimeout(() => {
+      kids.push(clockBtn, closeBtn);
+    }, 300);
+
+    const res = await performAppealDomAction({
+      type: "sync",
+      inFrame: true,
+      loadTimeoutMs: 1500,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      syncThreadWaitMs: 250,
+      minBlankSettleMs: 0,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.stage).toBe("synced_dom");
+    expect(clockBtn.click).toHaveBeenCalledTimes(1);
+    expect(res.openedThreads[0]).toMatchObject({ threadId: "500VU00001Le6baYAB", isBlank: false });
+  });
+
+  it("discovers closed shadow roots and hidden iframes via CDP DOM.getDocument(pierce: true) without leaking query secrets", async () => {
+    const send = vi.fn(async (method, params) => {
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getDocument") {
+        expect(params).toEqual({ depth: -1, pierce: true });
+        return {
+          root: {
+            nodeName: "#document",
+            children: [{
+              nodeName: "OPENAI-CHATKIT",
+              backendNodeId: 10,
+              shadowRoots: [{
+                shadowRootType: "closed",
+                backendNodeId: 20,
+                children: [{
+                  nodeName: "IFRAME",
+                  attributes: ["src", "https://cdn.platform.openai.com/chatkit/frame?token=supersecret"],
+                }],
+              }],
+            }],
+          },
+        };
+      }
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: [
+            { targetId: "cf-1", type: "iframe", url: "https://challenges.cloudflare.com/turnstile" },
+            { targetId: "ck-1", type: "iframe", url: "https://cdn.platform.openai.com/chatkit/frame?token=supersecret" },
+          ],
+        };
+      }
+      if (method === "Target.attachToTarget") return { sessionId: "sess-ck-1" };
+      if (method === "Target.detachFromTarget") return {};
+      return {};
+    });
+    const evaluate = vi.fn(async (_expr, target) => {
+      if (target === "main-1") {
+        return {
+          ok: true, chatFound: true, chatVisible: true, hasShadowRoot: false,
+          hasIframe: false, iframeSrc: "", iframeSameOrigin: false,
+          url: "https://help.openai.com/zh-hans-cn",
+        };
+      }
+      if (target === "sess-ck-1") {
+        return { ok: true, stage: "synced_dom", openedThreads: [{ threadId: "500VU00001Le6baYAB", isBlank: false }] };
+      }
+      throw new Error(`unexpected target ${target}`);
+    });
+
+    const res = await runAppealDomAction(
+      { type: "sync", syncCaptureWaitMs: 0, frameDiscoverMs: 0 },
+      { send, evaluate, mainSessionId: "main-1" }
+    );
+    expect(res).toMatchObject({ ok: true, execTarget: "oopif" });
+    expect(res.diagnostics.closedShadowRoots).toBe(1);
+    expect(res.diagnostics.enumeratedFrames.some(f => f.url === "https://cdn.platform.openai.com/chatkit/frame")).toBe(true);
+    expect(JSON.stringify(res)).not.toContain("supersecret");
+    expect(send).toHaveBeenCalledWith("Target.attachToTarget", { targetId: "ck-1", flatten: true }, null, 10_000);
+  });
+
+  it("pierces a closed shadow root directly via DOM.resolveNode + Runtime.callFunctionOn and surfaces frameErrors safely", async () => {
+    const send = vi.fn(async (method) => {
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeName: "#document",
+            children: [{
+              nodeName: "OPENAI-CHATKIT",
+              backendNodeId: 10,
+              shadowRoots: [{ shadowRootType: "closed", backendNodeId: 42, children: [] }],
+            }],
+          },
+        };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "obj-closed-42" } };
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: { ok: true, stage: "synced_dom", openedThreads: [{ threadId: "500VU00001Le6baYAB", isBlank: false }] } } };
+      }
+      return {};
+    });
+    const evaluate = vi.fn(async (expr) => {
+      if (expr.includes("inspectAppealPage")) {
+        return {
+          ok: true, chatFound: true, chatVisible: true, hasShadowRoot: false,
+          hasIframe: false, iframeSrc: "", iframeSameOrigin: false, url: "https://help.openai.com/zh-hans-cn",
+        };
+      }
+      return { ok: false, code: "not_ready", stage: "history_button_not_found", diagnostics: { view: "unknown", buttons: [] } };
+    });
+
+    const res = await runAppealDomAction(
+      { type: "sync", syncCaptureWaitMs: 0 },
+      { send, evaluate, mainSessionId: "main-1" }
+    );
+    expect(res).toMatchObject({ ok: true, execTarget: "main_page_closed_shadow" });
+    expect(send).toHaveBeenCalledWith("DOM.resolveNode", { backendNodeId: 42 }, "main-1", expect.any(Number));
+    expect(send).toHaveBeenCalledWith("Runtime.callFunctionOn", expect.objectContaining({ objectId: "obj-closed-42" }), "main-1", expect.any(Number));
+    expect(send).toHaveBeenCalledWith("Runtime.releaseObject", { objectId: "obj-closed-42" }, "main-1", 5_000);
+  });
+
+  it("fill_send ignores feedback/+ buttons, waits for enabled form submit ↑ button, updates React _valueTracker, and logs clickedButton on send_unverified", async () => {
+    const trackerSet = vi.fn();
+    const composer = createFakeElement("textarea", {
+      attrs: { placeholder: "+ 询问支持问题..." },
+      rect: { left: 10, top: 400, right: 330, bottom: 440, width: 320, height: 40 },
+    });
+    composer._valueTracker = { setValue: trackerSet };
+    const feedbackBtn = createFakeElement("button", {
+      text: "Submit feedback",
+      attrs: { "aria-label": "Submit feedback" },
+      rect: { left: 50, top: 100, right: 150, bottom: 130, width: 100, height: 30 },
+    });
+    const plusBtn = createFakeElement("button", {
+      text: "+",
+      attrs: { type: "button" },
+      rect: { left: 10, top: 445, right: 42, bottom: 477, width: 32, height: 32 },
+    });
+    const arrowBtn = createFakeElement("button", {
+      text: "",
+      disabled: true,
+      attrs: { type: "submit" },
+      rect: { left: 340, top: 445, right: 372, bottom: 477, width: 32, height: 32 },
+      children: [createFakeElement("svg", { children: [createFakeElement("path")] })],
+    });
+    const form = createFakeElement("form", { children: [plusBtn, composer, arrowBtn] });
+    const shadowChildren = [feedbackBtn, form];
+    composer.dispatchEvent = vi.fn(event => {
+      composer._events.push(event);
+      if (event.type === "input" && event.composed === true) {
+        setTimeout(() => { arrowBtn.disabled = false; }, 40);
+      }
+      return true;
+    });
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "fill_send",
+      text: "Please check my account",
+      expandTimeoutMs: 0,
+      sendWaitMs: 400,
+      verifySendTimeoutMs: 150,
+    });
+    expect(feedbackBtn.click).not.toHaveBeenCalled();
+    expect(plusBtn.click).not.toHaveBeenCalled();
+    expect(arrowBtn.click).toHaveBeenCalledTimes(1);
+    expect(trackerSet).toHaveBeenCalledWith("");
+    expect(composer._events.some(e => e.type === "input" && e.composed === true)).toBe(true);
+    expect(res).toMatchObject({ ok: false, stage: "send_unverified", method: "button", composerStillHasText: true });
+    expect(res.clickedButton).toMatchObject({ method: "form_submit", type: "submit", inForm: true });
+    expect(res.reason).toContain("clicked=form_submit:submit");
+  });
+
+  it("runAppealDomAction uses trusted CDP Input.dispatchMouseEvent when useCdpClick is enabled for fill_send", async () => {
+    const send = vi.fn(async (method) => {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: "if-1", type: "iframe", url: "https://cdn.platform.openai.com/chatkit/frame" }] };
+      if (method === "Target.attachToTarget") return { sessionId: "sess-if-1" };
+      if (method === "Target.detachFromTarget") return {};
+      return {};
+    });
+    const evaluate = vi.fn(async (expr, target) => {
+      if (target === "main-1") {
+        return {
+          ok: true, chatFound: true, chatVisible: true, hasShadowRoot: false,
+          hasIframe: true, iframeSrc: "https://cdn.platform.openai.com/chatkit/frame", iframeOrigin: "https://cdn.platform.openai.com", iframeSameOrigin: false,
+          url: "https://help.openai.com/zh-hans-cn",
+        };
+      }
+      if (target === "sess-if-1" && expr.includes('"cdpPrepareOnly":true')) {
+        return {
+          ok: true, stage: "ready_to_click", method: "button",
+          clickedButton: { method: "form_submit", type: "submit" },
+          clickPoint: { x: 356, y: 461 },
+          beforeUserCount: 0, beforeUserText: "", beforeAssistantCount: 0, beforeNonComposerSnippet: false,
+        };
+      }
+      if (target === "sess-if-1" && expr.includes('"type":"verify_send"')) {
+        return { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "user_bubble_count" };
+      }
+      throw new Error(`unexpected eval: ${target}`);
+    });
+
+    const res = await runAppealDomAction(
+      { type: "fill_send", text: "Hello CDP", frameDiscoverMs: 0 },
+      { send, evaluate, mainSessionId: "main-1", useCdpClick: true }
+    );
+    expect(res).toMatchObject({ ok: true, stage: "sent", method: "cdp_button", verified: true, execTarget: "oopif" });
+    expect(send).toHaveBeenCalledWith("Input.dispatchMouseEvent", { type: "mousePressed", x: 356, y: 461, button: "left", clickCount: 1 }, "sess-if-1", 5_000);
+    expect(send).toHaveBeenCalledWith("Input.dispatchMouseEvent", { type: "mouseReleased", x: 356, y: 461, button: "left", clickCount: 1 }, "sess-if-1", 5_000);
+  });
+
+  it("P0-1: same_process_frame resolves shadow-wrapped iframe offset via CDP DOM.getFrameOwner and falls back safely instead of clicking (0,0)", async () => {
+    const sendOk = vi.fn(async (method) => {
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "main-f", url: "https://help.openai.com/zh-hans-cn" },
+            childFrames: [{ frame: { id: "sub-f", parentId: "main-f", url: "https://cdn.platform.openai.com/chatkit" } }],
+          },
+        };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 88 };
+      if (method === "DOM.getBoxModel") return { model: { content: [800, 300, 1200, 300, 1200, 800, 800, 800] } };
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              ok: true, stage: "ready_to_click", method: "button",
+              clickPoint: { x: 100, y: 200 },
+              beforeUserCount: 0, beforeUserText: "", beforeAssistantCount: 0, beforeNonComposerSnippet: false,
+            },
+          },
+        };
+      }
+      return {};
+    });
+    const evaluateOk = vi.fn(async (expr) => expr.includes("inspectAppealPage")
+      ? { ok: true, chatFound: true, chatVisible: true, hasIframe: true, iframeSrc: "https://cdn.platform.openai.com/chatkit", iframeOrigin: "https://cdn.platform.openai.com", iframeSameOrigin: false, url: "https://help.openai.com/zh-hans-cn" }
+      : null);
+
+    // Override second Runtime.evaluate to return sent on verify_send.
+    let evalCall = 0;
+    sendOk.mockImplementation(async (method) => {
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "main-f", url: "https://help.openai.com/zh-hans-cn" },
+            childFrames: [{ frame: { id: "sub-f", parentId: "main-f", url: "https://cdn.platform.openai.com/chatkit" } }],
+          },
+        };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 88 };
+      if (method === "DOM.getBoxModel") return { model: { content: [800, 300, 1200, 300, 1200, 800, 800, 800] } };
+      if (method === "Runtime.evaluate") {
+        evalCall++;
+        if (evalCall === 1) {
+          return {
+            result: {
+              value: {
+                ok: true, stage: "ready_to_click", method: "button",
+                clickPoint: { x: 100, y: 200 },
+                beforeUserCount: 0, beforeUserText: "", beforeAssistantCount: 0, beforeNonComposerSnippet: false,
+              },
+            },
+          };
+        }
+        return { result: { value: { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "user_bubble_count" } } };
+      }
+      return {};
+    });
+
+    const resOk = await runAppealDomAction(
+      { type: "fill_send", text: "Hello subframe", frameDiscoverMs: 0 },
+      { send: sendOk, evaluate: evaluateOk, mainSessionId: "main-1", useCdpClick: true }
+    );
+    expect(resOk).toMatchObject({ ok: true, stage: "sent", method: "cdp_button", execTarget: "same_process_frame" });
+    expect(sendOk).toHaveBeenCalledWith("Input.dispatchMouseEvent", { type: "mousePressed", x: 900, y: 500, button: "left", clickCount: 1 }, "main-1", 5_000);
+
+    // When frame offset cannot be resolved, must NOT click (0,0) — must fall back to click_prepared_send!
+    let evalFail = 0;
+    const sendFallback = vi.fn(async (method) => {
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "Page.getFrameTree") {
+        return {
+          frameTree: {
+            frame: { id: "main-f", url: "https://help.openai.com/zh-hans-cn" },
+            childFrames: [{ frame: { id: "sub-f", parentId: "main-f", url: "https://cdn.platform.openai.com/chatkit" } }],
+          },
+        };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 9 };
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getFrameOwner") throw new Error("Authorization: Bearer topsecret123");
+      if (method === "Runtime.evaluate") {
+        evalFail++;
+        if (evalFail === 1) {
+          return {
+            result: {
+              value: {
+                ok: true, stage: "ready_to_click", method: "button",
+                clickPoint: { x: 20, y: 30 },
+                beforeUserCount: 0, beforeUserText: "", beforeAssistantCount: 0, beforeNonComposerSnippet: false,
+              },
+            },
+          };
+        }
+        return { result: { value: { ok: true, stage: "sent", method: "button", verified: true, verifiedBy: "user_bubble_count" } } };
+      }
+      return {};
+    });
+    const evalFallback = vi.fn(async (expr) => expr.includes("inspectAppealPage")
+      ? { ok: true, chatFound: true, chatVisible: true, hasIframe: true, iframeSrc: "https://cdn.platform.openai.com/chatkit", iframeOrigin: "https://cdn.platform.openai.com", iframeSameOrigin: false, url: "https://help.openai.com/zh-hans-cn" }
+      : null);
+
+    const resFb = await runAppealDomAction(
+      { type: "fill_send", text: "Safe fallback", frameDiscoverMs: 0 },
+      { send: sendFallback, evaluate: evalFallback, mainSessionId: "main-1", useCdpClick: true }
+    );
+    expect(resFb).toMatchObject({ ok: true, stage: "sent", method: "button", execTarget: "same_process_frame" });
+    expect(resFb.diagnostics.cdpClickSkipped).toBe("offset_unknown");
+    expect(sendFallback.mock.calls.some(([m]) => m === "Input.dispatchMouseEvent")).toBe(false);
+    expect(JSON.stringify(resFb)).not.toContain("topsecret123");
+  });
+
+  it("P0-2: main_page accumulates same-origin iframe frameElement offsets for cdpPrepareOnly clickPoint", async () => {
+    const composer = createFakeElement("textarea", {
+      rect: { left: 10, top: 100, right: 210, bottom: 140, width: 200, height: 40 },
+    });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      attrs: { type: "submit" },
+      rect: { left: 220, top: 100, right: 252, bottom: 132, width: 32, height: 32 },
+    });
+    const form = createFakeElement("form", { children: [composer, sendBtn] });
+    const iframeBody = createFakeElement("body", { children: [form] });
+    const iframeEl = createFakeElement("iframe", {
+      attrs: { src: "https://help.openai.com/chatkit" },
+      rect: { left: 700, top: 250, right: 1120, bottom: 750, width: 420, height: 500 },
+    });
+    iframeEl.clientLeft = 2;
+    iframeEl.clientTop = 3;
+    const iframeWin = { frameElement: iframeEl, getComputedStyle: node => node._style || { display: "block", visibility: "visible", opacity: "1", paddingLeft: "4px", paddingTop: "5px" } };
+    const iframeDoc = { body: iframeBody, defaultView: iframeWin, querySelectorAll: s => iframeBody.querySelectorAll(s) };
+    iframeEl.contentDocument = iframeDoc;
+    composer.ownerDocument = iframeDoc;
+    sendBtn.ownerDocument = iframeDoc;
+
+    const chat = createFakeElement("openai-chatkit", { shadowChildren: [iframeEl] });
+    installPage({ bodyChildren: [chat] });
+    iframeEl.ownerDocument = globalThis.document;
+    globalThis.document.defaultView = globalThis.window;
+
+    const prep = await performAppealDomAction({
+      type: "fill_send",
+      text: "Offset test",
+      expandTimeoutMs: 0,
+      sendWaitMs: 0,
+      cdpPrepareOnly: true,
+    });
+    expect(prep).toMatchObject({ ok: true, stage: "ready_to_click", inSameOriginIframe: true });
+    // x = 700 + 2(clientLeft) + 220(btn.left) + 16(half w) = 938 (parent style has no paddingLeft here)
+    // y = 250 + 3(clientTop) + 100(btn.top) + 16(half h) = 369
+    expect(prep.clickPoint).toEqual({ x: 938, y: 369 });
+  });
+
+  it("P1-1, P1-2, P1-3: releases closed shadow objectId, skips challenge iframe contentDocument, filters by frameId, and sanitizes widget_missing/widget_collapsed", async () => {
+    // P1-1 & P1-2: closed shadow inside challenge iframe must NOT be walked or invoked,
+    // and main-page closed shadow objectId MUST be released via Runtime.releaseObject.
+    const send = vi.fn(async (method) => {
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getDocument") {
+        return {
+          root: {
+            nodeName: "#document",
+            children: [
+              {
+                nodeName: "IFRAME",
+                frameId: "cf-frame",
+                attributes: ["src", "https://challenges.cloudflare.com/turnstile?k=cfsecret"],
+                contentDocument: {
+                  nodeName: "#document",
+                  children: [{
+                    nodeName: "DIV",
+                    shadowRoots: [{ shadowRootType: "closed", backendNodeId: 999, children: [] }],
+                  }],
+                },
+              },
+              {
+                nodeName: "OPENAI-CHATKIT",
+                backendNodeId: 10,
+                shadowRoots: [{ shadowRootType: "closed", backendNodeId: 55, children: [] }],
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: "obj-55" } };
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: { ok: false, stage: "history_button_not_found" } } };
+      }
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    });
+    const evaluate = vi.fn(async (expr) => expr.includes("inspectAppealPage")
+      ? { ok: true, chatFound: true, chatVisible: true, hasIframe: false, iframeSrc: "", iframeSameOrigin: false, url: "https://help.openai.com/zh-hans-cn" }
+      : { ok: false, code: "not_ready", stage: "history_button_not_found", diagnostics: { view: "unknown", buttons: [] } });
+
+    await runAppealDomAction(
+      { type: "sync", syncCaptureWaitMs: 0 },
+      { send, evaluate, mainSessionId: "main-1" }
+    );
+    expect(send).toHaveBeenCalledWith("DOM.resolveNode", { backendNodeId: 55 }, "main-1", expect.any(Number));
+    expect(send).not.toHaveBeenCalledWith("DOM.resolveNode", { backendNodeId: 999 }, "main-1", expect.any(Number));
+    expect(send).toHaveBeenCalledWith("Runtime.releaseObject", { objectId: "obj-55" }, "main-1", 5_000);
+
+    // P1-3: widget_missing / widget_collapsed must strip iframeSrc & query secrets.
+    const evalCollapsed = vi.fn(async () => ({
+      ok: true, chatFound: true, chatVisible: false,
+      iframeSrc: "https://user:pass@cdn.platform.openai.com/chatkit?token=leak123",
+      iframeOrigin: "https://user:pass@cdn.platform.openai.com/path?x=leak456",
+      url: "https://help.openai.com/zh-hans-cn?session=leak789",
+    }));
+    const collapsedRes = await runAppealDomAction(
+      { type: "sync" },
+      { send: vi.fn(async () => ({})), evaluate: evalCollapsed, mainSessionId: "main-1" }
+    );
+    expect(collapsedRes.stage).toBe("widget_collapsed");
+    const serialized = JSON.stringify(collapsedRes);
+    expect(serialized).not.toContain("leak123");
+    expect(serialized).not.toContain("leak456");
+    expect(serialized).not.toContain("leak789");
+    expect(serialized).not.toContain("user:pass");
+    expect(collapsedRes.diagnostics.iframeSrc).toBeUndefined();
+  });
+
+  it("P2: rejects unknown SVG icon in composer_row_icon and resets React _valueTracker on same-text retry", async () => {
+    const trackerSet = vi.fn();
+    const composer = createFakeElement("textarea", {
+      rect: { left: 10, top: 400, right: 330, bottom: 440, width: 320, height: 40 },
+    });
+    composer.value = "Same message";
+    composer._valueTracker = { setValue: trackerSet };
+    // Unlabeled icon with an unrecognized generic <circle> SVG (NOT an arrow-up/send icon!).
+    const randomIconBtn = createFakeElement("button", {
+      text: "",
+      rect: { left: 340, top: 405, right: 372, bottom: 437, width: 32, height: 32 },
+      children: [createFakeElement("svg", { children: [createFakeElement("circle")] })],
+    });
+    const row = createFakeElement("div", { children: [composer, randomIconBtn] });
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: [row] })] });
+
+    const res = await performAppealDomAction({
+      type: "fill_send",
+      text: "Same message",
+      expandTimeoutMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(randomIconBtn.click).not.toHaveBeenCalled();
+    expect(trackerSet).toHaveBeenCalledWith("");
+    expect(res).toMatchObject({ ok: false, stage: "send_button_not_found" });
+  });
 });

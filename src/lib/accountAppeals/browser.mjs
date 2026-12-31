@@ -8,6 +8,140 @@ export const HELP_URL = "https://help.openai.com/zh-hans-cn";
 export const VIEWPORT = { width: 1280, height: 900 };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+function sanitizeDiagUrl(raw) {
+  const str = String(raw || "").trim();
+  if (!str) return "";
+  try {
+    const u = new URL(str);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return str
+      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@?#\s]+@/i, "$1")
+      .split(/[?#]/)[0]
+      .slice(0, 120);
+  }
+}
+
+function sanitizeDiagError(err) {
+  const raw = typeof err === "string" ? err : String(err?.message || err || "");
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, "Basic [redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s"'<>]+@/gi, "$1")
+    .replace(/(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token)\s*:\s*[^\r\n;,}]+/gi, "$1: [redacted]")
+    .replace(/("(?:access_?token|refresh_?token|id_?token|api_?key|authorization|cookie|set-cookie|secret|password|session(?:_?id)?|token)"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"')
+    .replace(/(cookie|token|authorization|secret|password|session|code)=([^&\s;"']+)/gi, "$1=[redacted]")
+    .replace(/https?:\/\/[^\s"'<>?#]+[?#][^\s"'<>)]*/gi, match => sanitizeDiagUrl(match))
+    .replace(/[?#][^\s"'<>)]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
+function isChallengeFrameUrl(raw) {
+  return /challenges\.cloudflare\.com|recaptcha|hcaptcha|turnstile/i.test(String(raw || ""));
+}
+
+function walkPiercedDom(node, stats, currentFrameId = null) {
+  if (!node || typeof node !== "object") return;
+  stats.nodeCount++;
+  const name = String(node.nodeName || "").toUpperCase();
+  if (name === "OPENAI-CHATKIT") {
+    stats.hasChatKit = true;
+    stats.chatKitBackendNodeId = node.backendNodeId || stats.chatKitBackendNodeId;
+  }
+  if (name === "IFRAME") {
+    const attrs = Array.isArray(node.attributes) ? node.attributes : [];
+    let src = "";
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      if (String(attrs[i]).toLowerCase() === "src") { src = String(attrs[i + 1] || ""); break; }
+    }
+    const isChallenge = isChallengeFrameUrl(src);
+    if (src && src !== "about:blank") {
+      const sanitized = sanitizeDiagUrl(src);
+      stats.iframeCount++;
+      if (isChallenge) stats.challengeIframeCount++;
+      if (stats.iframeUrls.length < 12) stats.iframeUrls.push(sanitized);
+      if (!isChallenge && node.frameId && stats.iframeEntries.length < 12) {
+        stats.iframeEntries.push({ frameId: node.frameId, url: src, sanitizedUrl: sanitized });
+      }
+      if (!isChallenge && !stats.firstIframeSrc) {
+        stats.firstIframeSrc = src;
+        stats.firstIframeOrigin = (() => { try { return new URL(src, "https://help.openai.com").origin; } catch { return ""; } })();
+      }
+    }
+    // Never descend into challenge iframe contentDocuments.
+    if (!isChallenge && node.contentDocument) {
+      walkPiercedDom(node.contentDocument, stats, node.frameId || "__subframe__");
+    }
+  }
+  if (Array.isArray(node.shadowRoots)) {
+    for (const sr of node.shadowRoots) {
+      const type = String(sr?.shadowRootType || "").toLowerCase();
+      if (type === "closed") {
+        stats.closedShadowRoots++;
+        if (sr?.backendNodeId && stats.closedShadowEntries.length < 8) {
+          stats.closedShadowEntries.push({ backendNodeId: sr.backendNodeId, frameId: currentFrameId });
+        }
+        if (sr?.backendNodeId && currentFrameId === null && stats.closedShadowBackendNodeIds.length < 8) {
+          stats.closedShadowBackendNodeIds.push(sr.backendNodeId);
+        }
+      } else {
+        stats.openShadowRoots++;
+      }
+      walkPiercedDom(sr, stats, currentFrameId);
+    }
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) walkPiercedDom(child, stats, currentFrameId);
+  }
+}
+
+async function probeDomTreeViaCdp(send, targetSessionId) {
+  const stats = {
+    ok: false,
+    nodeCount: 0,
+    hasChatKit: false,
+    chatKitBackendNodeId: null,
+    openShadowRoots: 0,
+    closedShadowRoots: 0,
+    closedShadowBackendNodeIds: [],
+    closedShadowEntries: [],
+    iframeCount: 0,
+    challengeIframeCount: 0,
+    iframeUrls: [],
+    iframeEntries: [],
+    firstIframeSrc: "",
+    firstIframeOrigin: "",
+    error: null,
+  };
+  if (typeof send !== "function") return stats;
+  try {
+    try { await send("DOM.enable", {}, targetSessionId, 5_000); } catch { /* Optional if already enabled. */ }
+    const docRes = await send("DOM.getDocument", { depth: -1, pierce: true }, targetSessionId, 10_000);
+    if (docRes?.root) {
+      stats.ok = true;
+      walkPiercedDom(docRes.root, stats, null);
+    }
+  } catch (err) {
+    stats.error = sanitizeDiagError(err);
+  }
+  return stats;
+}
+
+function summarizeProbeStats(stats) {
+  if (!stats?.ok && !stats?.error) return null;
+  return {
+    nodeCount: stats.nodeCount || 0,
+    hasChatKit: !!stats.hasChatKit,
+    openShadowRoots: stats.openShadowRoots || 0,
+    closedShadowRoots: stats.closedShadowRoots || 0,
+    iframeCount: stats.iframeCount || 0,
+    iframeUrls: Array.isArray(stats.iframeUrls) ? stats.iframeUrls.slice(0, 8) : [],
+    error: stats.error || null,
+  };
+}
+
 // This function is serialized and evaluated inside the isolated Help Center page.
 // It intentionally uses visible DOM controls only and stops on security gates.
 export async function inspectAppealPage(options = {}) {
@@ -143,13 +277,22 @@ export async function inspectAppealPage(options = {}) {
   let iframeSameOrigin = false;
   let iframeSrc = "";
   const inspectChatContent = () => {
-    if (!chat) return { hasAnyContent: false, iframe: null, iframeSameOrigin: false, iframeSrc: "" };
+    if (!chat) return { hasAnyContent: false, iframe: null, iframeSameOrigin: false, iframeSrc: "", openShadowRootCount: 0, iframeCount: 0 };
     const chatNodes = collectAll(chat);
-    const foundFrame = chatNodes.find(node => node.tagName === "IFRAME") || null;
-    let sameOrigin = false, src = "";
+    const openShadowRootCount = (chat.shadowRoot ? 1 : 0) + chatNodes.filter(node => !!node.shadowRoot).length;
+    const allFrames = chatNodes.filter(node => node.tagName === "IFRAME");
+    const foundFrame = allFrames.find(node => !/challenges\.cloudflare\.com|recaptcha|hcaptcha|turnstile/i.test(String(node.getAttribute?.("src") || node.src || ""))) || allFrames[0] || null;
+    let sameOrigin = false, src = "", sameOriginReady = false;
     if (foundFrame) {
       src = String(foundFrame.getAttribute?.("src") || foundFrame.src || "");
-      try { sameOrigin = !!foundFrame.contentDocument; } catch { sameOrigin = false; }
+      try {
+        const doc = foundFrame.contentDocument;
+        sameOrigin = !!doc;
+        if (sameOrigin) {
+          const textLen = String(doc.body?.innerText || doc.body?.textContent || "").trim().length;
+          sameOriginReady = (doc.readyState === "complete" && textLen > 0) || !!doc.querySelector?.("textarea,button,[role='button'],[contenteditable='true'],[contenteditable=''],[data-thread-id]");
+        }
+      } catch { sameOrigin = false; }
     }
     const hasInteractive = chatNodes.some(node => isVisible(node) && (
       node.tagName === "TEXTAREA" || node.tagName === "BUTTON"
@@ -158,7 +301,14 @@ export async function inspectAppealPage(options = {}) {
       || node.getAttribute?.("role") === "textbox"
       || node.getAttribute?.("data-thread-id") !== null
     ));
-    return { hasAnyContent: !!(foundFrame && (sameOrigin || src)) || hasInteractive, iframe: foundFrame, iframeSameOrigin: sameOrigin, iframeSrc: src };
+    return {
+      hasAnyContent: !!(foundFrame && (sameOrigin ? sameOriginReady : !!src)) || hasInteractive,
+      iframe: foundFrame,
+      iframeSameOrigin: sameOrigin,
+      iframeSrc: src,
+      openShadowRootCount,
+      iframeCount: allFrames.length,
+    };
   };
   let contentInfo = inspectChatContent();
   const iframeWaitMs = Math.max(0, Math.min(15_000, Number(options.iframeWaitMs ?? 0)));
@@ -190,12 +340,15 @@ export async function inspectAppealPage(options = {}) {
     chatFound: !!chat,
     chatVisible,
     hasShadowRoot: !!chat?.shadowRoot,
+    openShadowRootCount: contentInfo.openShadowRootCount || 0,
     hasIframe: !!iframe,
+    iframeCount: contentInfo.iframeCount || 0,
     iframeSrc,
     iframeOrigin: iframeSrc ? (() => { try { return new URL(iframeSrc, href || "https://help.openai.com").origin; } catch { return ""; } })() : "",
     iframeSameOrigin,
     hasFocusComposer: typeof chat?.focusComposer === "function",
     hasSendUserMessage: typeof chat?.sendUserMessage === "function",
+    readyState: typeof document !== "undefined" ? String(document.readyState || "") : "",
     triggerClicked,
     url: sanitizedHref,
     title: typeof document.title === "string" ? document.title : "",
@@ -321,9 +474,11 @@ export async function performAppealDomAction(action = {}) {
     /打开现有工单/i, /打开已有工单/i, /已有工单/i, /查看现有对话/i, /继续现有对话/i,
   ];
   const sendButtonPatterns = [
-    /^send$/i, /^send message$/i, /send\s+message/i, /^submit$/i,
-    /^发送$/i, /^发送消息$/i, /^提交$/i,
+    /^send$/i, /^send\s+message$/i, /^send\s+prompt$/i, /^send\s+question$/i,
+    /send\s+message/i, /^submit$/i, /^submit\s+(message|prompt)$/i,
+    /^发送$/i, /^发送消息$/i, /^发送问题$/i, /^发送对话$/i, /^提交$/i, /^提交消息$/i,
   ];
+  const nonSendButtonPattern = /(send\s+us\s+a\s+message|close|minimize|dismiss|attach|upload|paperclip|emoji|voice|mic|dictate|search|feedback|thumbs|like|dislike|copy|share|history|back|stop|cancel|delete|clear|edit|menu|more|settings|model|plus|add\s+file|new\s+chat|new\s+conversation|关闭|最小化|收起|附件|上传|表情|语音|搜索|反馈|点赞|点踩|复制|分享|历史|返回|停止|取消|删除|清空|编辑|菜单|更多|设置|模型|新建|添加)/i;
   const escalatePatterns = [
     /\bescalate\b/i,
     /talk\s+to\s+(a\s+)?(human|agent|specialist|person)/i,
@@ -353,8 +508,9 @@ export async function performAppealDomAction(action = {}) {
   if (captchaPattern.test(collectText(document))) {
     return { ok: false, code: "manual_intervention", stage: "security_gate", reason: "检测到人机校验（stage=security_gate），请人工处理。" };
   }
-  let chat = inFrame ? document : (document.querySelector?.("openai-chatkit") || null);
-  if (!inFrame && (!chat || !visible(chat))) {
+  const closedRootRef = action.useThisAsRoot === true && typeof this === "object" && this?.nodeType === 11 ? this : null;
+  let chat = closedRootRef || (inFrame ? document : (document.querySelector?.("openai-chatkit") || null));
+  if (!inFrame && !closedRootRef && (!chat || !visible(chat))) {
     const expandTimeoutMs = Math.max(0, Math.min(15_000, Number(action.expandTimeoutMs ?? 4000)));
     const expandDeadline = Date.now() + expandTimeoutMs;
     let clicked = false;
@@ -638,24 +794,181 @@ export async function performAppealDomAction(action = {}) {
       };
     });
   const findBackButton = () => findButton(backButtonPatterns);
-  const findSendButton = () => {
-    const buttons = findButtons();
-    const byPattern = buttons.find(item => {
-      const parts = labelPartsOf(item);
-      if (parts.some(p => /send\s+us\s+a\s+message/i.test(p))) return false;
-      return matchesAnyLabel(item, sendButtonPatterns);
-    });
-    if (byPattern) return byPattern;
-    const composer = findComposer();
-    return buttons.find(item => {
-      const type = String(item.getAttribute?.("type") || "").toLowerCase();
-      const testId = String(item.getAttribute?.("data-testid") || "");
-      const label = String(item.getAttribute?.("aria-label") || "");
-      if (/send\s+us\s+a\s+message/i.test(label)) return false;
-      if (/close|minimize|attach|upload|emoji|voice|mic|search|关闭|附件|上传|搜索/i.test(`${label} ${testId}`)) return false;
-      return /send/i.test(testId) || (type === "submit" && composer && item.closest?.("form")?.contains?.(composer));
-    }) || null;
+  const isPlusIconSvg = node => {
+    try {
+      const svg = node?.querySelector?.("svg");
+      if (!svg) return false;
+      const meta = `${svg.getAttribute?.("class") || ""} ${svg.getAttribute?.("data-testid") || ""} ${svg.getAttribute?.("data-icon") || ""} ${svg.getAttribute?.("data-lucide") || ""}`;
+      if (/(plus|add|attach|paperclip|clip|upload|mic|voice|emoji|smile|close|x-mark|clock|history|chevron)/i.test(meta)) return true;
+      const lines = [...(svg.querySelectorAll?.("line") || [])];
+      if (lines.length === 2) {
+        const isHoriz = l => Math.abs(Number(l.getAttribute?.("y1")) - Number(l.getAttribute?.("y2"))) <= 2;
+        const isVert = l => Math.abs(Number(l.getAttribute?.("x1")) - Number(l.getAttribute?.("x2"))) <= 2;
+        if ((isHoriz(lines[0]) && isVert(lines[1])) || (isVert(lines[0]) && isHoriz(lines[1]))) return true;
+      }
+      return false;
+    } catch { return false; }
   };
+  const isArrowUpOrSendSvg = node => {
+    try {
+      // Do not treat an explicitly labeled non-send button as an unlabeled send icon.
+      const aria = String(node?.getAttribute?.("aria-label") || "").trim();
+      const title = String(node?.getAttribute?.("title") || "").trim();
+      if ((aria || title) && !sendButtonPatterns.some(p => p.test(aria) || p.test(title))) return false;
+      const svg = node?.querySelector?.("svg");
+      if (!svg || isPlusIconSvg(node)) return false;
+      const meta = `${svg.getAttribute?.("class") || ""} ${svg.getAttribute?.("data-testid") || ""} ${svg.getAttribute?.("data-icon") || ""} ${svg.getAttribute?.("data-lucide") || ""} ${node?.getAttribute?.("class") || ""} ${node?.getAttribute?.("data-testid") || ""}`;
+      if (/(arrow[-_]?up|send|paper[-_]?plane|submit|up[-_]?arrow|chevron[-_]?up)/i.test(meta)) return true;
+      // Positive structural geometry hints only (never default unknown SVGs to send):
+      // e.g. upward arrow polyline + vertical line, or arrow-up SVG path data.
+      const hasVerticalLine = [...(svg.querySelectorAll?.("line") || [])].some(l => {
+        const dx = Math.abs(Number(l.getAttribute?.("x1")) - Number(l.getAttribute?.("x2")));
+        const dy = Math.abs(Number(l.getAttribute?.("y1")) - Number(l.getAttribute?.("y2")));
+        return dx <= 2 && dy >= 6;
+      });
+      const hasPolyline = !!svg.querySelector?.("polyline");
+      if (hasVerticalLine && hasPolyline) return true;
+      const pathData = [...(svg.querySelectorAll?.("path") || [])].map(p => String(p.getAttribute?.("d") || "")).join(" ");
+      if (/(?:v-?\d|V\d).*(?:l|L).*7-7|l7-7\s*7\s*7|M12\s*19\s*V\s*5|paper[-_]?plane/i.test(pathData)) return true;
+      if (svg.querySelector?.("polygon")) return true;
+      return false;
+    } catch { return false; }
+  };
+  const getViewportRect = node => {
+    const box = getBoxSafe(node);
+    if (!box) return { rect: null, offsetUnknown: false, inSameOriginIframe: false };
+    let left = box.left;
+    let top = box.top;
+    let inSameOriginIframe = false;
+    const ownerDoc = node?.ownerDocument || null;
+    if (ownerDoc && typeof document !== "undefined" && ownerDoc !== document) {
+      inSameOriginIframe = true;
+    }
+    let win = ownerDoc?.defaultView || null;
+    const seenWins = new Set();
+    for (let depth = 0; win && !seenWins.has(win) && depth < 8; depth++) {
+      seenWins.add(win);
+      let frameEl = null;
+      try { frameEl = win.frameElement || null; }
+      catch {
+        return { rect: null, offsetUnknown: true, inSameOriginIframe: true };
+      }
+      if (!frameEl) break;
+      inSameOriginIframe = true;
+      const fbox = getBoxSafe(frameEl);
+      if (!fbox) return { rect: null, offsetUnknown: true, inSameOriginIframe: true };
+      const clientLeft = Number(frameEl.clientLeft || 0);
+      const clientTop = Number(frameEl.clientTop || 0);
+      let padLeft = 0, padTop = 0;
+      try {
+        const pwin = frameEl.ownerDocument?.defaultView;
+        const cs = typeof pwin?.getComputedStyle === "function" ? pwin.getComputedStyle(frameEl) : null;
+        if (cs) {
+          padLeft = parseFloat(cs.paddingLeft) || 0;
+          padTop = parseFloat(cs.paddingTop) || 0;
+        }
+      } catch { /* Padding defaults to 0. */ }
+      left += fbox.left + clientLeft + padLeft;
+      top += fbox.top + clientTop + padTop;
+      win = frameEl.ownerDocument?.defaultView || null;
+    }
+    // If node lives in a different document than top-level `document` without a traversable frameElement,
+    // we cannot prove its coordinates match mainSessionId's viewport.
+    if (inSameOriginIframe && win && typeof window !== "undefined" && win !== window) {
+      return { rect: null, offsetUnknown: true, inSameOriginIframe: true };
+    }
+    return {
+      rect: { x: Math.round(left), y: Math.round(top), w: Math.round(box.width), h: Math.round(box.height), left, top, width: box.width, height: box.height },
+      offsetUnknown: false,
+      inSameOriginIframe,
+    };
+  };
+  const describeButtonMeta = (item, method, composerRef = null) => {
+    if (!item) return null;
+    const box = getBoxSafe(item);
+    const form = composerRef?.closest?.("form");
+    return {
+      method,
+      tag: String(item.tagName || "").toLowerCase(),
+      type: item.getAttribute?.("type") || null,
+      aria: String(item.getAttribute?.("aria-label") || "").slice(0, 60) || null,
+      title: String(item.getAttribute?.("title") || "").slice(0, 60) || null,
+      testId: String(item.getAttribute?.("data-testid") || "").slice(0, 60) || null,
+      text: String(item.innerText || item.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40) || null,
+      inForm: !!(form && form.contains?.(item)),
+      rect: box ? { x: Math.round(box.left), y: Math.round(box.top), w: Math.round(box.width), h: Math.round(box.height) } : null,
+    };
+  };
+  const findSendButtonInfo = () => {
+    const composer = findComposer();
+    const form = composer?.closest?.("form") || null;
+    const buttons = findButtons().filter(item => !insideComposer(item) && !isInsideMessageBubble(item));
+    const isNotExcluded = item => {
+      const parts = labelPartsOf(item);
+      const testId = String(item.getAttribute?.("data-testid") || "");
+      const iconMeta = (() => {
+        try {
+          const svg = item.querySelector?.("svg");
+          return svg ? `${svg.getAttribute?.("data-icon") || ""} ${svg.getAttribute?.("data-lucide") || ""} ${svg.getAttribute?.("class") || ""}` : "";
+        } catch { return ""; }
+      })();
+      if (nonSendButtonPattern.test(`${parts.join(" ")} ${testId} ${iconMeta}`)) return false;
+      const rawText = String(item.innerText || item.textContent || "").trim();
+      if (/^[+×✕✖←‹]$/.test(rawText)) return false;
+      if (rawText === "" && isPlusIconSvg(item)) return false;
+      return true;
+    };
+    const pickRightmost = list => {
+      if (list.length <= 1) return list[0] || null;
+      return [...list].sort((a, b) => {
+        const ba = getBoxSafe(a), bb = getBoxSafe(b);
+        return ((bb?.right ?? bb?.left ?? 0) - (ba?.right ?? ba?.left ?? 0));
+      })[0];
+    };
+    const inForm = form ? buttons.filter(item => form.contains?.(item)) : [];
+    const formLabelHit = pickRightmost(inForm.filter(item => isNotExcluded(item) && matchesAnyLabel(item, sendButtonPatterns)));
+    if (formLabelHit) return { button: formLabelHit, method: "form_label", meta: describeButtonMeta(formLabelHit, "form_label", composer) };
+    const formSubmitHit = pickRightmost(inForm.filter(item => isNotExcluded(item) && String(item.getAttribute?.("type") || "").toLowerCase() === "submit"));
+    if (formSubmitHit) return { button: formSubmitHit, method: "form_submit", meta: describeButtonMeta(formSubmitHit, "form_submit", composer) };
+    const formTestIdHit = pickRightmost(inForm.filter(item => isNotExcluded(item) && /(send|submit)/i.test(String(item.getAttribute?.("data-testid") || ""))));
+    if (formTestIdHit) return { button: formTestIdHit, method: "form_testid", meta: describeButtonMeta(formTestIdHit, "form_testid", composer) };
+
+    if (composer) {
+      const composerBox = getBoxSafe(composer);
+      let wrapper = composer.parentElement;
+      for (let depth = 0; wrapper && depth < 3 && wrapper !== chat && wrapper !== document.body; depth++) {
+        const localBtns = buttons.filter(item => wrapper.contains?.(item) && isNotExcluded(item));
+        const localLabel = pickRightmost(localBtns.filter(item => matchesAnyLabel(item, sendButtonPatterns)));
+        if (localLabel) return { button: localLabel, method: "composer_row_label", meta: describeButtonMeta(localLabel, "composer_row_label", composer) };
+        const localSubmit = pickRightmost(localBtns.filter(item => String(item.getAttribute?.("type") || "").toLowerCase() === "submit"));
+        if (localSubmit) return { button: localSubmit, method: "composer_row_submit", meta: describeButtonMeta(localSubmit, "composer_row_submit", composer) };
+        const iconCandidates = localBtns.filter(item => {
+          const rawText = String(item.innerText || item.textContent || "").trim();
+          if (rawText.length > 2) return false;
+          if (!hasSvgChild(item) || !isArrowUpOrSendSvg(item)) return false;
+          const b = getBoxSafe(item);
+          if (composerBox && b) {
+            const alignedY = b.top >= composerBox.top - 24 && b.bottom <= composerBox.bottom + 80;
+            const onRightSide = b.left >= composerBox.left + composerBox.width * 0.5;
+            return alignedY && onRightSide;
+          }
+          return false;
+        });
+        if (iconCandidates.length > 0) {
+          const picked = pickRightmost(iconCandidates);
+          return { button: picked, method: "composer_row_icon", meta: describeButtonMeta(picked, "composer_row_icon", composer) };
+        }
+        wrapper = wrapper.parentElement;
+      }
+    }
+
+    const byPattern = buttons.find(item => isNotExcluded(item) && matchesAnyLabel(item, sendButtonPatterns));
+    if (byPattern) return { button: byPattern, method: "global_label", meta: describeButtonMeta(byPattern, "global_label", composer) };
+    const byTestId = buttons.find(item => isNotExcluded(item) && /send/i.test(String(item.getAttribute?.("data-testid") || "")));
+    if (byTestId) return { button: byTestId, method: "global_testid", meta: describeButtonMeta(byTestId, "global_testid", composer) };
+    return { button: null, method: null, meta: null };
+  };
+  const findSendButton = () => findSendButtonInfo().button;
   const hasOpenExistingButton = () => !!findButton(openExistingPatterns);
   const hasDuplicatePrompt = () => {
     if (hasOpenExistingButton()) return true;
@@ -782,8 +1095,24 @@ export async function performAppealDomAction(action = {}) {
     const { open, closed } = findThreadCandidates();
     const crossOrigin = inFrame ? null : getCrossOriginIframe();
     const histInfo = findHistoryButtonInfo();
+    const allNodes = all(chat);
+    let openShadowRootCount = !inFrame && chat?.shadowRoot ? 1 : 0;
+    for (const node of allNodes) if (node?.shadowRoot) openShadowRootCount++;
+    const bodyTextLen = (() => {
+      try {
+        const src = closedRootRef ? (closedRootRef.textContent || "")
+          : inFrame ? (document.body?.innerText || document.body?.textContent || "")
+          : (chat?.innerText || chat?.textContent || "");
+        return String(src).trim().length;
+      } catch { return 0; }
+    })();
     return {
       inFrame,
+      inClosedShadow: !!closedRootRef,
+      readyState: typeof document !== "undefined" ? (document.readyState || null) : null,
+      domElementCount: allNodes.length,
+      bodyTextLen,
+      openShadowRootCount,
       hasShadowRoot: !inFrame && !!chat?.shadowRoot,
       hasCrossOriginIframe: !!crossOrigin,
       iframeOrigin: crossOrigin ? originOf(crossOrigin.getAttribute?.("src") || crossOrigin.src) : null,
@@ -800,7 +1129,31 @@ export async function performAppealDomAction(action = {}) {
       ...extra,
     };
   };
-  const diagText = d => `view=${d.view}, shadow=${d.hasShadowRoot ? "yes" : "no"}, iframe=${d.hasCrossOriginIframe ? d.iframeOrigin : "no"}, histBtn=${d.historyBtnFound ? d.historyBtnMethod : "no"}, histHdr=${d.historyHeaderVisible ? "yes" : "no"}, open=${d.openThreadCount}, closed=${d.closedThreadCount}`;
+  const diagText = d => {
+    const shadowLabel = d.hasShadowRoot ? "yes"
+      : d.closedShadowRoots ? `closed:${d.closedShadowRoots}`
+      : d.openShadowRootCount ? `open:${d.openShadowRootCount}`
+      : "no";
+    const iframeLabel = d.hasCrossOriginIframe ? d.iframeOrigin : (d.inFrame ? "inFrame" : "no");
+    const parts = [
+      `view=${d.view}`,
+      ...(d.execTarget ? [`exec=${d.execTarget}`] : []),
+      `shadow=${shadowLabel}`,
+      `iframe=${iframeLabel}`,
+      `histBtn=${d.historyBtnFound ? d.historyBtnMethod : "no"}`,
+      `histHdr=${d.historyHeaderVisible ? "yes" : "no"}`,
+      `open=${d.openThreadCount}`,
+      `closed=${d.closedThreadCount}`,
+    ];
+    if (d.inFrame || d.view === "unknown" || (Array.isArray(d.buttons) && d.buttons.length === 0)) {
+      parts.push(`ready=${d.readyState || "?"}`, `dom=${d.domElementCount ?? "?"}`, `bodyLen=${d.bodyTextLen ?? "?"}`);
+    }
+    if (d.clickedButton) {
+      const b = d.clickedButton;
+      parts.push(`clicked=${b.method || "?"}:${b.aria || b.testId || b.type || b.text || b.tag || "?"}`);
+    }
+    return parts.join(", ");
+  };
   const failIfBlocked = () => {
     const text = bodyText();
     const hostText = inFrame ? text : `${document.body?.innerText || ""} ${text}`;
@@ -828,6 +1181,15 @@ export async function performAppealDomAction(action = {}) {
     if (matches(composer, "[contenteditable='true'], [contenteditable='']")) {
       let inserted = false;
       try {
+        const sel = typeof win?.getSelection === "function" ? win.getSelection() : null;
+        if (sel && typeof doc?.createRange === "function") {
+          const range = doc.createRange();
+          range.selectNodeContents(composer);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch { /* Selection setup is best effort. */ }
+      try {
         if (typeof doc.execCommand === "function") {
           doc.execCommand("selectAll", false, null);
           inserted = !!doc.execCommand("insertText", false, value);
@@ -837,6 +1199,7 @@ export async function performAppealDomAction(action = {}) {
         composer.textContent = value;
       }
     } else {
+      const prevValue = String(composer.value ?? "");
       const proto = composer.tagName === "INPUT"
         ? (win?.HTMLInputElement?.prototype || (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null))
         : (win?.HTMLTextAreaElement?.prototype || (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null));
@@ -846,15 +1209,22 @@ export async function performAppealDomAction(action = {}) {
       } else {
         composer.value = value;
       }
+      try {
+        const tracker = composer._valueTracker;
+        if (tracker && typeof tracker.setValue === "function") {
+          const resetValue = prevValue === value ? (value ? "" : " ") : prevValue;
+          tracker.setValue(resetValue);
+        }
+      } catch { /* Non-React or locked tracker. */ }
     }
     const InputEventCtor = win?.InputEvent || (typeof InputEvent === "function" ? InputEvent : null);
     const EventCtor = win?.Event || (typeof Event === "function" ? Event : null);
     if (InputEventCtor) {
-      composer.dispatchEvent?.(new InputEventCtor("input", { bubbles: true, inputType: "insertText", data: value }));
+      composer.dispatchEvent?.(new InputEventCtor("input", { bubbles: true, composed: true, inputType: "insertText", data: value }));
     } else if (EventCtor) {
-      composer.dispatchEvent?.(new EventCtor("input", { bubbles: true }));
+      composer.dispatchEvent?.(new EventCtor("input", { bubbles: true, composed: true }));
     }
-    if (EventCtor) composer.dispatchEvent?.(new EventCtor("change", { bubbles: true }));
+    if (EventCtor) composer.dispatchEvent?.(new EventCtor("change", { bubbles: true, composed: true }));
     const actual = readComposerValue(composer).trim();
     const target = String(value || "").trim();
     return !target || actual === target || actual.includes(messageSnippet(target));
@@ -898,6 +1268,8 @@ export async function performAppealDomAction(action = {}) {
       try { await chat.focusComposer(); } catch { /* focusComposer is optional across ChatKit versions. */ }
     }
     let method = null;
+    let clickedButton = null;
+    let composerStillHasText = null;
     if (!findComposer()) {
       const crossOrigin = !inFrame && getCrossOriginIframe();
       if (action.allowImperative !== false && !inFrame && typeof chat.sendUserMessage === "function") {
@@ -927,14 +1299,52 @@ export async function performAppealDomAction(action = {}) {
           diagnostics: d,
         };
       }
-      const sendDeadline = Date.now() + Math.max(0, Math.min(2000, Number(action.sendWaitMs ?? 600)));
-      let sendButton = findSendButton();
-      while (!sendButton && Date.now() < sendDeadline) {
+      const sendWaitMs = Math.max(0, Math.min(3000, Number(action.sendWaitMs ?? 1200)));
+      const settleMs = Math.max(0, Math.min(sendWaitMs, Number(action.sendSettleMs ?? (sendWaitMs > 0 ? 120 : 0))));
+      if (settleMs > 0) await wait(settleMs);
+      const sendDeadline = Date.now() + sendWaitMs;
+      let sendInfo = findSendButtonInfo();
+      while (!sendInfo.button && Date.now() < sendDeadline) {
         await wait(100);
-        sendButton = findSendButton();
+        sendInfo = findSendButtonInfo();
       }
-      if (sendButton) {
-        sendButton.click?.();
+      if (sendInfo.button) {
+        clickedButton = sendInfo.meta;
+        if (action.cdpPrepareOnly === true) {
+          try { sendInfo.button.scrollIntoView?.({ block: "nearest", inline: "nearest" }); } catch { /* Best effort. */ }
+          const vp = getViewportRect(sendInfo.button);
+          if (vp.rect && !vp.offsetUnknown) {
+            return {
+              ok: true,
+              stage: "ready_to_click",
+              method: "button",
+              clickedButton: { ...clickedButton, inSameOriginIframe: vp.inSameOriginIframe },
+              clickPoint: {
+                x: vp.rect.left + vp.rect.width / 2,
+                y: vp.rect.top + vp.rect.height / 2,
+              },
+              inSameOriginIframe: vp.inSameOriginIframe,
+              beforeUserCount: beforeUser.count,
+              beforeUserText: beforeUser.text,
+              beforeAssistantCount: beforeAssistant.count,
+              beforeNonComposerSnippet: messageSnippet(value) && normalizeText(beforeNonComposer).includes(messageSnippet(value)),
+            };
+          }
+          return {
+            ok: true,
+            stage: "ready_to_click",
+            method: "button",
+            clickedButton: { ...clickedButton, offsetUnknown: true, inSameOriginIframe: vp.inSameOriginIframe },
+            clickPoint: null,
+            offsetUnknown: true,
+            inSameOriginIframe: vp.inSameOriginIframe,
+            beforeUserCount: beforeUser.count,
+            beforeUserText: beforeUser.text,
+            beforeAssistantCount: beforeAssistant.count,
+            beforeNonComposerSnippet: messageSnippet(value) && normalizeText(beforeNonComposer).includes(messageSnippet(value)),
+          };
+        }
+        sendInfo.button.click?.();
         method = "button";
       } else if (action.allowImperative !== false && !inFrame && typeof chat.sendUserMessage === "function") {
         await chat.sendUserMessage({ text: value });
@@ -944,7 +1354,7 @@ export async function performAppealDomAction(action = {}) {
         if (composer && action.allowEnterFallback === true && submitViaEnter(composer)) {
           method = "enter";
         } else {
-          const d = diagnostics();
+          const d = diagnostics({ buttons: summarizeButtons(12) });
           return {
             ok: false, code: "not_ready", stage: "send_button_not_found",
             reason: `已填入客服输入框，但找不到可用发送按钮（stage=send_button_not_found；${diagText(d)}），请人工检查。`,
@@ -954,20 +1364,24 @@ export async function performAppealDomAction(action = {}) {
       }
     }
     if (action.verifySend === false) {
-      return { ok: true, method, verified: true, verifiedBy: "skipped" };
+      return { ok: true, method, clickedButton, verified: true, verifiedBy: "skipped" };
     }
     const check = await verifyDelivery(value, beforeUser, beforeAssistant, beforeNonComposer);
     if (check.gate) return check.gate;
     if (!check.verified) {
-      const d = diagnostics();
+      const composerNow = findComposer();
+      const snippet = messageSnippet(value);
+      composerStillHasText = !!(composerNow && snippet && normalizeText(readComposerValue(composerNow)).includes(snippet));
+      const d = diagnostics({ clickedButton, composerStillHasText, buttons: summarizeButtons(12) });
       return {
         ok: false, code: "not_verified", stage: "send_unverified", method,
+        clickedButton, composerStillHasText,
         verified: false, sentAttempted: true,
         reason: `已触发发送（method=${method}）但未在对话中确认消息出现（stage=send_unverified；${diagText(d)}），已拦截假成功，请人工核查。`,
         diagnostics: d,
       };
     }
-    return { ok: true, method, verified: true, verifiedBy: check.verifiedBy };
+    return { ok: true, method, clickedButton, verified: true, verifiedBy: check.verifiedBy };
   };
   const escalate = () => clickButton(escalatePatterns);
   const waitForComposerOrDuplicate = async (timeoutMs, { preferComposer = false } = {}) => {
@@ -1235,9 +1649,106 @@ export async function performAppealDomAction(action = {}) {
     if (gate) return gate;
     return { ok: true, stage: "inspected", diagnostics: diagnostics() };
   }
+  if (action.type === "click_prepared_send") {
+    const value = String(action.text || "");
+    const beforeUser = { count: Number(action.beforeUserCount || 0), text: String(action.beforeUserText || "") };
+    const beforeAssistant = { count: Number(action.beforeAssistantCount || 0), text: "" };
+    const sendInfo = findSendButtonInfo();
+    if (!sendInfo.button) {
+      const d = diagnostics({ buttons: summarizeButtons(12) });
+      return {
+        ok: false, code: "not_ready", stage: "send_button_not_found",
+        reason: `已填入客服输入框，但找不到可用发送按钮（stage=send_button_not_found；${diagText(d)}），请人工检查。`,
+        diagnostics: d,
+      };
+    }
+    sendInfo.button.click?.();
+    const snippet = messageSnippet(value);
+    const verifyTimeoutMs = Math.max(0, Math.min(12_000, Number(action.verifySendTimeoutMs ?? 4_500)));
+    const verifyDeadline = Date.now() + verifyTimeoutMs;
+    while (Date.now() <= verifyDeadline) {
+      const gate = failIfBlocked();
+      if (gate) return gate;
+      const afterUser = getUserSnapshot();
+      const afterAssistant = getAssistantSnapshot();
+      if (afterUser.count > beforeUser.count) return { ok: true, stage: "sent", method: "button", clickedButton: sendInfo.meta, verified: true, verifiedBy: "user_bubble_count" };
+      if (snippet && afterUser.text && normalizeText(afterUser.text).includes(snippet) && !normalizeText(beforeUser.text).includes(snippet)) {
+        return { ok: true, stage: "sent", method: "button", clickedButton: sendInfo.meta, verified: true, verifiedBy: "user_bubble_text" };
+      }
+      if (afterAssistant.count > beforeAssistant.count) return { ok: true, stage: "sent", method: "button", clickedButton: sendInfo.meta, verified: true, verifiedBy: "assistant_reply" };
+      if (snippet && !action.beforeNonComposerSnippet && normalizeText(collectNonComposerText(chat)).includes(snippet)) {
+        return { ok: true, stage: "sent", method: "button", clickedButton: sendInfo.meta, verified: true, verifiedBy: "conversation_text" };
+      }
+      if (Date.now() >= verifyDeadline) break;
+      await wait(150);
+    }
+    const composerNow = findComposer();
+    const composerStillHasText = !!(composerNow && snippet && normalizeText(readComposerValue(composerNow)).includes(snippet));
+    const d = diagnostics({ clickedButton: sendInfo.meta, composerStillHasText, buttons: summarizeButtons(12) });
+    return {
+      ok: false, code: "not_verified", stage: "send_unverified", method: "button",
+      clickedButton: sendInfo.meta, composerStillHasText,
+      verified: false, sentAttempted: true,
+      reason: `已触发发送（method=button）但未在对话中确认消息出现（stage=send_unverified；${diagText(d)}），已拦截假成功，请人工核查。`,
+      diagnostics: d,
+    };
+  }
+  if (action.type === "verify_send") {
+    const value = String(action.text || "");
+    const beforeUser = { count: Number(action.beforeUserCount || 0), text: String(action.beforeUserText || "") };
+    const beforeAssistant = { count: Number(action.beforeAssistantCount || 0), text: "" };
+    const snippet = messageSnippet(value);
+    const verifyTimeoutMs = Math.max(0, Math.min(12_000, Number(action.verifySendTimeoutMs ?? 4_500)));
+    const verifyDeadline = Date.now() + verifyTimeoutMs;
+    while (Date.now() <= verifyDeadline) {
+      const gate = failIfBlocked();
+      if (gate) return gate;
+      const afterUser = getUserSnapshot();
+      const afterAssistant = getAssistantSnapshot();
+      if (afterUser.count > beforeUser.count) return { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "user_bubble_count" };
+      if (snippet && afterUser.text && normalizeText(afterUser.text).includes(snippet) && !normalizeText(beforeUser.text).includes(snippet)) {
+        return { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "user_bubble_text" };
+      }
+      if (afterAssistant.count > beforeAssistant.count) return { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "assistant_reply" };
+      if (snippet && !action.beforeNonComposerSnippet && normalizeText(collectNonComposerText(chat)).includes(snippet)) {
+        return { ok: true, stage: "sent", method: "cdp_button", verified: true, verifiedBy: "conversation_text" };
+      }
+      if (Date.now() >= verifyDeadline) break;
+      await wait(150);
+    }
+    const composerNow = findComposer();
+    const composerStillHasText = !!(composerNow && snippet && normalizeText(readComposerValue(composerNow)).includes(snippet));
+    const d = diagnostics({ clickedButton: action.clickedButton || null, composerStillHasText, buttons: summarizeButtons(12) });
+    return {
+      ok: false, code: "not_verified", stage: "send_unverified", method: "cdp_button",
+      clickedButton: action.clickedButton || null, composerStillHasText,
+      verified: false, sentAttempted: true,
+      reason: `已触发发送（method=cdp_button）但未在对话中确认消息出现（stage=send_unverified；${diagText(d)}），已拦截假成功，请人工核查。`,
+      diagnostics: d,
+    };
+  }
   if (action.type === "sync") {
     const gate = failIfBlocked();
     if (gate) return gate;
+    const syncLoadTimeoutMs = Math.max(0, Math.min(20_000, Number(action.loadTimeoutMs ?? (inFrame ? 12_000 : 0))));
+    if (syncLoadTimeoutMs > 0) {
+      const syncLoadStart = Date.now();
+      const syncLoadDeadline = syncLoadStart + syncLoadTimeoutMs;
+      const syncGraceMs = Math.min(1_500, syncLoadTimeoutMs);
+      while (Date.now() <= syncLoadDeadline) {
+        const waitGate = failIfBlocked();
+        if (waitGate) return waitGate;
+        if (findHistoryButtonInfo().button) break;
+        const t = findThreadCandidates();
+        if (t.open.length > 0 || t.closed.length > 0) break;
+        if (isHistoryListVisible()) break;
+        if (emptyHistoryPattern.test(collectNonComposerText(chat))) break;
+        const readyComplete = typeof document === "undefined" || !document.readyState || document.readyState === "complete";
+        if (findComposer() && readyComplete && Date.now() - syncLoadStart >= syncGraceMs) break;
+        if (Date.now() >= syncLoadDeadline) break;
+        await wait(250);
+      }
+    }
     const openedThreads = [];
     const skippedBlankThreads = [];
     const visitedKeys = new Set();
@@ -1351,7 +1862,8 @@ export async function performAppealDomAction(action = {}) {
     }
     const sent = await send(String(action.text || ""));
     if (!sent.ok) return sent;
-    return failIfBlocked() || { ok: true, stage: "sent", method: sent.method, verified: sent.verified, verifiedBy: sent.verifiedBy };
+    if (sent.stage === "ready_to_click") return sent;
+    return failIfBlocked() || { ok: true, stage: "sent", method: sent.method, clickedButton: sent.clickedButton || null, verified: sent.verified, verifiedBy: sent.verifiedBy };
   }
   if (action.type === "escalate") {
     const gate = failIfBlocked();
@@ -1526,7 +2038,8 @@ function flattenFrameTree(node, out = []) {
 
 // Coordinates main-page inspection, ChatKit widget expansion, cross-origin iframe
 // execution (both OOPIF via Target.getTargets and same-process via Page.getFrameTree
-// + Page.createIsolatedWorld), and imperative ChatKit API fallback.
+// + Page.createIsolatedWorld), closed shadow root piercing via CDP DOM.getDocument,
+// optional trusted CDP mouse click for fill_send, and imperative ChatKit API fallback.
 export async function runAppealDomAction(action, {
   send,
   evaluate,
@@ -1536,11 +2049,27 @@ export async function runAppealDomAction(action, {
   getMessageSeq = () => 0,
   getSnapshotSeq = () => 0,
   isStopped = () => false,
+  useCdpClick = false,
 } = {}) {
   const beforeReplySeq = getReplySeq();
   const beforeUserSeq = getUserMessageSeq();
   const beforeMessageSeq = getMessageSeq();
   const beforeSnapshotSeq = getSnapshotSeq();
+  const frameErrors = [];
+  const enumeratedFrames = [];
+  const seenEnumerated = new Set();
+  const recordFrameError = (label, err) => {
+    const safe = sanitizeDiagError(err);
+    if (safe && frameErrors.length < 8) frameErrors.push(`${label}:${safe}`);
+  };
+  const recordEnumeratedFrame = (source, rawUrl) => {
+    const clean = sanitizeDiagUrl(rawUrl);
+    if (!clean || clean === "about:blank") return;
+    const key = `${source}:${clean}`;
+    if (seenEnumerated.has(key) || enumeratedFrames.length >= 16) return;
+    seenEnumerated.add(key);
+    enumeratedFrames.push({ source, url: clean });
+  };
 
   const waitForSendReceipt = async (timeoutMs = 2_000, refUserSeq = beforeUserSeq, refReplySeq = beforeReplySeq) => {
     const deadline = Date.now() + Math.max(0, Math.min(10_000, Number(timeoutMs)));
@@ -1567,18 +2096,47 @@ export async function runAppealDomAction(action, {
       await pause(300);
     }
   };
+  const extraDiagContext = (probeStats = null) => ({
+    ...(enumeratedFrames.length ? { enumeratedFrames: enumeratedFrames.slice(0, 10) } : {}),
+    ...(frameErrors.length ? { frameErrors: frameErrors.slice(0, 6) } : {}),
+    ...(probeStats ? {
+      closedShadowRoots: probeStats.closedShadowRoots || 0,
+      openShadowRoots: probeStats.openShadowRoots || 0,
+      ...(probeStats.iframeUrls?.length ? { piercedIframeUrls: probeStats.iframeUrls.slice(0, 6) } : {}),
+      ...(probeStats.error ? { probeError: probeStats.error } : {}),
+    } : {}),
+  });
+  const appendReasonContext = (result) => {
+    if (!result || result.ok || typeof result.reason !== "string") return result;
+    const d = result.diagnostics || {};
+    const extras = [];
+    if (d.execTarget && !result.reason.includes("exec=")) extras.push(`exec=${d.execTarget}`);
+    if (d.closedShadowRoots > 0 && !result.reason.includes("closedShadow=")) extras.push(`closedShadow=${d.closedShadowRoots}`);
+    if (Array.isArray(d.enumeratedFrames) && d.enumeratedFrames.length && !result.reason.includes("frames=")) {
+      extras.push(`frames=${d.enumeratedFrames.map(f => { try { return new URL(f.url).hostname; } catch { return f.url; } }).slice(0, 4).join("/")}`);
+    }
+    if (Array.isArray(d.frameErrors) && d.frameErrors.length && !result.reason.includes("err=")) {
+      extras.push(`err=${d.frameErrors[0].slice(0, 80)}`);
+    }
+    if (!extras.length) return result;
+    if (result.reason.includes("）")) {
+      return { ...result, reason: result.reason.replace("）", `；${extras.join(", ")}）`) };
+    }
+    return { ...result, reason: `${result.reason}（${extras.join(", ")}）` };
+  };
   const annotateExec = (result, execTarget, extra = {}) => {
     if (!result || typeof result !== "object") return result;
     const diagnostics = result.diagnostics && typeof result.diagnostics === "object"
       ? { ...result.diagnostics, execTarget, ...extra }
       : { execTarget, ...extra };
-    return { ...result, execTarget, diagnostics };
+    return appendReasonContext({ ...result, execTarget, diagnostics });
   };
-  const finalizeOutcome = async (result, execTarget = "main_page") => {
-    const annotated = annotateExec(result, execTarget);
+  const finalizeOutcome = async (result, execTarget = "main_page", extra = {}) => {
+    const annotated = annotateExec(result, execTarget, extra);
     if (action.type === "sync" && annotated?.ok) {
       await waitForSyncCapture(action.syncCaptureWaitMs ?? 2_000);
       return annotateExec(annotated, execTarget, {
+        ...extra,
         messageSeqDelta: getMessageSeq() - beforeMessageSeq,
         snapshotSeqDelta: getSnapshotSeq() - beforeSnapshotSeq,
       });
@@ -1600,6 +2158,160 @@ export async function runAppealDomAction(action, {
     }
     return annotated;
   };
+  const dispatchCdpClickAt = async (targetSessionId, x, y) => {
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, targetSessionId, 5_000);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, targetSessionId, 5_000);
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, targetSessionId, 5_000);
+  };
+  const resolveFrameOffsetViaCdp = async (targetSessionId, frameId, frameUrl, frameParentMap = null) => {
+    // Prefer CDP DOM.getFrameOwner + DOM.getBoxModel (pierces both open and closed shadow roots).
+    if (frameId) {
+      try { await send("DOM.enable", {}, targetSessionId, 5_000); } catch { /* Optional if already enabled. */ }
+      let totalX = 0;
+      let totalY = 0;
+      let curId = frameId;
+      let resolvedAny = false;
+      const seen = new Set();
+      for (let depth = 0; curId && !seen.has(curId) && depth < 8; depth++) {
+        seen.add(curId);
+        try {
+          const owner = await send("DOM.getFrameOwner", { frameId: curId }, targetSessionId, 5_000);
+          const backendNodeId = owner?.backendNodeId;
+          if (!backendNodeId) return null;
+          let quad = null;
+          try {
+            const box = await send("DOM.getBoxModel", { backendNodeId }, targetSessionId, 5_000);
+            quad = box?.model?.content || null;
+          } catch {
+            const quads = await send("DOM.getContentQuads", { backendNodeId }, targetSessionId, 5_000);
+            quad = quads?.quads?.[0] || null;
+          }
+          if (!Array.isArray(quad) || quad.length < 2 || !Number.isFinite(quad[0]) || !Number.isFinite(quad[1])) {
+            return null;
+          }
+          totalX += quad[0];
+          totalY += quad[1];
+          resolvedAny = true;
+          const parentId = frameParentMap?.get(curId) || null;
+          if (!parentId || parentId === "__main__") break;
+          curId = parentId;
+        } catch (err) {
+          recordFrameError("frame_owner_offset", err);
+          return null;
+        }
+      }
+      if (resolvedAny) return { x: totalX, y: totalY };
+    }
+    // Secondary fallback: pierce open shadowRoot + nested same-origin iframes in JS (never return silent {0,0}).
+    if (frameUrl) {
+      try {
+        const jsOffset = await evaluate(`(()=>{const targetUrl=${JSON.stringify(frameUrl)};const walk=(root,ox,oy,seen)=>{if(!root||seen.has(root))return null;seen.add(root);const nodes=[];const collect=r=>{if(!r)return;if(r.shadowRoot)collect(r.shadowRoot);for(const n of r.querySelectorAll?.("*")||[]){nodes.push(n);if(n.shadowRoot)collect(n.shadowRoot);}};collect(root);for(const n of nodes){if(n.tagName!=="IFRAME")continue;const src=n.getAttribute?.("src")||n.src||"";const r=n.getBoundingClientRect();const cs=n.ownerDocument?.defaultView?.getComputedStyle?.(n);const px=ox+r.left+Number(n.clientLeft||0)+(cs?parseFloat(cs.paddingLeft)||0:0);const py=oy+r.top+Number(n.clientTop||0)+(cs?parseFloat(cs.paddingTop)||0:0);if(src===targetUrl||n.src===targetUrl)return {x:px,y:py};try{if(n.contentDocument){const hit=walk(n.contentDocument,px,py,seen);if(hit)return hit;}}catch{}}return null;};return walk(document,0,0,new Set());})()`, targetSessionId, 5_000);
+        if (jsOffset && Number.isFinite(jsOffset.x) && Number.isFinite(jsOffset.y)) {
+          return { x: jsOffset.x, y: jsOffset.y };
+        }
+      } catch (err) {
+        recordFrameError("frame_js_offset", err);
+      }
+    }
+    return null;
+  };
+  const evalInClosedShadows = async (probeStats, targetSessionId, actionPayload, execLabel, { contextId = undefined, frameFilterId = null } = {}) => {
+    const entries = Array.isArray(probeStats?.closedShadowEntries) && probeStats.closedShadowEntries.length
+      ? probeStats.closedShadowEntries
+      : (Array.isArray(probeStats?.closedShadowBackendNodeIds) ? probeStats.closedShadowBackendNodeIds.map(id => ({ backendNodeId: id, frameId: null })) : []);
+    const ids = entries
+      .filter(entry => entry?.backendNodeId && entry.frameId === frameFilterId)
+      .map(entry => entry.backendNodeId);
+    if (!ids.length) return null;
+    const budgetDeadline = Date.now() + Math.max(500, Math.min(8_000, Number(action.closedShadowBudgetMs ?? 6_000)));
+    for (const backendNodeId of ids) {
+      if (isStopped()) break;
+      const remaining = budgetDeadline - Date.now();
+      if (remaining <= 0) break;
+      let objectId = null;
+      try {
+        const resolved = await send("DOM.resolveNode", {
+          backendNodeId,
+          ...(contextId ? { executionContextId: contextId } : {}),
+        }, targetSessionId, Math.min(5_000, remaining));
+        objectId = resolved?.object?.objectId || null;
+        if (!objectId) continue;
+        const perNodeTimeout = Math.max(200, Math.min(1_500, budgetDeadline - Date.now()));
+        const callRes = await send("Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: performAppealDomAction.toString(),
+          arguments: [{ value: {
+            ...actionPayload,
+            inFrame: true,
+            useThisAsRoot: true,
+            loadTimeoutMs: Math.min(Number(actionPayload.loadTimeoutMs ?? 1_500), perNodeTimeout),
+            historyWaitMs: Math.min(Number(actionPayload.historyWaitMs ?? 1_500), perNodeTimeout),
+          } }],
+          awaitPromise: true,
+          returnByValue: true,
+        }, targetSessionId, Math.max(12_000, perNodeTimeout + 10_000));
+        if (callRes?.exceptionDetails) {
+          recordFrameError("closed_shadow_eval", callRes.exceptionDetails.exception?.description || callRes.exceptionDetails.text || "exception");
+          continue;
+        }
+        const val = callRes?.result?.value;
+        if (val?.ok || (val?.stage && !["history_button_not_found", "composer_not_found", "widget_missing", "widget_collapsed"].includes(val.stage))) {
+          return { result: val, execLabel: `${execLabel}_closed_shadow` };
+        }
+      } catch (err) {
+        recordFrameError("closed_shadow_resolve", err);
+      } finally {
+        if (objectId) {
+          try { await send("Runtime.releaseObject", { objectId }, targetSessionId, 5_000); } catch { /* Already released. */ }
+        }
+      }
+    }
+    return null;
+  };
+  const fallbackDomClickPrepared = async (prep, evalFn, verifyPayload, execTarget, extraDiag, reasonTag) => {
+    const clickRes = await evalFn({
+      ...verifyPayload,
+      type: "click_prepared_send",
+      text: action.text,
+      beforeUserCount: prep.beforeUserCount,
+      beforeUserText: prep.beforeUserText,
+      beforeAssistantCount: prep.beforeAssistantCount,
+      beforeNonComposerSnippet: prep.beforeNonComposerSnippet,
+    });
+    return finalizeOutcome(clickRes, execTarget, { ...extraDiag, cdpClickSkipped: reasonTag });
+  };
+  const completeCdpClick = async (prep, targetSessionId, evalFn, verifyPayload, execTarget, extraDiag, offset = { x: 0, y: 0 }, maxBounds = VIEWPORT) => {
+    if (!prep?.clickPoint || !offset || !Number.isFinite(prep.clickPoint.x) || !Number.isFinite(prep.clickPoint.y) || !Number.isFinite(offset.x) || !Number.isFinite(offset.y)) {
+      return fallbackDomClickPrepared(prep, evalFn, verifyPayload, execTarget, extraDiag, "offset_unknown");
+    }
+    const x = prep.clickPoint.x + offset.x;
+    const y = prep.clickPoint.y + offset.y;
+    if (maxBounds && (x < 0 || y < 0 || x >= maxBounds.width || y >= maxBounds.height)) {
+      return fallbackDomClickPrepared(prep, evalFn, verifyPayload, execTarget, extraDiag, "out_of_viewport");
+    }
+    try {
+      await dispatchCdpClickAt(targetSessionId, x, y);
+    } catch (err) {
+      recordFrameError("cdp_click", err);
+      return finalizeOutcome({
+        ok: false, code: "not_verified", stage: "send_unverified", method: "cdp_button",
+        clickedButton: prep.clickedButton || null, verified: false, sentAttempted: false,
+        reason: `CDP 点击发送按钮失败（stage=send_unverified；err=${sanitizeDiagError(err)}），请人工核查。`,
+        diagnostics: { clickedButton: prep.clickedButton || null, ...extraDiag },
+      }, execTarget, extraDiag);
+    }
+    const verifyRes = await evalFn({
+      ...verifyPayload,
+      type: "verify_send",
+      text: action.text,
+      clickedButton: prep.clickedButton || null,
+      beforeUserCount: prep.beforeUserCount,
+      beforeUserText: prep.beforeUserText,
+      beforeAssistantCount: prep.beforeAssistantCount,
+      beforeNonComposerSnippet: prep.beforeNonComposerSnippet,
+    });
+    return finalizeOutcome(verifyRes, execTarget, extraDiag);
+  };
 
   const inspect = await evaluate(
     `(${inspectAppealPage.toString()})(${JSON.stringify({ expandTimeoutMs: 12_000, iframeWaitMs: action.iframeWaitMs ?? 8_000 })})`,
@@ -1607,124 +2319,221 @@ export async function runAppealDomAction(action, {
     25_000
   );
   if (!inspect?.ok) return inspect;
-  if (!inspect.chatFound) {
-    return {
-      ok: false, code: "not_ready", stage: "widget_missing",
-      reason: `帮助中心已加载，但未找到客服挂件 <openai-chatkit>（stage=widget_missing${inspect.triggerClicked ? "；已尝试点击展开入口" : ""}），请人工检查。`,
-      diagnostics: inspect,
-    };
-  }
-  if (!inspect.chatVisible) {
-    return {
-      ok: false, code: "not_ready", stage: "widget_collapsed",
-      reason: `检测到客服挂件但处于折叠或隐藏状态（stage=widget_collapsed${inspect.triggerClicked ? "；已尝试点击展开入口" : ""}），请人工检查。`,
-      diagnostics: inspect,
-    };
+
+  // Probe pierced DOM on main session when no iframe was visible in light/open-shadow DOM
+  // or during read-only sync so closed shadow roots & nested iframes are discovered.
+  let mainProbe = null;
+  if (typeof send === "function" && (!inspect.hasIframe || action.type === "sync")) {
+    mainProbe = await probeDomTreeViaCdp(send, mainSessionId);
+    if (mainProbe.error) recordFrameError("main_dom_probe", mainProbe.error);
+    for (const url of mainProbe.iframeUrls) recordEnumeratedFrame("pierced_dom", url);
   }
 
-  const pickBestFrame = (candidates, iframeSrc, iframeOrigin) => (
-    candidates.find(item => iframeSrc && item.url === iframeSrc)
-    || (iframeOrigin ? candidates.find(item => { try { return new URL(item.url).origin === iframeOrigin; } catch { return false; } }) : null)
-    || candidates.find(item => /openai\.com|oaiusercontent\.com|chatkit/i.test(item.url))
-    || null
+  const effectiveHasIframe = !!(inspect.hasIframe || mainProbe?.firstIframeSrc);
+  const effectiveIframeSrc = inspect.iframeSrc || mainProbe?.firstIframeSrc || "";
+  const effectiveIframeOrigin = inspect.iframeOrigin || mainProbe?.firstIframeOrigin || "";
+  const effectiveIframeSameOrigin = inspect.hasIframe ? inspect.iframeSameOrigin : (
+    effectiveIframeOrigin && inspect.url ? (() => { try { return new URL(inspect.url).origin === effectiveIframeOrigin; } catch { return false; } })() : false
   );
+
   const sanitizedDiagnostics = info => ({
     ...info,
     iframeSrc: undefined,
-    url: info?.url ? String(info.url).split(/[?#]/)[0] : "",
+    iframeOrigin: info?.iframeOrigin ? sanitizeDiagUrl(info.iframeOrigin) : "",
+    url: info?.url ? sanitizeDiagUrl(info.url) : "",
+    ...extraDiagContext(mainProbe),
   });
+
+  if (!inspect.chatFound && !mainProbe?.hasChatKit) {
+    return appendReasonContext({
+      ok: false, code: "not_ready", stage: "widget_missing",
+      reason: `帮助中心已加载，但未找到客服挂件 <openai-chatkit>（stage=widget_missing${inspect.triggerClicked ? "；已尝试点击展开入口" : ""}），请人工检查。`,
+      diagnostics: sanitizedDiagnostics(inspect),
+    });
+  }
+  if (!inspect.chatVisible && !mainProbe?.closedShadowRoots && !mainProbe?.firstIframeSrc) {
+    return appendReasonContext({
+      ok: false, code: "not_ready", stage: "widget_collapsed",
+      reason: `检测到客服挂件但处于折叠或隐藏状态（stage=widget_collapsed${inspect.triggerClicked ? "；已尝试点击展开入口" : ""}），请人工检查。`,
+      diagnostics: sanitizedDiagnostics(inspect),
+    });
+  }
+
+  const rankFrames = (candidates, iframeSrc, iframeOrigin) => {
+    const scoreOf = item => {
+      const url = String(item?.url || "");
+      if (isChallengeFrameUrl(url)) return -100;
+      if (iframeSrc && url === iframeSrc) return 100;
+      if (iframeOrigin) {
+        try { if (new URL(url).origin === iframeOrigin) return 80; } catch { /* ignore */ }
+      }
+      if (/chatkit/i.test(url)) return 60;
+      if (/openai\.com|oaiusercontent\.com/i.test(url)) return 40;
+      return 10;
+    };
+    return candidates
+      .filter(item => !isChallengeFrameUrl(item?.url))
+      .map((item, idx) => ({ item, idx, score: scoreOf(item) }))
+      .filter(entry => entry.score >= 40 || (!!iframeSrc && entry.item.url === iframeSrc))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .map(entry => entry.item);
+  };
 
   // Try cross-origin / subframe CDP execution:
   // 1) OOPIF via Target.getTargets(type=iframe) (cross-site iframes)
   // 2) Same-process subframe via Page.getFrameTree + Page.createIsolatedWorld (same-site cross-origin like help.openai.com -> cdn.platform.openai.com)
-  const isCrossOrigin = inspect.hasIframe && !inspect.iframeSameOrigin;
+  const isCrossOrigin = effectiveHasIframe && !effectiveIframeSameOrigin;
   if (isCrossOrigin && typeof send === "function") {
-    const iframeOrigin = inspect.iframeOrigin || (() => {
-      try { return inspect.iframeSrc ? new URL(inspect.iframeSrc, inspect.url || "https://help.openai.com").origin : ""; }
+    const iframeOrigin = effectiveIframeOrigin || (() => {
+      try { return effectiveIframeSrc ? new URL(effectiveIframeSrc, inspect.url || "https://help.openai.com").origin : ""; }
       catch { return ""; }
     })();
-    const frameAction = { ...action, inFrame: true, expandTimeoutMs: 0, loadTimeoutMs: action.loadTimeoutMs ?? 12_000, threadOpenTimeoutMs: action.threadOpenTimeoutMs ?? 10_000, allowEnterFallback: true };
+    const frameAction = {
+      ...action,
+      inFrame: true,
+      expandTimeoutMs: 0,
+      loadTimeoutMs: action.loadTimeoutMs ?? 12_000,
+      threadOpenTimeoutMs: action.threadOpenTimeoutMs ?? 10_000,
+      allowEnterFallback: true,
+      ...(useCdpClick && action.type === "fill_send" ? { cdpPrepareOnly: true } : {}),
+    };
     const frameDiscoverDeadline = Date.now() + Math.max(0, Math.min(8_000, Number(action.frameDiscoverMs ?? 4_000)));
-    let oopifTarget = null;
-    let sameProcessFrame = null;
+    let oopifCandidates = [];
+    let sameProcessCandidates = [];
+    const frameParentMap = new Map();
 
-    while (!oopifTarget && !sameProcessFrame) {
+    while (!oopifCandidates.length && !sameProcessCandidates.length) {
       if (isStopped()) return { ok: false, code: "stopped", stage: "stopped", reason: "申诉浏览器已关闭，已停止操作。" };
       try {
         const result = await send("Target.getTargets", {}, null, 10_000);
-        const candidates = (Array.isArray(result?.targetInfos) ? result.targetInfos : [])
+        const allTargets = (Array.isArray(result?.targetInfos) ? result.targetInfos : [])
           .filter(target => target?.type === "iframe" && target.targetId && target.url && target.url !== "about:blank");
-        oopifTarget = pickBestFrame(candidates, inspect.iframeSrc, iframeOrigin);
-      } catch { /* Continue to Page.getFrameTree. */ }
+        for (const t of allTargets) recordEnumeratedFrame("oopif", t.url);
+        oopifCandidates = rankFrames(allTargets, effectiveIframeSrc, iframeOrigin);
+      } catch (err) {
+        recordFrameError("getTargets", err);
+      }
 
-      if (!oopifTarget) {
+      if (!oopifCandidates.length) {
         try {
           const tree = await send("Page.getFrameTree", {}, mainSessionId, 10_000);
           const mainFrameId = tree?.frameTree?.frame?.id;
-          const frames = flattenFrameTree(tree?.frameTree)
+          const allFrames = flattenFrameTree(tree?.frameTree)
             .filter(frame => frame?.id && frame.id !== mainFrameId && frame.url && frame.url !== "about:blank");
-          sameProcessFrame = pickBestFrame(frames, inspect.iframeSrc, iframeOrigin);
-        } catch { /* No frame tree available. */ }
+          for (const f of allFrames) {
+            recordEnumeratedFrame("frameTree", f.url);
+            frameParentMap.set(f.id, f.parentId === mainFrameId ? "__main__" : (f.parentId || null));
+          }
+          sameProcessCandidates = rankFrames(allFrames, effectiveIframeSrc, iframeOrigin);
+        } catch (err) {
+          recordFrameError("getFrameTree", err);
+        }
       }
-      if (oopifTarget || sameProcessFrame || Date.now() >= frameDiscoverDeadline) break;
+      if (oopifCandidates.length || sameProcessCandidates.length || Date.now() >= frameDiscoverDeadline) break;
       await pause(250);
     }
 
-    if (oopifTarget) {
+    let lastEmptyFrameOutcome = null;
+    for (const oopifTarget of oopifCandidates) {
       let iframeSessionId = null;
+      let frameProbe = null;
       try {
         const attached = await send("Target.attachToTarget", { targetId: oopifTarget.targetId, flatten: true }, null, 10_000);
         iframeSessionId = attached?.sessionId || null;
-        if (iframeSessionId) {
-          const frameResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(frameAction)})`, iframeSessionId, 130_000);
-          // Once we executed inside the real ChatKit frame, return its exact outcome
-          // instead of masking it or risking duplicate sends via sendUserMessage.
-          return await finalizeOutcome(frameResult, "oopif");
+        if (!iframeSessionId) continue;
+        const evalFrame = async payload => evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(payload)})`, iframeSessionId, 130_000);
+        const frameResult = await evalFrame(frameAction);
+        if (useCdpClick && action.type === "fill_send" && frameResult?.stage === "ready_to_click") {
+          return await completeCdpClick(frameResult, iframeSessionId, evalFrame, { ...frameAction, cdpPrepareOnly: false }, "oopif", extraDiagContext(frameProbe || mainProbe), { x: 0, y: 0 }, null);
         }
+        const looksEmpty = !frameResult?.ok && frameResult?.stage === "history_button_not_found" && Array.isArray(frameResult?.diagnostics?.buttons) && frameResult.diagnostics.buttons.length === 0;
+        if (looksEmpty) {
+          frameProbe = await probeDomTreeViaCdp(send, iframeSessionId);
+          if (frameProbe.error) recordFrameError("oopif_dom_probe", frameProbe.error);
+          for (const url of frameProbe.iframeUrls) recordEnumeratedFrame("oopif_pierced", url);
+          if (frameProbe.closedShadowEntries.some(e => e.frameId === null)) {
+            const shadowHit = await evalInClosedShadows(frameProbe, iframeSessionId, { ...frameAction, cdpPrepareOnly: false }, "oopif", { frameFilterId: null });
+            if (shadowHit) {
+              return await finalizeOutcome(shadowHit.result, shadowHit.execLabel, extraDiagContext(frameProbe));
+            }
+          }
+          const finalEmpty = await finalizeOutcome(frameResult, "oopif", extraDiagContext(frameProbe));
+          lastEmptyFrameOutcome = finalEmpty;
+          if (oopifCandidates.length > 1) continue;
+          return finalEmpty;
+        }
+        // Once we executed inside the real ChatKit frame, return its exact outcome
+        // instead of masking it or risking duplicate sends via sendUserMessage.
+        return await finalizeOutcome(frameResult, "oopif", extraDiagContext(mainProbe));
       } catch (error) {
-        return {
+        recordFrameError("oopif_eval", error);
+        return appendReasonContext({
           ok: false, code: "not_ready", stage: "frame_eval_failed",
-          reason: `接入客服跨域 iframe 执行失败（stage=frame_eval_failed；${error?.message || "unknown"}），为防止重复发送已安全停止。`,
+          reason: `接入客服跨域 iframe 执行失败（stage=frame_eval_failed；${sanitizeDiagError(error) || "unknown"}），为防止重复发送已安全停止。`,
           diagnostics: sanitizedDiagnostics(inspect),
-        };
+        });
       } finally {
         if (iframeSessionId) {
           try { await send("Target.detachFromTarget", { sessionId: iframeSessionId }, null, 5_000); } catch { /* Already detached. */ }
         }
       }
     }
+    if (lastEmptyFrameOutcome) return lastEmptyFrameOutcome;
 
-    if (sameProcessFrame) {
+    for (const sameProcessFrame of sameProcessCandidates) {
+      let frameProbe = null;
       try {
         const world = await send("Page.createIsolatedWorld", {
           frameId: sameProcessFrame.id,
           worldName: "nineRouterAppeal",
         }, mainSessionId, 10_000);
         const contextId = world?.executionContextId;
-        if (contextId) {
+        if (!contextId) continue;
+        const evalSameFrame = async payload => {
           const response = await send("Runtime.evaluate", {
-            expression: `(${performAppealDomAction.toString()})(${JSON.stringify(frameAction)})`,
+            expression: `(${performAppealDomAction.toString()})(${JSON.stringify(payload)})`,
             contextId,
             awaitPromise: true,
             returnByValue: true,
           }, mainSessionId, 130_000);
           if (response?.exceptionDetails) {
-            return {
-              ok: false, code: "not_ready", stage: "frame_eval_failed",
-              reason: "在客服子框架内执行脚本异常（stage=frame_eval_failed），为防止重复发送已安全停止。",
-              diagnostics: sanitizedDiagnostics(inspect),
-            };
+            const desc = response.exceptionDetails.exception?.description || response.exceptionDetails.text || "exception";
+            recordFrameError("same_frame_eval", desc);
+            throw new Error(sanitizeDiagError(desc));
           }
-          return await finalizeOutcome(response?.result?.value, "same_process_frame");
-        }
-      } catch (error) {
-        return {
-          ok: false, code: "not_ready", stage: "frame_eval_failed",
-          reason: `在客服同站子框架内执行失败（stage=frame_eval_failed；${error?.message || "unknown"}），为防止重复发送已安全停止。`,
-          diagnostics: sanitizedDiagnostics(inspect),
+          return response?.result?.value;
         };
+        const frameResult = await evalSameFrame(frameAction);
+        if (useCdpClick && action.type === "fill_send" && frameResult?.stage === "ready_to_click") {
+          const offset = await resolveFrameOffsetViaCdp(mainSessionId, sameProcessFrame.id, sameProcessFrame.url, frameParentMap);
+          return await completeCdpClick(frameResult, mainSessionId, evalSameFrame, { ...frameAction, cdpPrepareOnly: false }, "same_process_frame", extraDiagContext(mainProbe), offset, VIEWPORT);
+        }
+        const looksEmpty = !frameResult?.ok && frameResult?.stage === "history_button_not_found" && Array.isArray(frameResult?.diagnostics?.buttons) && frameResult.diagnostics.buttons.length === 0;
+        if (looksEmpty) {
+          frameProbe = mainProbe || await probeDomTreeViaCdp(send, mainSessionId);
+          // Strictly filter closed shadow entries belonging to THIS exact frameId.
+          if (frameProbe?.closedShadowEntries?.some(e => e.frameId === sameProcessFrame.id)) {
+            const shadowHit = await evalInClosedShadows(frameProbe, mainSessionId, { ...frameAction, cdpPrepareOnly: false }, "same_process_frame", { contextId, frameFilterId: sameProcessFrame.id });
+            if (shadowHit) {
+              return await finalizeOutcome(shadowHit.result, shadowHit.execLabel, extraDiagContext(frameProbe));
+            }
+          }
+          const finalEmpty = await finalizeOutcome(frameResult, "same_process_frame", extraDiagContext(frameProbe));
+          lastEmptyFrameOutcome = finalEmpty;
+          if (sameProcessCandidates.length > 1) continue;
+          return finalEmpty;
+        }
+        return await finalizeOutcome(frameResult, "same_process_frame", extraDiagContext(mainProbe));
+      } catch (error) {
+        recordFrameError("same_frame_setup", error);
+        return appendReasonContext({
+          ok: false, code: "not_ready", stage: "frame_eval_failed",
+          reason: `在客服同站子框架内执行失败（stage=frame_eval_failed；${sanitizeDiagError(error) || "unknown"}），为防止重复发送已安全停止。`,
+          diagnostics: sanitizedDiagnostics(inspect),
+        });
       }
     }
+    if (lastEmptyFrameOutcome) return lastEmptyFrameOutcome;
   }
 
   // Same-origin DOM (light DOM / shadowRoot / same-origin iframe) or imperative ChatKit API fallback.
@@ -1736,15 +2545,35 @@ export async function runAppealDomAction(action, {
     loadTimeoutMs: action.loadTimeoutMs ?? (isCrossOrigin ? 500 : 4_000),
     threadOpenTimeoutMs: action.threadOpenTimeoutMs ?? 8_000,
     allowImperative: !isCrossOrigin && inspect.hasSendUserMessage,
+    ...(useCdpClick && action.type === "fill_send" ? { cdpPrepareOnly: true } : {}),
   };
-  const mainResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(mainAction)})`, mainSessionId, 130_000);
+  const evalMainAction = async payload => evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(payload)})`, mainSessionId, 130_000);
+  const mainResult = await evalMainAction(mainAction);
+  if (useCdpClick && action.type === "fill_send" && mainResult?.stage === "ready_to_click") {
+    const offset = mainResult.offsetUnknown ? null : { x: 0, y: 0 };
+    return await completeCdpClick(mainResult, mainSessionId, evalMainAction, { ...mainAction, cdpPrepareOnly: false }, "main_page", extraDiagContext(mainProbe), offset, VIEWPORT);
+  }
+  if (!mainResult?.ok && ["history_button_not_found", "composer_not_found", "widget_collapsed"].includes(mainResult?.stage) && typeof send === "function") {
+    if (!mainProbe) {
+      mainProbe = await probeDomTreeViaCdp(send, mainSessionId);
+      if (mainProbe.error) recordFrameError("main_dom_probe", mainProbe.error);
+      for (const url of mainProbe.iframeUrls) recordEnumeratedFrame("pierced_dom", url);
+    }
+    if (mainProbe.closedShadowEntries.some(e => e.frameId === null)) {
+      const shadowHit = await evalInClosedShadows(mainProbe, mainSessionId, { ...mainAction, cdpPrepareOnly: false }, "main_page", { frameFilterId: null });
+      if (shadowHit) {
+        return await finalizeOutcome(shadowHit.result, shadowHit.execLabel, extraDiagContext(mainProbe));
+      }
+    }
+  }
   if (mainResult?.ok || mainResult?.sentFirst || mainResult?.sentAttempted || mainResult?.code === "manual_intervention" || mainResult?.code === "timeout") {
-    return await finalizeOutcome(mainResult, "main_page");
+    return await finalizeOutcome(mainResult, "main_page", extraDiagContext(mainProbe));
   }
   if (isCrossOrigin && action.type === "sync") {
     return annotateExec(mainResult, "main_page_cross_origin_unresolved", {
-      iframeOrigin: inspect.iframeOrigin || null,
-      hasIframe: !!inspect.hasIframe,
+      iframeOrigin: effectiveIframeOrigin || null,
+      hasIframe: effectiveHasIframe,
+      ...extraDiagContext(mainProbe),
     });
   }
 
@@ -1795,10 +2624,10 @@ export async function runAppealDomAction(action, {
       }
       return { ok: true, stage: "followed_up", method: "sendUserMessage", verified: true, verifiedBy: "capture" };
     } catch {
-      return mainResult;
+      return annotateExec(mainResult, "main_page", extraDiagContext(mainProbe));
     }
   }
-  return mainResult;
+  return annotateExec(mainResult, "main_page", extraDiagContext(mainProbe));
 }
 
 // This function runs only inside the isolated Help Center page. Keep it self-contained.
@@ -1933,7 +2762,10 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
           const task = requests.get(event.id);
           if (!task) continue;
           clearTimeout(task.timer); requests.delete(event.id);
-          if (event.error) task.reject(new Error("申诉浏览器操作失败。")); else task.resolve(event.result);
+          if (event.error) {
+            const detail = sanitizeDiagError(event.error.message || event.error.data || "");
+            task.reject(new Error(detail ? `申诉浏览器操作失败（${detail}）。` : "申诉浏览器操作失败。"));
+          } else task.resolve(event.result);
         } else if (event.method === "Runtime.bindingCalled" && event.params.name === "__nineRouterAppealCapture") {
           try { capture(JSON.parse(event.params.payload)); } catch { onCaptureError("客服对话保存失败，请稍后重新打开对话同步。"); }
         } else if (event.method === "Fetch.requestPaused") {
@@ -1979,7 +2811,10 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
     };
     const evaluate = async (expression, target = sessionId, timeoutMs = 20000) => {
       const response = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, target, timeoutMs);
-      if (response.exceptionDetails) throw new Error("帮助中心页面尚未就绪，请稍后重试。");
+      if (response.exceptionDetails) {
+        const detail = sanitizeDiagError(response.exceptionDetails.exception?.description || response.exceptionDetails.text || "");
+        throw new Error(detail ? `帮助中心页面脚本异常（${detail}）。` : "帮助中心页面尚未就绪，请稍后重试。");
+      }
       return response.result.value;
     };
     return {
@@ -1993,6 +2828,7 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
         getMessageSeq: () => messageSeq,
         getSnapshotSeq: () => snapshotSeq,
         isStopped: () => stopped,
+        useCdpClick: true,
       }),
       getCaptureStats: () => ({
         replySeq, userMessageSeq, messageSeq, snapshotSeq,
