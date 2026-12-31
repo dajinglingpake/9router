@@ -341,21 +341,36 @@ export async function appealAction(id, owner, action) {
     finally { clearInterval(heartbeat); }
     if (!result?.ok) {
       await flushHistory(session);
+      session.lastActionResult = {
+        ok: false,
+        stage: result?.stage || type,
+        code: result?.code || null,
+        execTarget: result?.execTarget || null,
+        diagnostics: result?.diagnostics || null,
+        openedThreads: Array.isArray(result?.openedThreads) ? result.openedThreads : [],
+        skippedBlankThreads: Array.isArray(result?.skippedBlankThreads) ? result.skippedBlankThreads : [],
+      };
       if (result?.code === "manual_intervention" || (type === "auto" && ["timeout", "not_found", "not_verified"].includes(result?.code))) {
         await close(session, result.reason || "客服页面操作失败，请人工处理。");
       } else session.message = result?.reason;
-      throw appealError(result?.reason || "客服页面操作失败，请人工处理。", result?.code === "timeout" ? 504 : 409);
+      const err = appealError(result?.reason || "客服页面操作失败，请人工处理。", result?.code === "timeout" ? 504 : 409);
+      err.stage = result?.stage || null;
+      err.diagnostics = result?.diagnostics || null;
+      throw err;
     }
     await flushHistory(session);
     const summary = {
       ok: true,
       stage: result.stage || type,
+      execTarget: result.execTarget || result.diagnostics?.execTarget || null,
+      diagnostics: result.diagnostics || null,
       enteredVia: result.enteredVia || null,
       method: result.method || null,
       verified: result.verified ?? null,
       threadId: result.threadId || null,
       openedThreads: Array.isArray(result.openedThreads) ? result.openedThreads : [],
       skippedBlankThreads: Array.isArray(result.skippedBlankThreads) ? result.skippedBlankThreads : [],
+      candidateCount: result.candidateCount ?? null,
       messageCount: session.historyCount || 0,
       userMessageCount: session.historyUserCount || 0,
       liveUserMessageCount: session.historyLiveUserCount || 0,

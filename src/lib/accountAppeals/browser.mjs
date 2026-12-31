@@ -294,19 +294,25 @@ export async function performAppealDomAction(action = {}) {
     /send\s+us\s+a\s+message/i,
     /ask\s+(a\s+)?(support\s+)?question/i,
     /contact\s+support/i,
+    /询问支持问题/i, /支持问题/i,
     /新建对话/i, /新对话/i, /发起新对话/i, /开始对话/i, /开始新对话/i, /联系支持/i, /发起咨询/i,
   ];
   const historyButtonPatterns = [
     /\bchat\s+history\b/i,
     /\bconversation\s+history\b/i,
-    /\bprevious\s+(conversations?|chats?|threads?)\b/i,
-    /\bpast\s+(conversations?|chats?|threads?)\b/i,
-    /^history$/i,
+    /\bthread\s+history\b/i,
+    /\b(previous|past|recent|all)\s+(conversations?|chats?|threads?)\b/i,
+    /\b(view|open|show|toggle)\s+history\b/i,
+    /\bhistory\b/i,
     /^messages$/i,
     /^conversations$/i,
-    /聊天记录/i, /历史记录/i, /历史对话/i, /会话历史/i, /^对话$/i, /^消息$/i,
+    /聊天记录/i, /聊天历史/i, /对话历史/i, /历史记录/i, /历史对话/i, /会话历史/i, /会话记录/i, /会话列表/i,
+    /查看历史/i, /打开历史/i, /显示历史/i, /最近对话/i, /最近聊天/i, /过往对话/i, /全部对话/i,
+    /历史/i, /^对话$/i, /^消息$/i,
   ];
-  const backButtonPatterns = [/^back$/i, /^返回$/i, /back\s+to\s+(chat\s+)?history/i, /back\s+to\s+list/i, /返回历史/i];
+  const historyHeaderPattern = /\b(chat\s+history|conversation\s+history|past\s+conversations|recent\s+chats)\b|聊天记录|聊天历史|对话历史|历史记录|历史对话/i;
+  const closeButtonPatterns = [/^close$/i, /close\s+(chat|widget|panel|dialog|window|support)/i, /^dismiss$/i, /^minimize$/i, /^[×✕✖]$/, /关闭/i, /收起/i, /最小化/i];
+  const backButtonPatterns = [/^back$/i, /^返回$/i, /back\s+to\s+(chat\s+)?history/i, /back\s+to\s+list/i, /go\s+back/i, /返回历史/i, /^[←‹]$/];
   const preferredThreadIds = Array.isArray(action.preferredThreadIds)
     ? action.preferredThreadIds.filter(id => typeof id === "string" && id.trim())
     : [];
@@ -496,8 +502,8 @@ export async function performAppealDomAction(action = {}) {
     }
     out = out
       .replace(/\b500[A-Za-z0-9]{12,18}\b/g, " ")
-      .replace(/\b(ask a support question|chat history|conversation history|new conversation|new chat|send message|send|back|loading|thinking|sending|generating|today|yesterday|last \d+ days?|previous \d+ days?|last week|last month|earlier|older|just now|close|minimize|escalate)\b/gi, " ")
-      .replace(/(聊天记录|历史记录|历史对话|新建对话|发送消息|发送|返回|加载中|正在加载|正在思考|正在生成|发送中|刚刚|今天|昨天|最近\s*\d+\s*天|上周|上个月|更早之前|更早|关闭|最小化|转人工)/g, " ")
+      .replace(/\b(ask a support question|chat history|conversation history|new conversation|new chat|send message|send|back|loading|thinking|sending|generating|today|yesterday|last \d+ days?|previous \d+ days?|last week|last month|earlier|older|just now|close|minimize|escalate|openai support)\b/gi, " ")
+      .replace(/(获取\s*openai\s*支持帮助|openai\s*支持帮助|支持帮助|询问支持问题|简体中文|聊天记录|聊天历史|对话历史|历史记录|历史对话|新建对话|发送消息|发送|返回|加载中|正在加载|正在思考|正在生成|发送中|刚刚|今天|昨天|最近\s*\d+\s*天|上周|上个月|更早之前|更早|关闭|最小化|转人工)/gi, " ")
       .replace(/\b\d{1,2}:\d{2}\b/g, " ")
       .replace(/[+•·.…—–\-_:;,.!?()[\]{}'"]/g, " ")
       .replace(/\s+/g, " ")
@@ -510,14 +516,127 @@ export async function performAppealDomAction(action = {}) {
     const cleaned = stripUiChrome(raw, [threadLabel, threadId]);
     return cleaned.length < 6;
   };
-  const findButtons = () => nodes().filter(item => matches(item, "button,[role='button'],a") && !isDisabled(item));
-  const findButton = patterns => findButtons().find(item => matchesAnyLabel(item, patterns));
-  const findHistoryButton = () => nodes().filter(item => matches(item, "button,[role='button'],[role='tab']") && !isDisabled(item)).find(item => {
-    if (item.getAttribute?.("data-thread-id") !== null) return false;
-    const parts = labelPartsOf(item);
-    if (parts.some(p => /close|minimize|new\s+(chat|conversation|thread)|clear|delete|关闭|最小化|新建|清空|删除/i.test(p))) return false;
-    return matchesAnyLabel(item, historyButtonPatterns);
+  const getBoxSafe = node => {
+    try { return typeof node?.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null; }
+    catch { return null; }
+  };
+  const hasSvgChild = node => {
+    try { return !!node?.querySelector?.("svg") || node?.tagName === "SVG"; }
+    catch { return false; }
+  };
+  const isClockSvg = node => {
+    try {
+      const svg = node?.querySelector?.("svg");
+      if (!svg) return false;
+      const cls = String(svg.getAttribute?.("class") || "");
+      const testId = String(svg.getAttribute?.("data-testid") || "");
+      const iconName = String(svg.getAttribute?.("data-icon") || svg.getAttribute?.("data-lucide") || "");
+      if (/(history|clock|timer|recent)/i.test(`${cls} ${testId} ${iconName}`)) return true;
+      const hasCircle = !!svg.querySelector?.("circle");
+      const hasHand = !!(svg.querySelector?.("polyline") || svg.querySelector?.("path") || svg.querySelector?.("line"));
+      return hasCircle && hasHand;
+    } catch { return false; }
+  };
+  const findCloseButton = () => nodes().filter(item => matches(item, "button,[role='button']") && !isDisabled(item)).find(item => {
+    const testId = String(item.getAttribute?.("data-testid") || "");
+    if (/close|dismiss|minimize/i.test(testId)) return true;
+    return matchesAnyLabel(item, closeButtonPatterns);
   }) || null;
+  const findHistoryButtonInfo = () => {
+    const clickable = nodes().filter(item => matches(item, "button,[role='button'],[role='tab']") && !isDisabled(item));
+    const isExcluded = item => {
+      if (item.getAttribute?.("data-thread-id") !== null) return true;
+      const parts = labelPartsOf(item);
+      const testId = String(item.getAttribute?.("data-testid") || "");
+      if (/close|dismiss|minimize|new[-_ ]?(chat|conversation|thread)|clear|delete|send|attach|upload|voice|mic|emoji|back|prev|关闭|最小化|收起|新建|清空|删除|发送|附件|返回/i.test(`${parts.join(" ")} ${testId}`)) return true;
+      if (matchesAnyLabel(item, closeButtonPatterns) || matchesAnyLabel(item, backButtonPatterns) || matchesAnyLabel(item, sendButtonPatterns)) return true;
+      return false;
+    };
+    // Tier 1: Explicit aria-label / title / visible text match.
+    const byLabel = clickable.find(item => !isExcluded(item) && matchesAnyLabel(item, historyButtonPatterns));
+    if (byLabel) return { button: byLabel, method: "label" };
+    // Tier 2: data-testid or SVG class/icon name hint.
+    const byAttr = clickable.find(item => {
+      if (isExcluded(item)) return false;
+      const testId = String(item.getAttribute?.("data-testid") || "");
+      const iconMeta = (() => {
+        try {
+          const svg = item.querySelector?.("svg");
+          if (!svg) return "";
+          return `${svg.getAttribute?.("class") || ""} ${svg.getAttribute?.("data-testid") || ""} ${svg.getAttribute?.("data-icon") || ""} ${svg.getAttribute?.("data-lucide") || ""}`;
+        } catch { return ""; }
+      })();
+      return /(history|clock|recent|past[-_]?chats?|threads?)/i.test(`${testId} ${iconMeta}`);
+    });
+    if (byAttr) return { button: byAttr, method: "attr" };
+    // Tier 3: Top-right icon-only [clock] button immediately left of [x] close button in header.
+    const closeBtn = findCloseButton();
+    const closeBox = closeBtn ? getBoxSafe(closeBtn) : null;
+    const headerCandidates = clickable.filter(item => {
+      if (item === closeBtn || isExcluded(item)) return false;
+      const rawText = String(item.innerText || item.textContent || "").trim();
+      if (rawText.length > 2) return false;
+      if (!hasSvgChild(item)) return false;
+      const inHeaderTag = !!item.closest?.("header,[role='banner'],[data-testid*='header' i]");
+      const box = getBoxSafe(item);
+      if (closeBox && box) {
+        const sameRow = Math.abs((box.top + box.height / 2) - (closeBox.top + closeBox.height / 2)) <= 24;
+        const leftOfClose = box.right <= closeBox.left + 8;
+        return sameRow && leftOfClose;
+      }
+      if (closeBtn && item.parentElement && closeBtn.parentElement === item.parentElement) return true;
+      return inHeaderTag;
+    });
+    if (headerCandidates.length > 0) {
+      const clockFirst = headerCandidates.find(isClockSvg);
+      if (clockFirst) return { button: clockFirst, method: "header_clock_svg" };
+      // Otherwise pick the rightmost icon button left of close (the exact [clock] [x] layout).
+      headerCandidates.sort((a, b) => {
+        const ba = getBoxSafe(a), bb = getBoxSafe(b);
+        return (bb?.left || 0) - (ba?.left || 0);
+      });
+      return { button: headerCandidates[0], method: "header_icon_left_of_close" };
+    }
+    return { button: null, method: null };
+  };
+  const findHistoryButton = () => findHistoryButtonInfo().button;
+  const isHistoryListVisible = () => {
+    const headerHit = nodes().some(node => {
+      if (insideComposer(node) || isInsideMessageBubble(node)) return false;
+      const kids = node.children;
+      if (kids && kids.length > 0) return false;
+      const txt = String(node.innerText || node.textContent || "").trim();
+      return txt.length > 0 && txt.length <= 40 && (historyHeaderPattern.test(txt) || groupHeaderPattern.test(txt));
+    });
+    return headerHit;
+  };
+  const findGroupHeadersFound = () => {
+    const found = new Set();
+    for (const node of nodes()) {
+      if (insideComposer(node) || isInsideMessageBubble(node)) continue;
+      const kids = node.children;
+      if (kids && kids.length > 0) continue;
+      const txt = String(node.innerText || node.textContent || "").trim();
+      if (txt && txt.length <= 40 && groupHeaderPattern.test(txt)) found.add(txt);
+    }
+    return [...found].slice(0, 8);
+  };
+  const summarizeButtons = (limit = 12) => nodes()
+    .filter(item => matches(item, "button,[role='button'],[role='tab']"))
+    .slice(0, limit)
+    .map(item => {
+      const box = getBoxSafe(item);
+      return {
+        tag: String(item.tagName || "").toLowerCase(),
+        role: item.getAttribute?.("role") || null,
+        aria: String(item.getAttribute?.("aria-label") || "").slice(0, 60) || null,
+        title: String(item.getAttribute?.("title") || "").slice(0, 60) || null,
+        testId: String(item.getAttribute?.("data-testid") || "").slice(0, 60) || null,
+        text: String(item.innerText || item.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40) || null,
+        svg: hasSvgChild(item),
+        rect: box ? { x: Math.round(box.left), y: Math.round(box.top), w: Math.round(box.width), h: Math.round(box.height) } : null,
+      };
+    });
   const findBackButton = () => findButton(backButtonPatterns);
   const findSendButton = () => {
     const buttons = findButtons();
@@ -566,6 +685,8 @@ export async function performAppealDomAction(action = {}) {
     const container = item?.closest?.("[role='listitem'],li,[data-thread-id]") || item?.parentElement || item;
     return shortTextOf(item).trim() || shortTextOf(container).trim();
   };
+  const findButtons = () => nodes().filter(item => matches(item, "button,[role='button'],a") && !isDisabled(item));
+  const findButton = patterns => findButtons().find(item => matchesAnyLabel(item, patterns));
   const hasGroupHeaderContext = item => {
     if (isInsideMessageBubble(item) || item.closest?.("[role='log']")) return false;
     const headingTag = node => {
@@ -602,7 +723,8 @@ export async function performAppealDomAction(action = {}) {
     const allVisible = nodes();
     const candidates = allVisible.filter(item => {
       if (item === historyBtn || insideComposer(item)) return false;
-      if (!matches(item, "button,[role='button'],a,[role='listitem'],li,[role='option'],[role='menuitem'],[data-thread-id]")) return false;
+      if (!matches(item, "button,[role='button'],a,[role='listitem'],li,[role='option'],[role='menuitem'],[data-thread-id],[tabindex='0']")) return false;
+      if (item.tagName === "TEXTAREA" || item.tagName === "INPUT" || item.getAttribute?.("role") === "textbox") return false;
       if (isDisabled(item)) return false;
       const href = String(item.getAttribute?.("href") || "");
       if (href && faqHrefPattern.test(href)) return false;
@@ -659,6 +781,7 @@ export async function performAppealDomAction(action = {}) {
   const diagnostics = (extra = {}) => {
     const { open, closed } = findThreadCandidates();
     const crossOrigin = inFrame ? null : getCrossOriginIframe();
+    const histInfo = findHistoryButtonInfo();
     return {
       inFrame,
       hasShadowRoot: !inFrame && !!chat?.shadowRoot,
@@ -666,14 +789,18 @@ export async function performAppealDomAction(action = {}) {
       iframeOrigin: crossOrigin ? originOf(crossOrigin.getAttribute?.("src") || crossOrigin.src) : null,
       hasComposer: !!findComposer(),
       hasSendButton: !!findSendButton(),
+      historyBtnFound: !!histInfo.button,
+      historyBtnMethod: histInfo.method,
+      historyHeaderVisible: isHistoryListVisible(),
+      groupHeaders: findGroupHeadersFound(),
       openThreadCount: open.length,
       closedThreadCount: closed.length,
       hasNewThreadButton: !!findButton(newThreadPatterns),
-      view: findComposer() ? "conversation" : (open.length || closed.length) ? "thread_list" : findButton(newThreadPatterns) ? "home" : "unknown",
+      view: findComposer() ? "conversation" : (open.length || closed.length) ? "thread_list" : isHistoryListVisible() ? "history_empty" : findButton(newThreadPatterns) ? "home" : "unknown",
       ...extra,
     };
   };
-  const diagText = d => `view=${d.view}, shadow=${d.hasShadowRoot ? "yes" : "no"}, iframe=${d.hasCrossOriginIframe ? d.iframeOrigin : "no"}, open=${d.openThreadCount}, closed=${d.closedThreadCount}`;
+  const diagText = d => `view=${d.view}, shadow=${d.hasShadowRoot ? "yes" : "no"}, iframe=${d.hasCrossOriginIframe ? d.iframeOrigin : "no"}, histBtn=${d.historyBtnFound ? d.historyBtnMethod : "no"}, histHdr=${d.historyHeaderVisible ? "yes" : "no"}, open=${d.openThreadCount}, closed=${d.closedThreadCount}`;
   const failIfBlocked = () => {
     const text = bodyText();
     const hostText = inFrame ? text : `${document.body?.innerText || ""} ${text}`;
@@ -875,13 +1002,30 @@ export async function performAppealDomAction(action = {}) {
   };
   const openHistoryPanel = async (timeoutMs) => {
     const existing = findThreadCandidates();
-    if (existing.open.length > 0 || existing.closed.length > 0) return { opened: true, list: existing };
-    const histBtn = findHistoryButton();
-    if (!histBtn) return { opened: false, list: existing };
-    histBtn.click?.();
+    if (existing.open.length > 0 || existing.closed.length > 0) {
+      return { opened: true, alreadyOpen: true, list: existing, historyBtnFound: true, historyBtnMethod: "already_open", historyHeaderVisible: true };
+    }
+    const histInfo = findHistoryButtonInfo();
+    if (!histInfo.button) {
+      return {
+        opened: false,
+        list: existing,
+        historyBtnFound: false,
+        historyBtnMethod: null,
+        historyHeaderVisible: isHistoryListVisible(),
+      };
+    }
+    histInfo.button.click?.();
     const waited = await waitForHistoryList(timeoutMs ?? action.historyWaitMs ?? 2500);
     if (waited.gate) return { gate: waited.gate };
-    return { opened: true, list: waited.list, empty: waited.empty };
+    return {
+      opened: true,
+      list: waited.list,
+      empty: waited.empty,
+      historyBtnFound: true,
+      historyBtnMethod: histInfo.method,
+      historyHeaderVisible: isHistoryListVisible(),
+    };
   };
   const waitForThreadContent = async (threadLabel, threadId, timeoutMs) => {
     const waitMs = Math.max(0, Math.min(15_000, Number(timeoutMs ?? action.threadContentWaitMs ?? 6_000)));
@@ -1104,6 +1248,44 @@ export async function performAppealDomAction(action = {}) {
     const candidateCount = initialList.open.length + initialList.closed.length;
     if (candidateCount === 0) {
       const currentBlank = isThreadBlank();
+      const buttons = summarizeButtons(12);
+      const d = diagnostics({ historyBtnFound: hist.historyBtnFound, historyBtnMethod: hist.historyBtnMethod, historyHeaderVisible: hist.historyHeaderVisible, buttons });
+      if (!hist.opened && currentBlank) {
+        return {
+          ok: false,
+          code: "not_ready",
+          stage: "history_button_not_found",
+          reason: `未找到时钟/历史按钮（stage=history_button_not_found；${diagText(d)}），请人工核查。`,
+          openedThreads,
+          skippedBlankThreads,
+          candidateCount: 0,
+          diagnostics: d,
+        };
+      }
+      if (hist.opened && !hist.empty && !hist.historyHeaderVisible && currentBlank) {
+        return {
+          ok: false,
+          code: "not_ready",
+          stage: "history_open_failed",
+          reason: `已点击历史按钮（method=${hist.historyBtnMethod}），但未打开 Chat history 列表（stage=history_open_failed；${diagText(d)}），请人工核查。`,
+          openedThreads,
+          skippedBlankThreads,
+          candidateCount: 0,
+          diagnostics: d,
+        };
+      }
+      if (hist.opened && !hist.empty && hist.historyHeaderVisible) {
+        return {
+          ok: false,
+          code: "not_ready",
+          stage: "history_list_no_candidates",
+          reason: `历史列表已打开（groups=${d.groupHeaders.join("/") || "none"}），但未识别到可点击条目（stage=history_list_no_candidates；${diagText(d)}），请人工核查。`,
+          openedThreads,
+          skippedBlankThreads,
+          candidateCount: 0,
+          diagnostics: d,
+        };
+      }
       if (!currentBlank) {
         openedThreads.push({ threadId: null, label: "current", isBlank: false });
       }
@@ -1113,7 +1295,7 @@ export async function performAppealDomAction(action = {}) {
         openedThreads,
         skippedBlankThreads,
         candidateCount: 0,
-        diagnostics: diagnostics(),
+        diagnostics: d,
       };
     }
     const initialPool = [...initialList.open, ...initialList.closed];
@@ -1385,18 +1567,29 @@ export async function runAppealDomAction(action, {
       await pause(300);
     }
   };
-  const finalizeOutcome = async (result) => {
-    if (action.type === "sync" && result?.ok) {
+  const annotateExec = (result, execTarget, extra = {}) => {
+    if (!result || typeof result !== "object") return result;
+    const diagnostics = result.diagnostics && typeof result.diagnostics === "object"
+      ? { ...result.diagnostics, execTarget, ...extra }
+      : { execTarget, ...extra };
+    return { ...result, execTarget, diagnostics };
+  };
+  const finalizeOutcome = async (result, execTarget = "main_page") => {
+    const annotated = annotateExec(result, execTarget);
+    if (action.type === "sync" && annotated?.ok) {
       await waitForSyncCapture(action.syncCaptureWaitMs ?? 2_000);
-      return result;
+      return annotateExec(annotated, execTarget, {
+        messageSeqDelta: getMessageSeq() - beforeMessageSeq,
+        snapshotSeqDelta: getSnapshotSeq() - beforeSnapshotSeq,
+      });
     }
-    if (result?.stage === "send_unverified" && result?.sentAttempted) {
+    if (annotated?.stage === "send_unverified" && annotated?.sentAttempted) {
       const canRescueAuto = action.type === "auto"
-        && (result.enteredVia === "existing_thread" || result.enteredVia === "duplicate" || result.sentFirst === true);
+        && (annotated.enteredVia === "existing_thread" || annotated.enteredVia === "duplicate" || annotated.sentFirst === true);
       if (action.type === "fill_send" || canRescueAuto) {
         if (await waitForSendReceipt(action.sendReceiptWaitMs ?? 2_000)) {
           return {
-            ...result,
+            ...annotated,
             ok: true,
             stage: action.type === "fill_send" ? "sent" : "followed_up",
             verified: true,
@@ -1405,7 +1598,7 @@ export async function runAppealDomAction(action, {
         }
       }
     }
-    return result;
+    return annotated;
   };
 
   const inspect = await evaluate(
@@ -1486,7 +1679,7 @@ export async function runAppealDomAction(action, {
           const frameResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(frameAction)})`, iframeSessionId, 130_000);
           // Once we executed inside the real ChatKit frame, return its exact outcome
           // instead of masking it or risking duplicate sends via sendUserMessage.
-          return await finalizeOutcome(frameResult);
+          return await finalizeOutcome(frameResult, "oopif");
         }
       } catch (error) {
         return {
@@ -1522,7 +1715,7 @@ export async function runAppealDomAction(action, {
               diagnostics: sanitizedDiagnostics(inspect),
             };
           }
-          return await finalizeOutcome(response?.result?.value);
+          return await finalizeOutcome(response?.result?.value, "same_process_frame");
         }
       } catch (error) {
         return {
@@ -1546,7 +1739,13 @@ export async function runAppealDomAction(action, {
   };
   const mainResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(mainAction)})`, mainSessionId, 130_000);
   if (mainResult?.ok || mainResult?.sentFirst || mainResult?.sentAttempted || mainResult?.code === "manual_intervention" || mainResult?.code === "timeout") {
-    return await finalizeOutcome(mainResult);
+    return await finalizeOutcome(mainResult, "main_page");
+  }
+  if (isCrossOrigin && action.type === "sync") {
+    return annotateExec(mainResult, "main_page_cross_origin_unresolved", {
+      iframeOrigin: inspect.iframeOrigin || null,
+      hasIframe: !!inspect.hasIframe,
+    });
   }
 
   // Last-resort imperative send ONLY when neither OOPIF nor same-process subframe could be accessed

@@ -87,13 +87,32 @@ async function runOne(task, item) {
     }
     if (task.mode === "sync") {
       if (item.messageCount <= 0) {
+        const diag = actionResult?.diagnostics || liveSession?.lastActionResult?.diagnostics || null;
+        const stage = actionResult?.stage || liveSession?.lastActionResult?.stage || null;
+        const openedThreads = actionResult?.openedThreads || liveSession?.lastActionResult?.openedThreads || [];
+        const execTarget = actionResult?.execTarget || diag?.execTarget || "unknown";
+        const clickedCount = openedThreads.length;
+        const firstClicked = openedThreads[0];
+        const btnInfo = Array.isArray(diag?.buttons) && diag.buttons.length
+          ? `buttons=${diag.buttons.slice(0, 6).map(b => `${b.aria || b.title || b.testId || b.text || (b.svg ? "svg-icon" : b.tag)}`).join(",")}`
+          : "buttons=none";
         const detail = emptySnapshotCount > 0
-          ? `已打开工单但服务端返回空对话（snapshots=${snapshotCount}, empty=${emptySnapshotCount}）`
-          : skippedBlankCount > 0
-          ? `检测到 ${skippedBlankCount} 条空白工单且未获取到有效消息`
+          ? `已打开 ${clickedCount || 1} 项工单但服务端返回空对话（snapshots=${snapshotCount}, empty=${emptySnapshotCount}, exec=${execTarget}）`
+          : skippedBlankCount > 0 && clickedCount === skippedBlankCount
+          ? `检测到 ${skippedBlankCount} 条空白工单且未获取到有效消息（exec=${execTarget}）`
+          : clickedCount > 0 && snapshotCount === 0
+          ? `已点击第 1/${clickedCount} 项（threadId=${firstClicked?.threadId || "unknown"}，label=${(firstClicked?.label || "").slice(0, 40)}），但未触发历史抓包响应（snapshots=0, exec=${execTarget}）`
+          : stage === "history_button_not_found"
+          ? `未找到时钟/历史按钮（exec=${execTarget}, ${btnInfo}）`
+          : stage === "history_open_failed"
+          ? `已点击历史按钮（method=${diag?.historyBtnMethod || "unknown"}），但未打开 Chat history 列表（exec=${execTarget}, ${btnInfo}）`
+          : stage === "history_list_no_candidates"
+          ? `历史列表已打开（groups=${(diag?.groupHeaders || []).join("/") || "none"}），但未识别到可点击条目（exec=${execTarget}, ${btnInfo}）`
+          : stage === "sync_empty"
+          ? `历史列表为空或未找到开放工单（exec=${execTarget}, histBtn=${diag?.historyBtnFound ? diag.historyBtnMethod : "no"}, histHdr=${diag?.historyHeaderVisible ? "yes" : "no"}, ${btnInfo}）`
           : snapshotCount === 0
-          ? "未捕获到 ChatKit 历史响应（请确认帮助中心已加载聊天记录或检查跨域抓包）"
-          : `同步完成但消息数为 0（snapshots=${snapshotCount}）`;
+          ? `未捕获到 ChatKit 历史响应（stage=${stage || "unknown"}, exec=${execTarget}, histBtn=${diag?.historyBtnFound ? diag.historyBtnMethod : "no"}, histHdr=${diag?.historyHeaderVisible ? "yes" : "no"}, candidates=${actionResult?.candidateCount ?? diag?.openThreadCount ?? "?"}, ${btnInfo}）`
+          : `同步完成但消息数为 0（stage=${stage || "unknown"}, snapshots=${snapshotCount}, exec=${execTarget}）`;
         throw Object.assign(new Error(`同步未获取到任何客服消息：${detail}。`), { public: true });
       }
       item.status = "success"; item.stage = "已完成";
@@ -130,7 +149,30 @@ async function runOne(task, item) {
     item.status = task.cancelled ? "stopped" : "error"; item.stage = task.cancelled ? "已停止" : "需人工介入";
     item.summary = error.public ? error.message : "自动申诉失败，请人工处理。";
     if (!task.cancelled) {
-      console.warn("[ACCOUNT_APPEAL_BATCH]", JSON.stringify({ taskId: task.id, account: item.account, mode: task.mode, stage: item.stage, summary: item.summary }));
+      const liveForLog = session ? globalThis.__nineRouterAccountAppeals?.sessions.get(session.id) : null;
+      const last = liveForLog?.lastActionResult || null;
+      const diag = error?.diagnostics || last?.diagnostics || null;
+      const sanitizedDiag = diag ? {
+        execTarget: diag.execTarget || last?.execTarget || null,
+        view: diag.view || null,
+        hasShadowRoot: diag.hasShadowRoot ?? null,
+        hasCrossOriginIframe: diag.hasCrossOriginIframe ?? null,
+        iframeOrigin: diag.iframeOrigin || null,
+        historyBtnFound: diag.historyBtnFound ?? null,
+        historyBtnMethod: diag.historyBtnMethod || null,
+        historyHeaderVisible: diag.historyHeaderVisible ?? null,
+        groupHeaders: Array.isArray(diag.groupHeaders) ? diag.groupHeaders : [],
+        openThreadCount: diag.openThreadCount ?? null,
+        closedThreadCount: diag.closedThreadCount ?? null,
+        buttons: Array.isArray(diag.buttons) ? diag.buttons.slice(0, 8) : undefined,
+      } : null;
+      console.warn("[ACCOUNT_APPEAL_BATCH]", JSON.stringify({
+        taskId: task.id, account: item.account, mode: task.mode, stage: item.stage,
+        actionStage: error?.stage || last?.stage || null,
+        openedThreads: Array.isArray(last?.openedThreads) ? last.openedThreads.slice(0, 5) : undefined,
+        diagnostics: sanitizedDiag,
+        summary: item.summary,
+      }));
     }
   } finally {
     if (session) {

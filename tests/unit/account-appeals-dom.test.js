@@ -65,7 +65,12 @@ function createFakeElement(tag, {
         if (part === "a") return el.tagName === "A";
         if (part === "li") return el.tagName === "LI";
         if (part === "form") return el.tagName === "FORM";
+        if (part === "svg") return el.tagName === "SVG";
+        if (part === "circle") return el.tagName === "CIRCLE";
+        if (part === "polyline") return el.tagName === "POLYLINE";
+        if (part === "[tabindex='0']") return el._attrs.tabindex === "0";
         if (part === "[role='button']") return el._attrs.role === "button";
+        if (part === "[role='tab']") return el._attrs.role === "tab";
         if (part === "[role='listitem']") return el._attrs.role === "listitem";
         if (part === "[role='list']") return el._attrs.role === "list";
         if (part === "[role='textbox']") return el._attrs.role === "textbox";
@@ -427,7 +432,7 @@ describe("Help Center DOM inspection & automation", () => {
       { type: "auto", draft: "Draft", followup: "Follow" },
       { send, evaluate, mainSessionId: "main-1" }
     );
-    expect(result).toEqual({ ok: true, stage: "followed_up_and_escalated", enteredVia: "existing_thread" });
+    expect(result).toMatchObject({ ok: true, stage: "followed_up_and_escalated", enteredVia: "existing_thread", execTarget: "oopif" });
     expect(send).toHaveBeenCalledWith("Target.attachToTarget", { targetId: "if-1", flatten: true }, null, 10_000);
     expect(send).toHaveBeenCalledWith("Target.detachFromTarget", { sessionId: "sess-if-1" }, null, 5_000);
     expect(evaluate.mock.calls[1][0]).toContain('"inFrame":true');
@@ -544,7 +549,7 @@ describe("Help Center DOM inspection & automation", () => {
       { type: "auto", draft: "Draft", followup: "Follow", frameDiscoverMs: 0 },
       { send, evaluate, mainSessionId: "main-1" }
     );
-    expect(result).toEqual({ ok: true, stage: "sent_and_escalated", enteredVia: "new_thread" });
+    expect(result).toMatchObject({ ok: true, stage: "sent_and_escalated", enteredVia: "new_thread", execTarget: "same_process_frame" });
     expect(send).toHaveBeenCalledWith("Page.createIsolatedWorld", { frameId: "sub-frame-1", worldName: "nineRouterAppeal" }, "main-1", 10_000);
     expect(send).toHaveBeenCalledWith("Runtime.evaluate", expect.objectContaining({ contextId: 42, awaitPromise: true, returnByValue: true }), "main-1", 130_000);
   });
@@ -1210,6 +1215,92 @@ describe("Help Center DOM inspection & automation", () => {
     });
     expect(res).toMatchObject({ ok: true, stage: "followed_up", verified: true });
     expect(sends).toBe(2);
+  });
+
+  it("clicks unlabeled top-right clock SVG icon next to close [x] on Chinese Help Center home and syncs Last 7 days ticket", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ 询问支持问题..." } });
+    const sendBtn = createFakeElement("button", { text: "发送" });
+    const clockSvg = createFakeElement("svg", {
+      children: [createFakeElement("circle"), createFakeElement("polyline")],
+    });
+    const closeBtn = createFakeElement("button", {
+      text: "×",
+      attrs: { "aria-label": "关闭" },
+      rect: { left: 360, top: 12, right: 392, bottom: 44, width: 32, height: 32 },
+    });
+    const clockBtn = createFakeElement("button", {
+      text: "",
+      children: [clockSvg],
+      rect: { left: 320, top: 12, right: 352, bottom: 44, width: 32, height: 32 },
+      onClick: () => {
+        shadowChildren.length = 0;
+        const backBtn = createFakeElement("button", { text: "←" });
+        const histHdr = createFakeElement("div", { text: "Chat history" });
+        const weekHeader = createFakeElement("h4", { text: "Last 7 days" });
+        const realItem = createFakeElement("div", {
+          text: "I use Codex on desktop for daily coding, an... 500VU00001Le6baYAB",
+          attrs: { tabindex: "0" },
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "We received your appeal and escalated it.", attrs: { "data-message-role": "assistant" } }),
+              composer,
+              sendBtn
+            );
+          },
+        });
+        shadowChildren.push(backBtn, histHdr, clockBtn, closeBtn, createFakeElement("div", { children: [weekHeader, realItem] }));
+      },
+    });
+    const headerTitle = createFakeElement("div", { text: "获取 OpenAI 支持帮助" });
+    shadowChildren.push(headerTitle, clockBtn, closeBtn, composer, sendBtn);
+    installPage({ bodyText: "简体中文", bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "sync",
+      preferredThreadIds: ["500VU00001Le6baYAB"],
+      expandTimeoutMs: 0,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      syncThreadWaitMs: 300,
+      minBlankSettleMs: 0,
+    });
+    expect(clockBtn.click).toHaveBeenCalledTimes(1);
+    expect(closeBtn.click).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ ok: true, stage: "synced_dom" });
+    expect(res.openedThreads[0]).toMatchObject({ threadId: "500VU00001Le6baYAB", isBlank: false });
+    expect(sendBtn.click).not.toHaveBeenCalled();
+  });
+
+  it("reports explicit history_button_not_found and history_list_no_candidates diagnostics on sync", async () => {
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ 询问支持问题..." } });
+    const title = createFakeElement("div", { text: "获取 OpenAI 支持帮助" });
+    const closeBtn = createFakeElement("button", { text: "×", attrs: { "aria-label": "关闭" } });
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: [title, closeBtn, composer] })] });
+    const noBtn = await performAppealDomAction({ type: "sync", expandTimeoutMs: 0, historyWaitMs: 100 });
+    expect(noBtn).toMatchObject({ ok: false, code: "not_ready", stage: "history_button_not_found" });
+    expect(noBtn.diagnostics.buttons.length).toBeGreaterThan(0);
+
+    const shadowChildren = [];
+    const clockBtn = createFakeElement("button", {
+      text: "",
+      attrs: { "aria-label": "对话历史" },
+      onClick: () => {
+        shadowChildren.length = 0;
+        shadowChildren.push(
+          createFakeElement("div", { text: "Chat history" }),
+          createFakeElement("h4", { text: "Today" }),
+          createFakeElement("h4", { text: "Last 7 days" }),
+          createFakeElement("span", { text: "Unrecognized non-clickable row" })
+        );
+      },
+    });
+    shadowChildren.push(title, clockBtn, closeBtn, composer);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+    const noCand = await performAppealDomAction({ type: "sync", expandTimeoutMs: 0, historyWaitMs: 150 });
+    expect(noCand).toMatchObject({ ok: false, code: "not_ready", stage: "history_list_no_candidates" });
+    expect(noCand.diagnostics.groupHeaders).toEqual(["Today", "Last 7 days"]);
   });
 
   it("keeps inspectAppealPage and performAppealDomAction self-contained for browser evaluation", () => {

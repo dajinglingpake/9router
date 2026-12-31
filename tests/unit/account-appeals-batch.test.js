@@ -258,4 +258,22 @@ describe("appeal batch anti-false-success and sync", () => {
     expect(done.accounts[0].status).toBe("error");
     expect(done.accounts[0].summary).toContain("未检测到新增消息增量");
   });
+
+  it("surfaces exact clicked threadId and execTarget diagnostic when sync clicked a thread but capture got 0 snapshots", async () => {
+    browser.domAction.mockResolvedValue({
+      ok: true,
+      stage: "synced_dom",
+      execTarget: "same_process_frame",
+      openedThreads: [{ threadId: "500VU00001Le6baYAB", label: "I use Codex on desktop", isBlank: false }],
+      skippedBlankThreads: [],
+      candidateCount: 2,
+      diagnostics: { execTarget: "same_process_frame", historyBtnFound: true, historyBtnMethod: "header_clock_svg", historyHeaderVisible: true },
+    });
+    const started = batchApi.startAppealBatch({ owner: "owner-diag", connectionIds: [connection.id], mode: "sync" });
+    const done = await waitForBatch(started.id, "owner-diag");
+    expect(done.accounts[0].status).toBe("error");
+    expect(done.accounts[0].summary).toContain("500VU00001Le6baYAB");
+    expect(done.accounts[0].summary).toContain("未触发历史抓包响应");
+    expect(done.accounts[0].summary).toContain("same_process_frame");
+  }, 15_000);
 });
