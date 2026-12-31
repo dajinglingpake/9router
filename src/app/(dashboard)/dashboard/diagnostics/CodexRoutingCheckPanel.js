@@ -71,12 +71,48 @@ const COPY = {
     enabled: "启用",
     disabled: "禁用",
     verdicts: {
+      queued: "排队中",
+      running: "检测中",
       matched: "已验证",
       no_safety_buffering: "无安全缓冲",
       model_mismatch: "模型不一致",
       incomplete: "未获模型",
       error: "失败",
     },
+    stoppingBadge: "正在停止…",
+    summaryRunning: "检测中",
+    summaryQueued: "排队中",
+    liveStreamTitle: "实时流式输出",
+    liveStreamWaiting: "等待首条输出",
+    liveOutputAge: (sec) => `${sec} 秒前收到输出`,
+    liveNoOutputYet: "正在建立连接并等待模型输出，离开或刷新页面不会中断检测。",
+    liveUpdatesEvery: "每秒刷新",
+    roundLabel: (cur, total) => `第 ${cur}/${total} 轮`,
+    queuedTitle: "等待可用检测位置",
+    queuedHint: "前序账号完成后将自动开始，离开或刷新页面不会中断检测。",
+    previousPreservedHint: "停止将保留上次结果",
+    metricElapsedLive: "已耗时",
+    metricRound: "当前轮次",
+    metricRoundSub: (done) => `已完成 ${done}`,
+    metricStatus: "状态",
+    metricWaited: "已等待",
+    metricQueuedAt: "排队时间",
+    metricCharsSub: (chars) => `${chars.toLocaleString("zh-CN")} 字符`,
+    metricEstPrefix: "≈ ",
+    phaseLabels: {
+      queued: "排队中",
+      refreshing: "刷新凭据",
+      preparing: "准备挑战",
+      protocol: "协议探测",
+      requesting: "请求中",
+      streaming: "流式输出",
+      scoring: "指纹评分",
+    },
+    stoppingBtn: "正在停止…",
+    checkingBtn: "检测中…",
+    startedNotice: (n) => `已开始检测 ${n} 个账号，进度与实时输出将在下方展示。`,
+    stopRequestedNotice: "已请求停止检测，正在中止在途请求并保留已完成结果…",
+    stoppingNotice: "正在停止检测，正在中止在途请求并保留已完成结果…",
     calibratedTag: (used, total) => `${used}/${total} 校准`,
     partialTag: (used, total) => `${used}/${total} 评分`,
     moreCandidates: (n) => `其余 ${n} 个候选模型`,
@@ -132,8 +168,18 @@ const COPY = {
     emptyAccounts: "尚未添加可测试的供应商账号。",
     emptyResults: "暂无检测结果。可在上方选择账号和模型开始检测。",
     emptyFiltered: "没有符合筛选条件的检测结果。",
-    runningNotice: "正在执行检测，完成后结果将显示在下方…",
-    doneNotice: (n, aborted) => aborted ? `已停止，完成 ${n} 项检测。` : `已完成 ${n} 项检测。`,
+    runningNotice: (batch) => batch
+      ? `正在执行检测：已完成 ${(batch.completed || 0) + (batch.failed || 0)}/${batch.total || 0}（检测中 ${batch.running || 0} · 排队中 ${batch.queued || 0}${batch.failed ? ` · 失败 ${batch.failed}` : ""}）· 刷新页面不会中断检测。`
+      : "正在执行检测，进度与实时输出将在下方卡片更新…",
+    doneNotice: (n, aborted, extra = null) => {
+      if (aborted) {
+        const cancelled = extra?.cancelled || 0;
+        return cancelled > 0
+          ? `已停止，完成 ${n} 项检测，已取消 ${cancelled} 项（已保留已有结果）。`
+          : `已停止，完成 ${n} 项检测。`;
+      }
+      return `已完成 ${n} 项检测。`;
+    },
     deletedNotice: (name) => `已删除 ${name} 的检测结果。`,
     deletedBatchNotice: (n) => `已删除 ${n} 条检测结果。`,
     loading: "正在读取结果…",
@@ -191,12 +237,48 @@ const COPY = {
     enabled: "Enabled",
     disabled: "Disabled",
     verdicts: {
+      queued: "Queued",
+      running: "Checking",
       matched: "Verified",
       no_safety_buffering: "No Safety Buffering",
       model_mismatch: "Mismatch",
       incomplete: "Incomplete",
       error: "Failed",
     },
+    stoppingBadge: "Stopping…",
+    summaryRunning: "Checking",
+    summaryQueued: "Queued",
+    liveStreamTitle: "Live stream",
+    liveStreamWaiting: "Waiting for output",
+    liveOutputAge: (sec) => `${sec}s ago`,
+    liveNoOutputYet: "Connecting and waiting for model output. Refreshing won't interrupt.",
+    liveUpdatesEvery: "Updates every 1s",
+    roundLabel: (cur, total) => `Round ${cur}/${total}`,
+    queuedTitle: "Waiting for a free slot",
+    queuedHint: "Starts automatically as running accounts finish. Refreshing won't interrupt.",
+    previousPreservedHint: "Stopping keeps previous result",
+    metricElapsedLive: "Elapsed",
+    metricRound: "Round",
+    metricRoundSub: (done) => `${done} done`,
+    metricStatus: "Status",
+    metricWaited: "Waiting",
+    metricQueuedAt: "Queued at",
+    metricCharsSub: (chars) => `${chars.toLocaleString("en-US")} chars`,
+    metricEstPrefix: "≈ ",
+    phaseLabels: {
+      queued: "Queued",
+      refreshing: "Refreshing",
+      preparing: "Preparing",
+      protocol: "Protocol",
+      requesting: "Requesting",
+      streaming: "Streaming",
+      scoring: "Scoring",
+    },
+    stoppingBtn: "Stopping…",
+    checkingBtn: "Checking…",
+    startedNotice: (n) => `Started checking ${n} account(s). Live progress and output appear below.`,
+    stopRequestedNotice: "Stop requested. Aborting in-flight requests and preserving completed results…",
+    stoppingNotice: "Stopping check, aborting in-flight requests and preserving completed results…",
     calibratedTag: (used, total) => `${used}/${total} cal.`,
     partialTag: (used, total) => `${used}/${total} raw`,
     moreCandidates: (n) => `${n} more candidates`,
@@ -252,8 +334,18 @@ const COPY = {
     emptyAccounts: "No provider accounts configured for testing.",
     emptyResults: "No routing check results yet. Select an account and model above to start.",
     emptyFiltered: "No routing check results match the current filters.",
-    runningNotice: "Routing check in progress. Completed results will appear below…",
-    doneNotice: (n, aborted) => aborted ? `Stopped. Completed ${n}.` : `Checked ${n} account(s).`,
+    runningNotice: (batch) => batch
+      ? `Checking: ${(batch.completed || 0) + (batch.failed || 0)}/${batch.total || 0} done (${batch.running || 0} running · ${batch.queued || 0} queued${batch.failed ? ` · ${batch.failed} failed` : ""}) · Refreshing won't interrupt.`
+      : "Routing check in progress. Live progress and output appear below…",
+    doneNotice: (n, aborted, extra = null) => {
+      if (aborted) {
+        const cancelled = extra?.cancelled || 0;
+        return cancelled > 0
+          ? `Stopped. Completed ${n}, cancelled ${cancelled} (existing results preserved).`
+          : `Stopped. Completed ${n}.`;
+      }
+      return `Checked ${n} account(s).`;
+    },
     deletedNotice: (name) => `Deleted routing check result for ${name}.`,
     deletedBatchNotice: (n) => `Deleted ${n} routing check result(s).`,
     loading: "Loading…",
@@ -263,12 +355,17 @@ const COPY = {
 };
 
 const VERDICT_STYLES = {
+  queued: "bg-surface-2 text-text-muted border-border",
+  running: "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/25",
+  stopping: "bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/25",
   matched: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20",
   no_safety_buffering: "bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/25",
   model_mismatch: "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25",
   incomplete: "bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/25",
   error: "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25",
 };
+
+const isActiveResult = (result) => result?.status === "queued" || result?.status === "running";
 
 function useLocaleCopy() {
   const [locale, setLocale] = useState("zh-CN");
@@ -374,34 +471,105 @@ function CandidateBar({ item, index, requestedModel, isTopMismatch, t }) {
   );
 }
 
-function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDelete }) {
+function RoutingLiveOutput({ result, now, t, locale }) {
+  const viewport = useRef(null);
+  const follow = useRef(true);
+  const text = result?.outputTail || "";
+  const totalRounds = result?.totalRounds || 1;
+  const currentRound = Math.max(0, result?.currentRound || 0);
+  const completedRounds = Math.max(0, result?.completedRounds || 0);
+  const stopping = Boolean(result?.stopping);
+  const age = result?.lastOutputAt && now > 0
+    ? Math.max(0, Math.floor((now - Date.parse(result.lastOutputAt)) / 1000))
+    : null;
+  const progressPct = totalRounds > 0
+    ? Math.min(100, Math.round((((completedRounds + (currentRound > completedRounds ? 0.35 : 0)) / totalRounds) * 100)))
+    : 0;
+  const phaseLabel = t.phaseLabels[result?.phase] || t.verdicts.running;
+
+  useEffect(() => {
+    if (follow.current && viewport.current) {
+      viewport.current.scrollTop = viewport.current.scrollHeight;
+    }
+  }, [text]);
+
+  return (
+    <section
+      data-routing-live-output
+      aria-label={t.liveStreamTitle}
+      className="flex h-[15.5rem] min-h-0 flex-col overflow-hidden bg-slate-950 text-slate-200"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-2 text-xs">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className={`h-2 w-2 shrink-0 rounded-full ${stopping ? "bg-amber-400" : "animate-pulse bg-emerald-400 motion-reduce:animate-none"}`} />
+          <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-medium text-sky-300 tabular-nums">
+            {currentRound > 0 ? t.roundLabel(currentRound, totalRounds) : phaseLabel}
+          </span>
+          <span className="truncate font-medium text-slate-100">{stopping ? t.stoppingBadge : t.liveStreamTitle}</span>
+        </span>
+        <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
+          {age !== null ? t.liveOutputAge(age) : t.liveStreamWaiting}
+        </span>
+      </div>
+      <div className="h-1 w-full bg-slate-900" aria-hidden="true">
+        <div
+          className={`h-full transition-all duration-300 ${stopping ? "bg-amber-400/80" : "bg-gradient-to-r from-sky-500 to-emerald-400"}`}
+          style={{ width: `${Math.max(8, progressPct)}%` }}
+        />
+      </div>
+      <pre
+        ref={viewport}
+        tabIndex={0}
+        aria-label={locale === "en" ? "Live routing output" : "路由检测实时输出内容"}
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32;
+        }}
+        className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-3.5 py-2.5 font-mono text-[11.5px] leading-5 text-slate-200 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+      >
+        {text || t.liveNoOutputYet}
+      </pre>
+      <div className="flex items-center justify-between gap-2 border-t border-slate-800 px-3.5 py-1.5 text-[11px] text-slate-400">
+        <span className="truncate">{result?.activity || phaseLabel}</span>
+        <span className="shrink-0 tabular-nums">{t.liveUpdatesEvery}</span>
+      </div>
+    </section>
+  );
+}
+
+function RoutingCard({ account, busy, deleting, stoppingBatch, now, t, locale, onCheckAccount, onStop, onDelete }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const result = account.result;
   const providerId = account.provider || result?.provider || "codex";
   const providerName = account.providerName || result?.providerName || providerId;
   const isCodex = providerId === "codex";
-  const verdict = result?.verdict || "unchecked";
-  const verdictStyle = VERDICT_STYLES[verdict] || VERDICT_STYLES.unchecked;
+  const isRunning = result?.status === "running";
+  const isQueued = result?.status === "queued";
+  const isActive = isRunning || isQueued;
+  const isStopping = Boolean(isActive && (result?.stopping || stoppingBatch));
+  const verdict = isActive ? result.status : (result?.verdict || "unchecked");
+  const verdictStyle = isStopping ? VERDICT_STYLES.stopping : (VERDICT_STYLES[verdict] || VERDICT_STYLES.queued);
+  const statusText = isStopping ? t.stoppingBadge : (t.verdicts[verdict] || verdict);
   const rawHeaderEntries = result?.rawHeaders ? Object.entries(result.rawHeaders) : [];
-  const mismatch = verdict === "model_mismatch";
-  const fp = result?.fingerprint ? ensureFingerprintProbabilities(result.fingerprint) : null;
+  const mismatch = !isActive && verdict === "model_mismatch";
+  const fp = !isActive && result?.fingerprint ? ensureFingerprintProbabilities(result.fingerprint) : null;
   const candidates = Array.isArray(fp?.candidates) ? fp.candidates : [];
   const top5 = candidates.slice(0, 5);
   const rest = candidates.slice(5);
   const requestedModel = result?.expectedModel || result?.requestedModel || "";
   const effortMap = EFFORT_LABELS[locale === "en" ? "en" : "zh-CN"];
   const hasSafetySignal = Boolean(
-    result && (
+    !isActive && result && (
       result.safetyBufferingEnabled != null ||
       result.safetyBufferingFasterModel != null ||
       result.sseSafetyBuffering != null
     )
   );
   const isProtocolOnly = result?.probeMode === "protocol";
-  const fatalOnlyError = Boolean(result?.error && top5.length === 0 && !result.actualModel);
-  const tokPerSec = result && !isProtocolOnly ? resolveCodexOutputTokPerSec(result) : null;
+  const fatalOnlyError = Boolean(!isActive && result?.error && top5.length === 0 && !result.actualModel);
+  const tokPerSec = !isActive && result && !isProtocolOnly ? resolveCodexOutputTokPerSec(result) : null;
   const isLegacyTpsEstimate = Boolean(
-    result && tokPerSec !== null && (
+    result && !isActive && tokPerSec !== null && (
       result.outputTokPerSecEstimated === true ||
       typeof result.outputTokPerSec !== "number" ||
       !Number.isFinite(result.outputTokPerSec)
@@ -415,12 +583,17 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
   const compactStat = fp?.prediction && topProbability !== null
     ? `${(topProbability * 100).toFixed(2)}%`
     : null;
-  const checkedCompact = formatCheckedAtCompact(result?.checkedAt, locale);
+  const checkedCompact = formatCheckedAtCompact(isActive ? (result?.startedAt || result?.queuedAt) : result?.checkedAt, locale);
+  const liveElapsedMs = isRunning && result?.startedAt && now > 0
+    ? Math.max(0, now - Date.parse(result.startedAt))
+    : isQueued && result?.queuedAt && now > 0
+      ? Math.max(0, now - Date.parse(result.queuedAt))
+      : null;
 
   let sampleValue = "—";
   let sampleSub = null;
   let sampleDanger = false;
-  if (result) {
+  if (result && !isActive) {
     if (isProtocolOnly) {
       sampleValue = typeof result.status === "number" ? `HTTP ${result.status}` : t.protocolOnlyShort;
       sampleSub = typeof result.status === "number" ? t.protocolOnlyShort : null;
@@ -443,7 +616,8 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
       data-model={requestedModel}
       data-provider={providerId}
       data-verdict={verdict}
-      className={`${panel} flex min-w-0 flex-col overflow-hidden`}
+      data-status={result.status || (isActive ? verdict : "done")}
+      className={`${panel} flex min-w-0 flex-col overflow-hidden ${isRunning ? "ring-1 ring-blue-500/30" : ""}`}
     >
       {/* 1. Header (aligned with Pelican AccountCard) */}
       <div className="flex items-start justify-between gap-3 p-4">
@@ -465,15 +639,32 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
             </span>
             {isCodex && <AccountPlanBadge connection={account} locale={locale} />}
             <AccountQualityBadge connection={account} />
+            {isActive && result.hasPreviousResult && (
+              <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-text-muted">
+                {t.previousPreservedHint}
+              </span>
+            )}
           </div>
         </div>
-        <span className={`shrink-0 rounded-full border px-2.5 py-1 text-xs font-medium ${verdictStyle}`}>
-          {t.verdicts[verdict] || verdict}
+        <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${verdictStyle}`}>
+          {isRunning && !isStopping && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500 motion-reduce:animate-none" />}
+          {statusText}
         </span>
       </div>
 
-      {/* 2. Center Canvas (model comparison + candidate percentage bars) */}
-      <div className="flex min-h-[14.5rem] flex-1 flex-col border-y border-border bg-surface-2/60 p-4">
+      {/* 2. Center Canvas (live stream / queued / model comparison + candidate percentage bars) */}
+      {isRunning ? (
+        <div className="border-y border-border">
+          <RoutingLiveOutput result={result} now={now} t={t} locale={locale} />
+        </div>
+      ) : isQueued ? (
+        <div className="flex h-[15.5rem] flex-col items-center justify-center gap-2.5 border-y border-border bg-surface-2/60 p-6 text-center">
+          <span className="material-symbols-outlined text-[34px] text-text-muted">schedule</span>
+          <p className="text-sm font-medium text-text-main">{t.queuedTitle}</p>
+          <p className="max-w-sm text-xs leading-5 text-text-muted">{t.queuedHint}</p>
+        </div>
+      ) : (
+        <div className="flex min-h-[14.5rem] flex-1 flex-col border-y border-border bg-surface-2/60 p-4">
         {fatalOnlyError ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center">
             <span className="material-symbols-outlined text-[34px] text-red-500">error_outline</span>
@@ -591,39 +782,78 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
             )}
           </div>
         )}
-      </div>
+        </div>
+      )}
 
       {/* 3. Exposed 5-Column Metrics Bar (aligned with Pelican AccountCard) */}
       <div className="p-4">
-        <dl className="grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-2" data-routing-metrics>
-          <Metric
-            label={t.metricTps}
-            title={isLegacyTpsEstimate ? t.metricTpsLegacyTitle : t.metricTpsTitle}
-            sub={isLegacyTpsEstimate ? t.metricTpsLegacySub : null}
-          >
-            {tokPerSec !== null ? tokPerSec.toFixed(1) : "—"}
-          </Metric>
-          <Metric
-            label={t.metricOutputTokens}
-            title={result?.usage ? t.usageMeta(result.usage) : undefined}
-            sub={result?.usage ? t.metricTokensSub(result.usage) : null}
-          >
-            {formatNumber(result?.usage?.output_tokens, locale)}
-          </Metric>
-          <Metric
-            label={t.metricElapsed}
-            title={result ? `${formatMs(result.ttfbMs)} / ${formatMs(result.elapsedMs)}` : undefined}
-            sub={result && typeof result.ttfbMs === "number" ? t.metricTtfbSub(result.ttfbMs) : null}
-          >
-            {formatElapsed(result?.elapsedMs, locale)}
-          </Metric>
-          <Metric label={t.metricSamples} danger={sampleDanger} sub={sampleSub}>
-            {sampleValue}
-          </Metric>
-          <Metric label={t.metricCheckedAt} title={checkedCompact.full} sub={checkedCompact.date} compact>
-            {checkedCompact.time}
-          </Metric>
-        </dl>
+        {isActive ? (
+          <dl className="grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-2" data-routing-metrics>
+            <Metric label={t.metricTps}>
+              {isRunning && typeof result.liveTokensPerSec === "number"
+                ? `${result.liveOutputTokensEstimated ? t.metricEstPrefix : ""}${result.liveTokensPerSec.toFixed(1)}`
+                : "—"}
+            </Metric>
+            <Metric
+              label={t.metricOutputTokens}
+              sub={isRunning && result.streamChars > 0 ? t.metricCharsSub(result.streamChars) : null}
+            >
+              {isRunning && result.liveOutputTokens > 0
+                ? `${result.liveOutputTokensEstimated ? t.metricEstPrefix : ""}${formatNumber(result.liveOutputTokens, locale)}`
+                : "—"}
+            </Metric>
+            <Metric
+              label={isQueued ? t.metricWaited : t.metricElapsedLive}
+              sub={isRunning && typeof result.ttfbMs === "number" ? t.metricTtfbSub(result.ttfbMs) : null}
+            >
+              {liveElapsedMs !== null ? formatElapsed(liveElapsedMs, locale) : "—"}
+            </Metric>
+            <Metric
+              label={t.metricRound}
+              sub={isRunning ? t.metricRoundSub(result.completedRounds || 0) : t.verdicts.queued}
+            >
+              {`${result.currentRound || 0}/${result.totalRounds || 1}`}
+            </Metric>
+            <Metric
+              label={isQueued ? t.metricQueuedAt : t.metricStatus}
+              title={checkedCompact.full}
+              sub={isQueued ? checkedCompact.date : checkedCompact.time}
+              compact
+            >
+              {isQueued ? checkedCompact.time : (isStopping ? t.stoppingBadge : (t.phaseLabels[result.phase] || t.verdicts.running))}
+            </Metric>
+          </dl>
+        ) : (
+          <dl className="grid grid-cols-3 gap-3 sm:grid-cols-5 sm:gap-2" data-routing-metrics>
+            <Metric
+              label={t.metricTps}
+              title={isLegacyTpsEstimate ? t.metricTpsLegacyTitle : t.metricTpsTitle}
+              sub={isLegacyTpsEstimate ? t.metricTpsLegacySub : null}
+            >
+              {tokPerSec !== null ? tokPerSec.toFixed(1) : "—"}
+            </Metric>
+            <Metric
+              label={t.metricOutputTokens}
+              title={result?.usage ? t.usageMeta(result.usage) : undefined}
+              sub={result?.usage ? t.metricTokensSub(result.usage) : null}
+            >
+              {formatNumber(result?.usage?.output_tokens, locale)}
+            </Metric>
+            <Metric
+              label={t.metricElapsed}
+              title={result ? `${formatMs(result.ttfbMs)} / ${formatMs(result.elapsedMs)}` : undefined}
+              sub={result && typeof result.ttfbMs === "number" ? t.metricTtfbSub(result.ttfbMs) : null}
+            >
+              {formatElapsed(result?.elapsedMs, locale)}
+            </Metric>
+            <Metric label={t.metricSamples} danger={sampleDanger} sub={sampleSub}>
+              {sampleValue}
+            </Metric>
+            <Metric label={t.metricCheckedAt} title={checkedCompact.full} sub={checkedCompact.date} compact>
+              {checkedCompact.time}
+            </Metric>
+          </dl>
+        )}
 
         {/* 4. Footer Actions (aligned with Pelican AccountCard) */}
         <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -631,12 +861,23 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
             size="sm"
             variant="secondary"
             icon="play_arrow"
-            disabled={busy}
+            disabled={busy || isActive}
             onClick={() => onCheckAccount(account, result)}
           >
             {t.recheck}
           </Button>
-          {result && (
+          {isActive && (
+            <Button
+              size="sm"
+              variant="danger"
+              icon="stop"
+              disabled={isStopping}
+              onClick={onStop}
+            >
+              {isStopping ? t.stoppingBtn : t.stopRun}
+            </Button>
+          )}
+          {result && !isActive && (
             <Button
               size="sm"
               variant="ghost"
@@ -649,7 +890,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
               </span>
             </Button>
           )}
-          {result && (
+          {result && !isActive && (
             <Button
               size="sm"
               variant="ghost"
@@ -673,7 +914,7 @@ function RoutingCard({ account, busy, deleting, t, locale, onCheckAccount, onDel
         </div>
 
         {/* 5. Collapsible Technical Details (default collapsed) */}
-        {result && detailsOpen && (
+        {result && !isActive && detailsOpen && (
           <div data-routing-tech-details className="mt-3 space-y-3 rounded-xl border border-border bg-surface-2/60 p-3">
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-3">
               <FieldRow label={isCodex ? t.headerModelCodex : t.headerModel}>{result.headerModel || t.absent}</FieldRow>
@@ -767,12 +1008,23 @@ export default function CodexRoutingCheckPanel() {
   const [verdictFilter, setVerdictFilter] = useState("all");
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelReadError, setModelReadError] = useState("");
-  const [running, setRunning] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [deleteSelection, setDeleteSelection] = useState(null);
+  const [now, setNow] = useState(0);
   const mounted = useRef(true);
+  const sequenceRef = useRef(0);
+  const serverOffsetRef = useRef(0);
+  const prevRunningRef = useRef(false);
+  const lastDoneBatchIdRef = useRef(null);
+  const tRef = useRef(t);
+  useEffect(() => { tRef.current = t; }, [t]);
+
+  const serverRunning = Boolean(data?.running);
+  const serverStopping = Boolean(data?.stopping);
+  const running = submitting || serverRunning;
 
   const applyDefaultSelection = useCallback((payload) => {
     const provs = payload.providers || [];
@@ -790,45 +1042,102 @@ export default function CodexRoutingCheckPanel() {
     });
   }, []);
 
-  const load = useCallback(async (discoverModels = false) => {
+  const load = useCallback(async (discoverModels = false, signal = undefined) => {
+    const currentSeq = discoverModels ? null : ++sequenceRef.current;
     try {
-      const res = await fetch(`/api/codex-routing-check${discoverModels ? "?refreshModels=1" : ""}`, { cache: "no-store" });
+      const fetchSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(discoverModels ? 30000 : 10000)])
+        : AbortSignal.timeout(discoverModels ? 30000 : 10000);
+      const res = await fetch(`/api/codex-routing-check${discoverModels ? "?refreshModels=1" : ""}`, {
+        cache: "no-store",
+        signal: fetchSignal,
+      });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || "Failed to load routing checks.");
-      if (!mounted.current) return;
-      setData((previous) => {
-        // Keep discovered providers when doing quick status/result reloads.
-        const merged = !discoverModels && previous?.providers?.length && payload.providers?.length
-          ? {
-              ...payload,
-              providers: payload.providers.map((prov) => {
-                const prevProv = previous.providers.find((p) => p.id === prov.id);
-                if (prevProv && prevProv.models?.length > (prov.models?.length || 0)) {
-                  return { ...prov, models: prevProv.models, defaultModel: prevProv.defaultModel || prov.defaultModel };
-                }
-                return prov;
-              }),
-            }
-          : payload;
-        return merged;
-      });
+      if (!mounted.current || signal?.aborted) return;
+      if (currentSeq !== null && currentSeq !== sequenceRef.current) return;
+
+      if (discoverModels) {
+        // Keep live running progress from faster polling; only refresh provider catalog.
+        setData((previous) => (previous ? { ...previous, providers: payload.providers || previous.providers } : payload));
+      } else {
+        setData((previous) => {
+          const merged = previous?.providers?.length && payload.providers?.length
+            ? {
+                ...payload,
+                providers: payload.providers.map((prov) => {
+                  const prevProv = previous.providers.find((p) => p.id === prov.id);
+                  if (prevProv && prevProv.models?.length > (prov.models?.length || 0)) {
+                    return { ...prov, models: prevProv.models, defaultModel: prevProv.defaultModel || prov.defaultModel };
+                  }
+                  return prov;
+                }),
+              }
+            : payload;
+          return merged;
+        });
+        const serverNow = payload.serverNow ?? Date.now();
+        serverOffsetRef.current = serverNow - Date.now();
+        setNow(serverNow);
+        if (prevRunningRef.current && !payload.running && payload.lastBatch && payload.lastBatch.id !== lastDoneBatchIdRef.current) {
+          lastDoneBatchIdRef.current = payload.lastBatch.id;
+          const finishedCount = (payload.lastBatch.completed || 0) + (payload.lastBatch.failed || 0);
+          setNotice(tRef.current.doneNotice(finishedCount, payload.lastBatch.aborted === true, payload.lastBatch));
+        }
+        prevRunningRef.current = Boolean(payload.running);
+      }
       applyDefaultSelection(payload);
     } catch (cause) {
-      if (mounted.current) {
+      if (mounted.current && !signal?.aborted) {
+        if (currentSeq !== null && currentSeq !== sequenceRef.current) return;
         if (discoverModels) setModelReadError(cause.message);
         else setError(cause.message);
       }
     } finally {
-      if (discoverModels && mounted.current) setModelsLoading(false);
+      if (discoverModels && mounted.current && !signal?.aborted) setModelsLoading(false);
     }
   }, [applyDefaultSelection]);
 
   useEffect(() => {
     mounted.current = true;
-    load(false);
-    load(true);
-    return () => { mounted.current = false; };
+    const controller = new AbortController();
+    load(false, controller.signal);
+    load(true, controller.signal);
+    return () => {
+      mounted.current = false;
+      controller.abort();
+    };
   }, [load]);
+
+  useEffect(() => {
+    if (!serverRunning) return undefined;
+    const controller = new AbortController();
+    let timer;
+    const poll = async () => {
+      if (!document.hidden && !controller.signal.aborted) {
+        await load(false, controller.signal);
+      }
+      if (!controller.signal.aborted) {
+        timer = setTimeout(poll, 1000);
+      }
+    };
+    const onVisibility = () => {
+      if (!document.hidden && !controller.signal.aborted) {
+        void load(false, controller.signal);
+      }
+    };
+    const tick = setInterval(() => {
+      setNow(Date.now() + serverOffsetRef.current);
+    }, 1000);
+    document.addEventListener("visibilitychange", onVisibility);
+    timer = setTimeout(poll, 1000);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", onVisibility);
+      controller.abort();
+    };
+  }, [serverRunning, load]);
 
   const providers = useMemo(() => {
     if (data?.providers?.length) return data.providers;
@@ -893,16 +1202,34 @@ export default function CodexRoutingCheckPanel() {
     });
   };
 
-  const cards = useMemo(() => (
-    accounts
-      .flatMap((acc) => {
-        const list = Array.isArray(acc.results) && acc.results.length
-          ? acc.results
-          : acc.result ? [acc.result] : [];
-        return list.map((res) => ({ ...acc, result: res }));
-      })
-      .sort((a, b) => Date.parse(b.result?.checkedAt || 0) - Date.parse(a.result?.checkedAt || 0))
-  ), [accounts]);
+  const cards = useMemo(() => {
+    const all = accounts.flatMap((acc) => {
+      const list = Array.isArray(acc.results) && acc.results.length
+        ? acc.results
+        : acc.result ? [acc.result] : [];
+      return list.map((res) => ({ ...acc, result: res }));
+    });
+    const hasActive = all.some((item) => isActiveResult(item.result));
+    if (!hasActive) {
+      return all.sort((a, b) => Date.parse(b.result?.checkedAt || 0) - Date.parse(a.result?.checkedAt || 0));
+    }
+    // Keep active batch cards (running -> just completed -> queued) grouped at the top
+    // so live progress, newly completed rankings, and queued items remain visible together.
+    const rank = (res) => {
+      if (res?.status === "running") return 0;
+      if (res?.inCurrentBatch && !isActiveResult(res)) return 1;
+      if (res?.status === "queued") return 2;
+      return 3;
+    };
+    return all.sort((a, b) => {
+      const ra = rank(a.result);
+      const rb = rank(b.result);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) return Date.parse(a.result?.startedAt || 0) - Date.parse(b.result?.startedAt || 0);
+      if (ra === 2) return (a.result?.queueIndex ?? 0) - (b.result?.queueIndex ?? 0);
+      return Date.parse(b.result?.checkedAt || 0) - Date.parse(a.result?.checkedAt || 0);
+    });
+  }, [accounts]);
 
   const resultProviders = useMemo(() => {
     const map = new Map();
@@ -929,8 +1256,16 @@ export default function CodexRoutingCheckPanel() {
   }, [providerCards, modelFilter]);
 
   const counts = useMemo(() => {
-    const c = { total: cards.length, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0 };
+    const c = { total: cards.length, running: 0, queued: 0, matched: 0, no_safety_buffering: 0, model_mismatch: 0, incomplete: 0, error: 0 };
     for (const acc of cards) {
+      if (acc.result?.status === "running") {
+        c.running++;
+        continue;
+      }
+      if (acc.result?.status === "queued") {
+        c.queued++;
+        continue;
+      }
       const v = acc.result?.verdict;
       if (v && v in c) c[v]++;
     }
@@ -940,7 +1275,8 @@ export default function CodexRoutingCheckPanel() {
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     return providerCards.filter((acc) => {
-      const v = acc.result?.verdict;
+      const activeCard = isActiveResult(acc.result);
+      const v = activeCard ? acc.result?.status : acc.result?.verdict;
       if (verdictFilter === "disabled") {
         if (acc.enabled) return false;
       } else if (verdictFilter !== "all" && v !== verdictFilter) {
@@ -967,10 +1303,10 @@ export default function CodexRoutingCheckPanel() {
     });
   }, [providerCards, search, verdictFilter, modelFilter]);
 
-  const deletableVisible = visible;
+  const deletableVisible = visible.filter((card) => !isActiveResult(card.result));
 
   async function runCheck({ providerId, modelId, effortValue, ids, all }) {
-    setRunning(true);
+    setSubmitting(true);
     setError("");
     setNotice("");
     try {
@@ -989,12 +1325,18 @@ export default function CodexRoutingCheckPanel() {
       });
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || "Routing check failed.");
-      setNotice(t.doneNotice(payload.count || 0, payload.aborted === true));
-      await load(false);
+      if (payload.accepted) {
+        setNotice(t.startedNotice(payload.count || 0));
+        prevRunningRef.current = true;
+        await load(false);
+      } else {
+        setNotice(t.doneNotice(payload.count || 0, payload.aborted === true));
+        await load(false);
+      }
     } catch (cause) {
       setError(cause.message);
     } finally {
-      setRunning(false);
+      setSubmitting(false);
     }
   }
 
@@ -1026,11 +1368,13 @@ export default function CodexRoutingCheckPanel() {
 
   async function stopCheck() {
     try {
+      setNotice(t.stopRequestedNotice);
       await fetch("/api/codex-routing-check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "stop" }),
       });
+      await load(false);
     } catch { /* best effort stop */ }
   }
 
@@ -1223,18 +1567,18 @@ export default function CodexRoutingCheckPanel() {
               />
             </label>
             {running && (
-              <Button size="lg" variant="danger" icon="stop" onClick={stopCheck}>
-                {t.stopRun}
+              <Button size="lg" variant="danger" icon="stop" disabled={serverStopping} onClick={stopCheck}>
+                {serverStopping ? t.stoppingBtn : t.stopRun}
               </Button>
             )}
             <Button
               size="lg"
               icon="play_arrow"
-              loading={running}
+              loading={submitting}
               disabled={running || !activeProvider || !model.trim() || matchingAccounts.length === 0 || !validParallel}
               onClick={runToolbarCheck}
             >
-              {targetId ? t.runOne : t.runAll}
+              {serverRunning ? t.checkingBtn : (targetId ? t.runOne : t.runAll)}
             </Button>
           </div>
         </div>
@@ -1253,6 +1597,8 @@ export default function CodexRoutingCheckPanel() {
           <span className="text-red-600 dark:text-red-400">{t.summaryMismatch} {counts.model_mismatch}</span>
           <span className="text-amber-700 dark:text-amber-300">{t.summaryIncomplete} {counts.incomplete}</span>
           <span className="text-red-600 dark:text-red-400">{t.summaryError} {counts.error}</span>
+          {counts.running > 0 && <span className="text-blue-600 dark:text-blue-400">{t.summaryRunning} {counts.running}</span>}
+          {counts.queued > 0 && <span className="text-text-muted">{t.summaryQueued} {counts.queued}</span>}
         </p>
 
         <div className="flex w-full flex-wrap items-end gap-3">
@@ -1321,7 +1667,11 @@ export default function CodexRoutingCheckPanel() {
             {t.deleteFiltered(deletableVisible.length)}
           </Button>
         </div>
-        {running && <p role="status" className="w-full text-xs text-blue-600 dark:text-blue-400">{t.runningNotice}</p>}
+        {running && (
+          <p role="status" className={`w-full text-xs ${serverStopping ? "text-amber-700 dark:text-amber-300" : "text-blue-600 dark:text-blue-400"}`}>
+            {serverStopping ? t.stoppingNotice : t.runningNotice(data?.activeBatch)}
+          </p>
+        )}
         {notice && <p role="status" className="w-full text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
       </div>
 
@@ -1343,9 +1693,12 @@ export default function CodexRoutingCheckPanel() {
                 account={card}
                 busy={running}
                 deleting={deletingId === (card.result?.id || card.id)}
+                stoppingBatch={serverStopping}
+                now={now}
                 t={t}
                 locale={locale}
                 onCheckAccount={runAccountCheck}
+                onStop={stopCheck}
                 onDelete={deleteOne}
               />
             );

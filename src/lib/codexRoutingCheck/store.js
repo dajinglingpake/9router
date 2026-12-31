@@ -55,14 +55,126 @@ const FINGERPRINT_CHALLENGE_TIMEOUT_MS = 65000;
 const FINGERPRINT_CHALLENGE_COUNT = 3;
 const MAX_SSE_EVENTS = 4;
 const MAX_SSE_BUFFER_BYTES = 256 * 1024;
+const MAX_LIVE_OUTPUT_CHARS = 4000;
+const PROGRESS_THROTTLE_MS = 100;
 const ALLOWED_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 const state = globalThis.__ninerouterCodexRoutingChecks ||= {
   results: new Map(),
+  activeJobs: new Map(),
+  batchResultIds: new Set(),
   loaded: false,
   running: false,
+  stopping: false,
   controller: null,
+  batchId: null,
+  parallel: null,
+  batchStats: null,
+  lastBatch: null,
+  batchPromise: null,
 };
+
+function ensureStateShape() {
+  if (!(state.results instanceof Map)) state.results = new Map();
+  if (!(state.activeJobs instanceof Map)) state.activeJobs = new Map();
+  if (!(state.batchResultIds instanceof Set)) state.batchResultIds = new Set();
+  if (typeof state.running !== "boolean") state.running = false;
+  if (typeof state.stopping !== "boolean") state.stopping = false;
+  if (!("controller" in state)) state.controller = null;
+  if (!("batchId" in state)) state.batchId = null;
+  if (!("parallel" in state)) state.parallel = null;
+  if (!("batchStats" in state)) state.batchStats = null;
+  if (!("lastBatch" in state)) state.lastBatch = null;
+  if (!("batchPromise" in state)) state.batchPromise = null;
+}
+
+function serializeActiveJob(job) {
+  const outputTail = typeof job.outputTail === "string"
+    ? job.outputTail.slice(-MAX_LIVE_OUTPUT_CHARS)
+    : "";
+  return {
+    id: job.id,
+    runId: job.runId,
+    batchId: job.batchId,
+    queueIndex: job.queueIndex,
+    connectionId: job.connectionId,
+    accountName: job.accountName,
+    provider: job.provider,
+    providerName: job.providerName,
+    requestedModel: job.requestedModel,
+    expectedModel: job.expectedModel,
+    effort: job.effort,
+    probeMode: job.probeMode,
+    status: job.status,
+    phase: job.phase,
+    stopping: Boolean(state.stopping && job.batchId === state.batchId),
+    currentRound: job.currentRound || 0,
+    totalRounds: job.totalRounds || 1,
+    completedRounds: job.completedRounds || 0,
+    queuedAt: job.queuedAt,
+    startedAt: job.startedAt,
+    checkedAt: job.startedAt || job.queuedAt,
+    lastOutputAt: job.lastOutputAt,
+    activity: job.activity || "",
+    outputTail,
+    streamChars: job.streamChars || 0,
+    liveOutputTokens: job.liveOutputTokens || 0,
+    liveOutputTokensEstimated: Boolean(job.liveOutputTokensEstimated),
+    liveTokensPerSec: typeof job.liveTokensPerSec === "number" && Number.isFinite(job.liveTokensPerSec)
+      ? job.liveTokensPerSec
+      : null,
+    ttfbMs: typeof job.ttfbMs === "number" && Number.isFinite(job.ttfbMs) ? job.ttfbMs : null,
+    hasPreviousResult: state.results.has(job.id),
+    inCurrentBatch: true,
+    error: job.error || null,
+  };
+}
+
+function buildActiveBatchSummary() {
+  if (!state.running || !state.batchStats) return null;
+  let runningCount = 0;
+  let queuedCount = 0;
+  for (const job of state.activeJobs.values()) {
+    if (job.batchId !== state.batchId) continue;
+    if (job.status === "running") runningCount += 1;
+    else if (job.status === "queued") queuedCount += 1;
+  }
+  return {
+    id: state.batchStats.id,
+    startedAt: state.batchStats.startedAt,
+    total: state.batchStats.total,
+    completed: state.batchStats.completed,
+    failed: state.batchStats.failed,
+    cancelled: state.batchStats.cancelled,
+    running: runningCount,
+    queued: queuedCount,
+    parallel: state.parallel,
+    stopping: state.stopping,
+  };
+}
+
+function estimateStreamTokens(charCount) {
+  if (!charCount || charCount <= 0) return 0;
+  return Math.max(1, Math.round(charCount / 2.2));
+}
+
+function computeLiveTokPerSec(outputTokens, generationMs) {
+  if (!outputTokens || outputTokens <= 0 || !generationMs || generationMs <= 0) return null;
+  return Number((outputTokens / (Math.max(200, generationMs) / 1000)).toFixed(1));
+}
+
+function sanitizeRoundDivider(round, totalRounds) {
+  return `${round > 1 ? "\n\n" : ""}--- 第 ${round}/${totalRounds} 轮 ---\n`;
+}
+
+function safeEmitProgress(onProgress, patch) {
+  if (typeof onProgress !== "function" || !patch) return;
+  try {
+    onProgress(patch);
+  } catch {
+    // Progress hooks must never interrupt live routing probes.
+  }
+}
 
 export function buildRoutingCheckResultId({ provider = "codex", connectionId, model, effort = "" } = {}) {
   const normProvider = typeof provider === "string" && provider.trim() ? provider.trim() : "codex";
@@ -94,6 +206,7 @@ function normalizeStoredResult(key, value) {
 }
 
 function initialize() {
+  ensureStateShape();
   if (state.loaded) return;
   try {
     if (fs.existsSync(STORE_FILE)) {
@@ -252,7 +365,7 @@ async function readFirstSseEvents(response, deadlineMs) {
   };
 }
 
-async function readFullChallengeSse(response, deadlineMs) {
+async function readFullChallengeSse(response, deadlineMs, { signal = null, onChunk = null } = {}) {
   const sseModels = new Set();
   let sseSafetyBuffering = undefined;
   let serviceTier = null;
@@ -260,14 +373,25 @@ async function readFullChallengeSse(response, deadlineMs) {
   let text = "";
   let usage = null;
   let streamError = null;
+  let lastEmitAt = 0;
 
   if (!response?.body) return { sseModels: [], sseSafetyBuffering, serviceTier, sseReasoning, text, usage, error: null };
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
 
+  const emitChunk = (force = false) => {
+    if (typeof onChunk !== "function") return;
+    const now = Date.now();
+    if (!force && now - lastEmitAt < PROGRESS_THROTTLE_MS) return;
+    lastEmitAt = now;
+    try {
+      onChunk({ text, sseModels: [...sseModels], usage });
+    } catch { /* ignore observer errors */ }
+  };
+
   try {
-    while (Date.now() < deadlineMs) {
+    while (Date.now() < deadlineMs && !signal?.aborted) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -276,6 +400,7 @@ async function readFullChallengeSse(response, deadlineMs) {
         break;
       }
       let boundary;
+      let sawDelta = false;
       while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
         const frame = buffer.slice(0, boundary.index);
         buffer = buffer.slice(boundary.index + boundary[0].length);
@@ -303,6 +428,7 @@ async function readFullChallengeSse(response, deadlineMs) {
         }
         if (payload.type === "response.output_text.delta" && typeof payload.delta === "string") {
           text += payload.delta;
+          sawDelta = true;
         }
         if (payload.type === "error" || payload.type === "response.failed") {
           const errObj = payload.error || payload.response?.error;
@@ -314,9 +440,11 @@ async function readFullChallengeSse(response, deadlineMs) {
           break;
         }
       }
-      if (usage || streamError) break;
+      if (sawDelta) emitChunk(false);
+      if (usage || streamError || signal?.aborted) break;
     }
   } finally {
+    emitChunk(true);
     try { await reader.cancel(); } catch { /* best effort close */ }
     try { reader.releaseLock(); } catch { /* already released */ }
   }
@@ -389,7 +517,7 @@ function mergeRawUsage(target, raw) {
   };
 }
 
-async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) {
+async function readUnifiedResponse(response, deadlineMs, { full = false, signal = null, onChunk = null } = {}) {
   const sseModels = new Set();
   let sseSafetyBuffering = undefined;
   let serviceTier = null;
@@ -398,6 +526,17 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
   let usage = null;
   let streamError = null;
   let eventsRead = 0;
+  let lastEmitAt = 0;
+
+  const emitChunk = (force = false) => {
+    if (typeof onChunk !== "function") return;
+    const now = Date.now();
+    if (!force && now - lastEmitAt < PROGRESS_THROTTLE_MS) return;
+    lastEmitAt = now;
+    try {
+      onChunk({ text, sseModels: [...sseModels], usage });
+    } catch { /* ignore observer errors */ }
+  };
 
   const contentType = (response?.headers?.get?.("content-type") || "").toLowerCase();
   if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
@@ -417,6 +556,7 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
       text = extracted.text || "";
       usage = mergeRawUsage(usage, extracted.usage);
       eventsRead = 1;
+      emitChunk(true);
     } catch (error) {
       streamError = `解析响应 JSON 失败：${error.message}`.slice(0, 300);
     }
@@ -432,7 +572,7 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
   let buffer = "";
 
   try {
-    while (Date.now() < deadlineMs && (full || eventsRead < MAX_SSE_EVENTS)) {
+    while (Date.now() < deadlineMs && !signal?.aborted && (full || eventsRead < MAX_SSE_EVENTS)) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -442,6 +582,7 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
       }
       let boundary;
       let shouldStop = false;
+      let sawDelta = false;
       while ((boundary = /\r?\n\r?\n/.exec(buffer)) !== null) {
         const frame = buffer.slice(0, boundary.index);
         buffer = buffer.slice(boundary.index + boundary[0].length);
@@ -473,7 +614,10 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
           if (snapshot.reasoning && !sseReasoning) sseReasoning = snapshot.reasoning;
         }
         const extracted = extractUnifiedTextAndUsage(payload);
-        if (extracted.text) text += extracted.text;
+        if (extracted.text) {
+          text += extracted.text;
+          sawDelta = true;
+        }
         if (extracted.usage) usage = mergeRawUsage(usage, extracted.usage);
 
         if (payload.type === "error" || payload.type === "response.failed" || payload.error) {
@@ -491,9 +635,11 @@ async function readUnifiedResponse(response, deadlineMs, { full = false } = {}) 
           break;
         }
       }
-      if (shouldStop) break;
+      if (sawDelta) emitChunk(false);
+      if (shouldStop || signal?.aborted) break;
     }
   } finally {
+    emitChunk(true);
     try { await reader.cancel(); } catch { /* best effort close */ }
     try { reader.releaseLock(); } catch { /* already released */ }
   }
@@ -601,6 +747,7 @@ export async function probeCodexAccountRouting({
   challengeGenerator = generateFingerprintChallenges,
   fingerprintScorer = scoreFingerprintOutputs,
   signal = null,
+  onProgress = null,
 }) {
   const checkedAt = new Date().toISOString();
   const startedAt = Date.now();
@@ -658,6 +805,7 @@ export async function probeCodexAccountRouting({
   const isVertexSa = (provider === "vertex" || provider === "vertex-partner") && Boolean(parseVertexSaJson(connection.apiKey));
   try {
     if ((!accessToken || shouldRefreshCredentials(provider, connection)) && (connection.refreshToken || isVertexSa)) {
+      safeEmitProgress(onProgress, { phase: "refreshing", activity: "正在刷新账号凭据…" });
       const refreshed = await refreshImpl(provider, connection, null, proxyOptions);
       if (refreshed?.accessToken || refreshed?.apiKey || refreshed?.copilotToken || refreshed?.providerSpecificData) {
         if (refreshed.accessToken) accessToken = refreshed.accessToken;
@@ -749,6 +897,13 @@ export async function probeCodexAccountRouting({
       ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : AbortSignal.timeout(timeoutMs);
     const reqProxyOptions = { ...proxyOptions, signal: probeSignal };
+    safeEmitProgress(onProgress, {
+      phase: "protocol",
+      currentRound: 1,
+      totalRounds: 1,
+      completedRounds: 0,
+      activity: "第 1/1 轮 · 发送协议探测请求…",
+    });
 
     try {
       let response;
@@ -791,6 +946,14 @@ export async function probeCodexAccountRouting({
       }
       const ttfbMs = Date.now() - startedAt;
       const headerInfo = extractCodexRoutingHeaders(response.headers);
+      safeEmitProgress(onProgress, {
+        phase: "streaming",
+        currentRound: 1,
+        totalRounds: 1,
+        completedRounds: 0,
+        ttfbMs,
+        activity: "第 1/1 轮 · 正在读取响应头与首包…",
+      });
 
       if (!response.ok) {
         const errorText = await response.text().catch(() => "");
@@ -837,7 +1000,30 @@ export async function probeCodexAccountRouting({
 
       const sse = isCodex
         ? await readFirstSseEvents(response, startedAt + timeoutMs)
-        : await readUnifiedResponse(response, startedAt + timeoutMs, { full: false });
+        : await readUnifiedResponse(response, startedAt + timeoutMs, {
+            full: false,
+            signal: probeSignal,
+            onChunk: (chunk) => {
+              const norm = normalizeProbeUsage(chunk.usage);
+              const textLen = (chunk.text || "").length;
+              const liveTokens = norm?.output_tokens || estimateStreamTokens(textLen);
+              const genMs = Math.max(200, Date.now() - (startedAt + ttfbMs));
+              safeEmitProgress(onProgress, {
+                phase: "streaming",
+                currentRound: 1,
+                totalRounds: 1,
+                completedRounds: 0,
+                ttfbMs,
+                lastOutputAt: textLen ? new Date().toISOString() : undefined,
+                outputTail: textLen ? `${sanitizeRoundDivider(1, 1)}${chunk.text}`.slice(-MAX_LIVE_OUTPUT_CHARS) : undefined,
+                streamChars: textLen,
+                liveOutputTokens: liveTokens,
+                liveOutputTokensEstimated: !norm?.output_tokens && textLen > 0,
+                liveTokensPerSec: computeLiveTokPerSec(liveTokens, genMs),
+                activity: "第 1/1 轮 · 正在接收流式响应…",
+              });
+            },
+          });
       const sseError = sse.error || null;
       const mismatchedSseModel = sse.sseModels.find((m) => m !== upstreamModel) || null;
       const { actualModel, mismatchSource } = resolveActualCodexModel({
@@ -916,7 +1102,14 @@ export async function probeCodexAccountRouting({
     }
   }
 
-  // Fingerprint + protocol combined mode (3 parallel numeric challenges via lmfpd-sdk offline scorer).
+  // Fingerprint + protocol combined mode (3 sequential numeric challenges via lmfpd-sdk offline scorer).
+  safeEmitProgress(onProgress, {
+    phase: "preparing",
+    currentRound: 0,
+    totalRounds: FINGERPRINT_CHALLENGE_COUNT,
+    completedRounds: 0,
+    activity: "正在生成指纹挑战…",
+  });
   let challenges;
   try {
     challenges = await challengeGenerator(FINGERPRINT_CHALLENGE_COUNT);
@@ -946,13 +1139,36 @@ export async function probeCodexAccountRouting({
   // per-account rate limits/queue timeouts on throttled accounts (multi-account
   // runs still execute concurrently via the worker pool).
   const sampleResults = [];
-  for (const challenge of challenges) {
+  const totalRounds = challenges.length;
+  let previewBase = "";
+  let completedStreamChars = 0;
+  let completedOutputTokens = 0;
+  let completedGenMs = 0;
+  let bestTtfbMs = null;
+
+  for (let idx = 0; idx < totalRounds; idx++) {
+    const challenge = challenges[idx];
+    const round = idx + 1;
     if (signal?.aborted) break;
     const cStart = Date.now();
     const challengeSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS)])
       : AbortSignal.timeout(FINGERPRINT_CHALLENGE_TIMEOUT_MS);
     const cProxyOptions = { ...proxyOptions, signal: challengeSignal };
+    const roundPreviewHeader = `${previewBase}${sanitizeRoundDivider(round, totalRounds)}`.slice(-MAX_LIVE_OUTPUT_CHARS);
+    safeEmitProgress(onProgress, {
+      phase: "requesting",
+      currentRound: round,
+      totalRounds,
+      completedRounds: idx,
+      ttfbMs: bestTtfbMs,
+      outputTail: roundPreviewHeader,
+      streamChars: completedStreamChars,
+      liveOutputTokens: completedOutputTokens,
+      liveOutputTokensEstimated: false,
+      liveTokensPerSec: computeLiveTokPerSec(completedOutputTokens, completedGenMs),
+      activity: `第 ${round}/${totalRounds} 轮 · 发送指纹挑战请求…`,
+    });
 
     try {
       let response;
@@ -993,9 +1209,12 @@ export async function probeCodexAccountRouting({
         });
       }
       const ttfbMs = Date.now() - cStart;
+      bestTtfbMs = bestTtfbMs === null ? ttfbMs : Math.min(bestTtfbMs, ttfbMs);
       const headerInfo = extractCodexRoutingHeaders(response.headers);
       if (!response.ok) {
         const errorText = await response.text().catch(() => "");
+        const errSummary = summarizeErrorBody(errorText, response.status);
+        previewBase = `${roundPreviewHeader}[本轮失败: ${errSummary}]`.slice(-MAX_LIVE_OUTPUT_CHARS);
         sampleResults.push({
           expected_count: challenge.expected_count,
           status: response.status,
@@ -1008,24 +1227,105 @@ export async function probeCodexAccountRouting({
           sseReasoning: null,
           text: "",
           usage: null,
-          error: summarizeErrorBody(errorText, response.status),
+          error: errSummary,
+        });
+        safeEmitProgress(onProgress, {
+          phase: "requesting",
+          currentRound: round,
+          totalRounds,
+          completedRounds: round,
+          ttfbMs: bestTtfbMs,
+          outputTail: previewBase,
+          activity: `第 ${round}/${totalRounds} 轮失败，继续下一轮…`,
         });
         continue;
       }
+
+      let streamStartedAt = Date.now();
+      let firstTextAt = null;
+      safeEmitProgress(onProgress, {
+        phase: "streaming",
+        currentRound: round,
+        totalRounds,
+        completedRounds: idx,
+        ttfbMs: bestTtfbMs,
+        outputTail: roundPreviewHeader,
+        activity: `第 ${round}/${totalRounds} 轮 · 已连接，等待流式输出…`,
+      });
+
+      const handleChunk = (chunk) => {
+        const chunkText = chunk?.text || "";
+        if (chunkText && firstTextAt === null) firstTextAt = Date.now();
+        const roundNormUsage = normalizeProbeUsage(chunk?.usage);
+        const reportedRoundTokens = roundNormUsage?.output_tokens || 0;
+        const estimatedRoundTokens = reportedRoundTokens > 0 ? 0 : estimateStreamTokens(chunkText.length);
+        const liveTokens = completedOutputTokens + reportedRoundTokens + estimatedRoundTokens;
+        const totalChars = completedStreamChars + chunkText.length;
+        const roundGenMs = firstTextAt !== null
+          ? Math.max(200, Date.now() - firstTextAt)
+          : Math.max(200, Date.now() - streamStartedAt);
+        const combinedTail = `${roundPreviewHeader}${chunkText}`.slice(-MAX_LIVE_OUTPUT_CHARS);
+        safeEmitProgress(onProgress, {
+          phase: "streaming",
+          currentRound: round,
+          totalRounds,
+          completedRounds: idx,
+          ttfbMs: bestTtfbMs,
+          ...(chunkText ? { lastOutputAt: new Date().toISOString() } : {}),
+          outputTail: combinedTail,
+          streamChars: totalChars,
+          liveOutputTokens: liveTokens,
+          liveOutputTokensEstimated: estimatedRoundTokens > 0,
+          liveTokensPerSec: computeLiveTokPerSec(liveTokens, completedGenMs + (chunkText ? roundGenMs : 0)),
+          activity: `第 ${round}/${totalRounds} 轮 · 正在接收流式输出…`,
+        });
+      };
+
       const sse = isCodex
-        ? await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS)
-        : await readUnifiedResponse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { full: true });
+        ? await readFullChallengeSse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { signal: challengeSignal, onChunk: handleChunk })
+        : await readUnifiedResponse(response, cStart + FINGERPRINT_CHALLENGE_TIMEOUT_MS, { full: true, signal: challengeSignal, onChunk: handleChunk });
+      const elapsedRoundMs = Date.now() - cStart;
+      const roundText = sse.text || "";
+      completedStreamChars += roundText.length;
+      const roundNormUsage = normalizeProbeUsage(sse.usage);
+      const roundOutTokens = roundNormUsage?.output_tokens || 0;
+      completedOutputTokens += roundOutTokens;
+      const roundGenMs = elapsedRoundMs > ttfbMs && (elapsedRoundMs - ttfbMs) >= 100
+        ? elapsedRoundMs - ttfbMs
+        : elapsedRoundMs;
+      if (roundOutTokens > 0) completedGenMs += roundGenMs;
+      previewBase = `${roundPreviewHeader}${roundText}${sse.error ? `\n[本轮异常: ${sse.error}]` : ""}`.slice(-MAX_LIVE_OUTPUT_CHARS);
       sampleResults.push({
         expected_count: challenge.expected_count,
         status: response.status,
         ttfbMs,
-        elapsedMs: Date.now() - cStart,
+        elapsedMs: elapsedRoundMs,
         headerInfo,
         ...sse,
+      });
+      safeEmitProgress(onProgress, {
+        phase: "streaming",
+        currentRound: round,
+        totalRounds,
+        completedRounds: round,
+        ttfbMs: bestTtfbMs,
+        ...(roundText ? { lastOutputAt: new Date().toISOString() } : {}),
+        outputTail: previewBase,
+        streamChars: completedStreamChars,
+        liveOutputTokens: completedOutputTokens,
+        liveOutputTokensEstimated: false,
+        liveTokensPerSec: computeLiveTokPerSec(completedOutputTokens, completedGenMs),
+        activity: sse.error
+          ? `第 ${round}/${totalRounds} 轮异常，继续下一轮…`
+          : round < totalRounds
+            ? `第 ${round}/${totalRounds} 轮完成，准备下一轮…`
+            : `第 ${round}/${totalRounds} 轮完成`,
       });
     } catch (error) {
       const isCancelled = Boolean(signal?.aborted);
       const isTimeout = !isCancelled && (error?.name === "TimeoutError" || error?.name === "AbortError");
+      const errSummary = (isCancelled ? "检测已取消。" : isTimeout ? "指纹采样超时。" : error?.message || "网络请求失败。").slice(0, 300);
+      previewBase = `${roundPreviewHeader}[本轮失败: ${errSummary}]`.slice(-MAX_LIVE_OUTPUT_CHARS);
       sampleResults.push({
         expected_count: challenge.expected_count,
         status: null,
@@ -1038,7 +1338,15 @@ export async function probeCodexAccountRouting({
         sseReasoning: null,
         text: "",
         usage: null,
-        error: (isCancelled ? "检测已取消。" : isTimeout ? "指纹采样超时。" : error?.message || "网络请求失败。").slice(0, 300),
+        error: errSummary,
+      });
+      safeEmitProgress(onProgress, {
+        phase: "requesting",
+        currentRound: round,
+        totalRounds,
+        completedRounds: round,
+        outputTail: previewBase,
+        activity: isCancelled ? "正在停止检测…" : `第 ${round}/${totalRounds} 轮失败：${errSummary}`,
       });
       if (isCancelled) break;
     }
@@ -1070,7 +1378,15 @@ export async function probeCodexAccountRouting({
 
   let fingerprintResult = null;
   let scoringError = null;
-  if (validOutputs.length > 0) {
+  if (validOutputs.length > 0 && !signal?.aborted) {
+    safeEmitProgress(onProgress, {
+      phase: "scoring",
+      currentRound: totalRounds,
+      totalRounds,
+      completedRounds: totalRounds,
+      activity: "正在进行离线指纹评分…",
+      outputTail: previewBase,
+    });
     try {
       fingerprintResult = await fingerprintScorer(validOutputs, { expectedOutputs: challenges.length });
     } catch (error) {
@@ -1166,7 +1482,7 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
   const providerMap = new Map(providers.map((item) => [item.id, item]));
   const connections = allConnections.filter((c) => providerMap.has(c.provider));
   // Prune stale results belonging to deleted accounts so the store stays hygienic.
-  if (!state.running) {
+  if (!state.running && state.activeJobs.size === 0) {
     const liveIds = new Set(allConnections.map((c) => c.id));
     let pruned = false;
     for (const [storedKey, record] of state.results.entries()) {
@@ -1190,8 +1506,22 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
     "";
 
   const resultsByConnection = new Map();
+  const overlayIds = new Set();
+  for (const job of state.activeJobs.values()) {
+    const publicJob = serializeActiveJob(job);
+    overlayIds.add(publicJob.id);
+    if (!resultsByConnection.has(publicJob.connectionId)) resultsByConnection.set(publicJob.connectionId, []);
+    resultsByConnection.get(publicJob.connectionId).push(publicJob);
+  }
   for (const [storedKey, stored] of state.results.entries()) {
     const ownerId = stored?.connectionId || storedKey;
+    const resolvedId = stored?.id || buildRoutingCheckResultId({
+      provider: stored?.provider || "codex",
+      connectionId: ownerId,
+      model: stored?.requestedModel || stored?.expectedModel || "",
+      effort: typeof stored?.effort === "string" ? stored.effort : "",
+    });
+    if (overlayIds.has(resolvedId)) continue;
     if (!resultsByConnection.has(ownerId)) resultsByConnection.set(ownerId, []);
     resultsByConnection.get(ownerId).push(stored);
   }
@@ -1199,6 +1529,10 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
   return {
     serverNow: Date.now(),
     running: state.running,
+    stopping: state.stopping,
+    parallel: state.parallel,
+    activeBatch: buildActiveBatchSummary(),
+    lastBatch: state.lastBatch,
     fingerprintBank: getFingerprintBankInfo(),
     providers,
     defaultProvider: codexProvider?.id || "",
@@ -1210,17 +1544,22 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
       const accountPlan = providerId === "codex" ? getAccountPlan(connection) : null;
       const results = (resultsByConnection.get(connection.id) || [])
         .map((stored) => {
+          if (stored.status === "queued" || stored.status === "running") {
+            return stored;
+          }
+          const resolvedId = stored.id || buildRoutingCheckResultId({
+            provider: stored.provider || providerId || "codex",
+            connectionId: connection.id,
+            model: stored.requestedModel || stored.expectedModel || "",
+            effort: typeof stored.effort === "string" ? stored.effort : "",
+          });
           const normalized = {
             ...stored,
-            id: stored.id || buildRoutingCheckResultId({
-              provider: stored.provider || providerId || "codex",
-              connectionId: connection.id,
-              model: stored.requestedModel || stored.expectedModel || "",
-              effort: typeof stored.effort === "string" ? stored.effort : "",
-            }),
+            id: resolvedId,
             connectionId: connection.id,
             provider: stored.provider || providerId || "codex",
             providerName: stored.providerName || providerInfo?.name || stored.provider || providerId || "codex",
+            inCurrentBatch: state.batchResultIds.has(resolvedId),
             ...(stored.fingerprint ? { fingerprint: ensureFingerprintProbabilities(stored.fingerprint) } : {}),
           };
           if (normalized.outputTokPerSec !== undefined) return normalized;
@@ -1250,12 +1589,21 @@ export async function listCodexRoutingChecks({ discoverModels = false } = {}) {
 }
 
 export function stopCodexRoutingChecks() {
+  ensureStateShape();
   if (!state.running || !state.controller) return { stopping: false };
+  state.stopping = true;
+  // Drop queued jobs right away so they never linger as waiting cards while in-flight probes abort.
+  for (const [id, job] of state.activeJobs.entries()) {
+    if (job.batchId === state.batchId && job.status === "queued") {
+      state.activeJobs.delete(id);
+      if (state.batchStats) state.batchStats.cancelled += 1;
+    }
+  }
   state.controller.abort();
   return { stopping: true };
 }
 
-export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAccountRouting, signal = null } = {}) {
+export async function startCodexRoutingChecks(input = {}, { probeFn = probeCodexAccountRouting, signal = null } = {}) {
   initialize();
   if (state.running) {
     throw Object.assign(new Error("路由检测正在执行，请等待本轮完成。"), { status: 409 });
@@ -1274,13 +1622,20 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
 
   const controller = new AbortController();
   const batchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const batchId = randomUUID();
   // Reserve the running lock before the first await so concurrent POST/DELETE cannot race.
   state.running = true;
+  state.stopping = false;
   state.controller = controller;
-  const results = [];
-  let cursor = 0;
+  state.batchId = batchId;
+  state.parallel = parallel;
+  state.batchResultIds = new Set();
+
+  let jobs = [];
+  let batchStats;
   try {
     const allConnections = await getProviderConnections();
+    const nodes = await getProviderNodes().catch(() => []);
     const connections = requestedProvider
       ? allConnections.filter((c) => c.provider === requestedProvider)
       : allConnections;
@@ -1300,40 +1655,232 @@ export async function runCodexRoutingChecks(input = {}, { probeFn = probeCodexAc
     if (!targetIds.length) {
       throw Object.assign(new Error("请选择至少一个匹配的账号。"), { status: 400 });
     }
+
     const connMap = new Map(connections.map((c) => [c.id, c]));
-    const workers = Array.from({ length: Math.min(parallel, targetIds.length) }, async () => {
-      while (cursor < targetIds.length && !batchSignal.aborted) {
-        const id = targetIds[cursor++];
-        const conn = connMap.get(id);
-        const result = await probeFn({ connectionId: id, model, effort, fingerprint, signal: batchSignal });
-        const resultProvider = result?.provider || conn?.provider || "codex";
-        const resultModel = result?.requestedModel || model;
-        const resultEffort = typeof result?.effort === "string" ? result.effort : effort;
-        const resultId = buildRoutingCheckResultId({
-          provider: resultProvider,
-          connectionId: id,
-          model: resultModel,
-          effort: resultEffort,
-        });
-        const storedRecord = {
-          ...result,
-          id: resultId,
-          connectionId: id,
-          provider: resultProvider,
-          effort: resultEffort,
-        };
-        state.results.set(resultId, storedRecord);
-        results.push(storedRecord);
-      }
+    const queuedAt = new Date().toISOString();
+    const totalRounds = fingerprint ? FINGERPRINT_CHALLENGE_COUNT : 1;
+
+    jobs = targetIds.map((id, queueIndex) => {
+      const conn = connMap.get(id);
+      const jobProvider = conn?.provider || requestedProvider || "codex";
+      const isCodex = jobProvider === "codex";
+      const expectedModel = isCodex
+        ? normalizeCodexModelId(getModelUpstreamId("cx", model))
+        : normalizeRoutingModelId(jobProvider, getModelUpstreamId(jobProvider, model));
+      const normEffort = isCodex
+        ? ((effort && ALLOWED_EFFORTS.has(effort) ? effort : "low"))
+        : (effort && ALLOWED_EFFORTS.has(effort) ? effort : "");
+      const resultId = buildRoutingCheckResultId({
+        provider: jobProvider,
+        connectionId: id,
+        model,
+        effort: normEffort,
+      });
+      const job = {
+        id: resultId,
+        runId: randomUUID(),
+        batchId,
+        queueIndex,
+        connectionId: id,
+        accountName: conn?.displayName || conn?.name || conn?.email || id,
+        provider: jobProvider,
+        providerName: resolveProviderName(jobProvider, nodes),
+        requestedModel: model,
+        expectedModel,
+        effort: normEffort,
+        probeMode: fingerprint ? "fingerprint" : "protocol",
+        status: "queued",
+        phase: "queued",
+        currentRound: 0,
+        totalRounds,
+        completedRounds: 0,
+        queuedAt,
+        startedAt: null,
+        lastOutputAt: null,
+        activity: "等待可用检测位置",
+        outputTail: "",
+        streamChars: 0,
+        liveOutputTokens: 0,
+        liveOutputTokensEstimated: false,
+        liveTokensPerSec: null,
+        ttfbMs: null,
+        error: null,
+      };
+      state.activeJobs.set(resultId, job);
+      return job;
     });
-    await Promise.all(workers);
-    persist();
-  } finally {
-    if (state.controller === controller) state.controller = null;
-    state.running = false;
+
+    batchStats = {
+      id: batchId,
+      startedAt: queuedAt,
+      finishedAt: null,
+      total: jobs.length,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+      aborted: false,
+    };
+    state.batchStats = batchStats;
+  } catch (error) {
+    for (const [id, job] of state.activeJobs.entries()) {
+      if (job.batchId === batchId) state.activeJobs.delete(id);
+    }
+    if (state.controller === controller) {
+      state.controller = null;
+      state.running = false;
+      state.stopping = false;
+      state.batchId = null;
+      state.parallel = null;
+      state.batchStats = null;
+      state.batchPromise = null;
+    }
+    throw error;
   }
 
-  return { count: results.length, aborted: batchSignal.aborted, results };
+  const results = [];
+  let cursor = 0;
+  const runBatch = async () => {
+    try {
+      const workers = Array.from({ length: Math.min(parallel, jobs.length) }, async () => {
+        while (cursor < jobs.length) {
+          const job = jobs[cursor++];
+          if (batchSignal.aborted) {
+            if (state.activeJobs.delete(job.id)) {
+              batchStats.cancelled += 1;
+            }
+            continue;
+          }
+          const activeJob = state.activeJobs.get(job.id);
+          if (!activeJob || activeJob.runId !== job.runId) continue;
+
+          activeJob.status = "running";
+          activeJob.phase = fingerprint ? "preparing" : "protocol";
+          activeJob.startedAt = new Date().toISOString();
+          activeJob.activity = fingerprint ? "正在启动指纹检测…" : "正在启动协议探测…";
+
+          const onProgress = (patch) => {
+            const current = state.activeJobs.get(job.id);
+            if (!current || current.runId !== job.runId || current.status !== "running") return;
+            for (const [key, value] of Object.entries(patch || {})) {
+              if (value === undefined) continue;
+              if (key === "outputTail" && typeof value === "string") {
+                current.outputTail = value.slice(-MAX_LIVE_OUTPUT_CHARS);
+              } else {
+                current[key] = value;
+              }
+            }
+          };
+
+          let result;
+          try {
+            result = await probeFn({
+              connectionId: job.connectionId,
+              model: job.requestedModel,
+              effort: job.effort,
+              fingerprint,
+              signal: batchSignal,
+              onProgress,
+            });
+          } catch (error) {
+            const isCancelled = Boolean(batchSignal.aborted);
+            result = {
+              connectionId: job.connectionId,
+              accountName: job.accountName,
+              provider: job.provider,
+              providerName: job.providerName,
+              requestedModel: job.requestedModel,
+              expectedModel: job.expectedModel,
+              effort: job.effort,
+              probeMode: job.probeMode,
+              status: null,
+              ttfbMs: null,
+              elapsedMs: activeJob.startedAt ? Date.now() - Date.parse(activeJob.startedAt) : null,
+              checkedAt: new Date().toISOString(),
+              verdict: "error",
+              reasons: [isCancelled ? "cancelled" : "probe_exception"],
+              error: (isCancelled ? "检测已取消。" : error?.message || "检测执行失败。").slice(0, 300),
+            };
+          }
+
+          const resultProvider = result?.provider || job.provider || "codex";
+          const resultModel = result?.requestedModel || job.requestedModel;
+          const resultEffort = typeof result?.effort === "string" ? result.effort : job.effort;
+          const resultId = buildRoutingCheckResultId({
+            provider: resultProvider,
+            connectionId: job.connectionId,
+            model: resultModel,
+            effort: resultEffort,
+          });
+          const storedRecord = {
+            ...result,
+            id: resultId,
+            connectionId: job.connectionId,
+            provider: resultProvider,
+            effort: resultEffort,
+          };
+
+          state.activeJobs.delete(job.id);
+          results.push(storedRecord);
+
+          const isCancelled = Boolean(batchSignal.aborted) || Boolean(result?.reasons?.includes("cancelled"));
+          if (isCancelled) {
+            // Preserve any previously completed result for this composite key.
+            batchStats.cancelled += 1;
+          } else {
+            state.results.set(resultId, storedRecord);
+            state.batchResultIds.add(resultId);
+            persist();
+            if (storedRecord.verdict === "error") batchStats.failed += 1;
+            else batchStats.completed += 1;
+          }
+        }
+      });
+      await Promise.all(workers);
+      // Account for any remaining queued jobs not pulled before abort.
+      for (const [id, job] of state.activeJobs.entries()) {
+        if (job.batchId === batchId) {
+          state.activeJobs.delete(id);
+          batchStats.cancelled += 1;
+        }
+      }
+      batchStats.aborted = Boolean(batchSignal.aborted);
+      batchStats.finishedAt = new Date().toISOString();
+      state.lastBatch = { ...batchStats };
+      return { count: results.length, aborted: batchStats.aborted, results };
+    } finally {
+      for (const [id, job] of state.activeJobs.entries()) {
+        if (job.batchId === batchId) state.activeJobs.delete(id);
+      }
+      if (state.controller === controller) {
+        state.controller = null;
+        state.running = false;
+        state.stopping = false;
+        state.batchId = null;
+        state.parallel = null;
+        state.batchStats = null;
+      }
+    }
+  };
+
+  const batchPromise = runBatch();
+  batchPromise.catch((error) => {
+    console.error("[CodexRoutingCheck] Background batch failed:", error.message);
+  });
+  state.batchPromise = batchPromise;
+
+  return {
+    accepted: true,
+    batchId,
+    count: jobs.length,
+    parallel,
+    jobIds: jobs.map((job) => job.id),
+  };
+}
+
+export async function runCodexRoutingChecks(input = {}, options = {}) {
+  await startCodexRoutingChecks(input, options);
+  const promise = state.batchPromise;
+  return promise ? await promise : { count: 0, aborted: false, results: [] };
 }
 
 function deleteByKeyOrLegacyConnectionId(target) {

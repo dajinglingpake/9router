@@ -2109,3 +2109,557 @@ describe("multi-provider routing utilities and store", () => {
     }
   });
 });
+
+describe("codexRouting live progress, async start, and stop convergence", () => {
+  it("starts asynchronously with queued/running cards, streams bounded round output without secrets, and lands completed cards immediately", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-live-progress-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const acc1 = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Live-1",
+        email: "live1@example.com",
+        accessToken: "sk-live-secret-1",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+        lastRefreshAt: new Date().toISOString(),
+      });
+      const acc2 = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Live-2",
+        email: "live2@example.com",
+        accessToken: "sk-live-secret-2",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+        lastRefreshAt: new Date().toISOString(),
+      });
+      const acc3 = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Live-3",
+        email: "live3@example.com",
+        accessToken: "sk-live-secret-3",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+        lastRefreshAt: new Date().toISOString(),
+      });
+      const accUntested = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Untested-Idle",
+        email: "idle@example.com",
+        accessToken: "sk-idle-secret",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+        lastRefreshAt: new Date().toISOString(),
+      });
+
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      let releaseAcc1;
+      const acc1Gate = new Promise((resolve) => { releaseAcc1 = resolve; });
+      let releaseAcc2Stream;
+      const acc2Gate = new Promise((resolve) => { releaseAcc2Stream = resolve; });
+      let acc2FirstChunkSeen;
+      const acc2ChunkReady = new Promise((resolve) => { acc2FirstChunkSeen = resolve; });
+
+      const started = await store.startCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.3-astra", effort: "low", fingerprint: true, parallel: 2, ids: [acc1.id, acc2.id, acc3.id] },
+        {
+          probeFn: (opts) => store.probeCodexAccountRouting({
+            ...opts,
+            challengeGenerator: async () => [
+              { prompt: "c1", expected_count: 3 },
+              { prompt: "c2", expected_count: 3 },
+              { prompt: "c3", expected_count: 3 },
+            ],
+            fingerprintScorer: async () => ({
+              decision: "scored",
+              prediction: "gpt-6.3-astra",
+              probability: 0.985,
+              probabilityStatus: "reference_calibrated",
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [{ model: "gpt-6.3-astra", displayName: "gpt-6.3-astra", probability: 0.985 }],
+            }),
+            fetchImpl: async () => {
+              const encoder = new TextEncoder();
+              if (opts.connectionId === acc1.id) {
+                await acc1Gate;
+                const sse = [
+                  `data: ${JSON.stringify({ type: "response.created", response: { model: "gpt-6.3-astra" } })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "7, 14, 21" })}\n\n`,
+                  `data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 40, output_tokens: 80 } } })}\n\n`,
+                ].join("");
+                return new Response(sse, {
+                  status: 200,
+                  headers: {
+                    "Content-Type": "text/event-stream",
+                    "Set-Cookie": "sid=never-leak-cookie",
+                    "X-Codex-Turn-State": FAKE_TURN_STATE,
+                    "X-Codex-Safety-Buffering-Enabled": "true",
+                  },
+                });
+              }
+              const body = new ReadableStream({
+                async start(controller) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "response.created", response: { model: "gpt-6.3-astra" } })}\n\n`));
+                  const hugeText = `11, 22, 33, ${"99, ".repeat(1500)}STREAM_TAIL_END`;
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: hugeText })}\n\n`));
+                  acc2FirstChunkSeen();
+                  await acc2Gate;
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 50, output_tokens: 120 } } })}\n\n`));
+                  controller.close();
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: {
+                  "Content-Type": "text/event-stream",
+                  "Set-Cookie": "sid=never-leak-cookie-2",
+                  "X-Codex-Turn-State": FAKE_TURN_STATE,
+                  "X-Codex-Safety-Buffering-Enabled": "true",
+                },
+              });
+            },
+          }),
+        }
+      );
+
+      expect(started.accepted).toBe(true);
+      expect(started.count).toBe(3);
+      expect(started.parallel).toBe(2);
+      expect(started.jobIds).toHaveLength(3);
+
+      // Immediately visible: 2 running, 1 queued, untested account stays empty
+      await acc2ChunkReady;
+      await new Promise((r) => setTimeout(r, 20));
+      const midList = await store.listCodexRoutingChecks();
+      expect(midList.running).toBe(true);
+      expect(midList.activeBatch).toMatchObject({ total: 3, running: 2, queued: 1, completed: 0 });
+      const midJson = JSON.stringify(midList);
+      expect(midJson).not.toContain("sk-live-secret");
+      expect(midJson).not.toContain("never-leak-cookie");
+      expect(midJson).not.toContain(FAKE_TURN_STATE);
+
+      const live1Mid = midList.accounts.find((a) => a.id === acc1.id).result;
+      const live2Mid = midList.accounts.find((a) => a.id === acc2.id).result;
+      const live3Mid = midList.accounts.find((a) => a.id === acc3.id).result;
+      const untestedMid = midList.accounts.find((a) => a.id === accUntested.id).results;
+      expect(live1Mid.status).toBe("running");
+      expect(live2Mid.status).toBe("running");
+      expect(live2Mid.currentRound).toBe(1);
+      expect(live2Mid.totalRounds).toBe(3);
+      expect(live2Mid.outputTail).toContain("STREAM_TAIL_END");
+      expect(live2Mid.outputTail.length).toBeLessThanOrEqual(4000);
+      expect(live2Mid.liveOutputTokens).toBeGreaterThan(0);
+      expect(live2Mid.liveTokensPerSec).toBeGreaterThan(0);
+      expect(live3Mid.status).toBe("queued");
+      expect(untestedMid).toHaveLength(0);
+
+      // Let acc1 finish while acc2 is still blocked on stream -> acc1 lands immediately on disk!
+      releaseAcc1();
+      await new Promise((resolve) => {
+        const timer = setInterval(async () => {
+          const snap = await store.listCodexRoutingChecks();
+          const r1 = snap.accounts.find((a) => a.id === acc1.id).result;
+          if (r1 && !["queued", "running"].includes(r1.status)) {
+            clearInterval(timer);
+            resolve();
+          }
+        }, 15);
+      });
+
+      const partialDone = await store.listCodexRoutingChecks();
+      expect(partialDone.running).toBe(true);
+      const r1Done = partialDone.accounts.find((a) => a.id === acc1.id).result;
+      const r2StillRunning = partialDone.accounts.find((a) => a.id === acc2.id).result;
+      const r3NowRunning = partialDone.accounts.find((a) => a.id === acc3.id).result;
+      expect(r1Done.verdict).toBe("matched");
+      expect(r1Done.fingerprint.probability).toBeCloseTo(0.985, 3);
+      expect(r1Done.inCurrentBatch).toBe(true);
+      expect(r2StillRunning.status).toBe("running");
+      expect(r3NowRunning.status).toBe("running");
+
+      const persistedMid = JSON.parse(fs.readFileSync(path.join(tmpDir, "codex-routing-checks.json"), "utf8"));
+      expect(Object.keys(persistedMid)).toContain(r1Done.id);
+
+      // Finish remaining accounts cleanly
+      releaseAcc2Stream();
+      await globalThis.__ninerouterCodexRoutingChecks.batchPromise;
+      const finalList = await store.listCodexRoutingChecks();
+      expect(finalList.running).toBe(false);
+      expect(finalList.activeBatch).toBeNull();
+      expect(finalList.lastBatch).toMatchObject({ total: 3, completed: 3, failed: 0, cancelled: 0, aborted: false });
+      expect(finalList.accounts.find((a) => a.id === acc2.id).result.verdict).toBe("matched");
+      expect(finalList.accounts.find((a) => a.id === acc3.id).result.verdict).toBe("matched");
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("converges cleanly on stop without zombie cards and preserves old and newly completed results", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-stop-converge-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const accOld = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Old-History",
+        accessToken: "tok-old",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      });
+      const accNewDone = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "New-Done",
+        accessToken: "tok-done",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      });
+      const accNewCancel = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "New-Cancel",
+        accessToken: "tok-cancel",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      });
+      const accQueued = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Queued-Drop",
+        accessToken: "tok-queue",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      });
+
+      const store = await import("@/lib/codexRoutingCheck/store");
+
+      // Seed accOld with a previous completed result
+      await store.runCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.3-astra", effort: "low", fingerprint: false, ids: [accOld.id] },
+        {
+          probeFn: async ({ connectionId, model, effort }) => ({
+            connectionId,
+            provider: "codex",
+            requestedModel: model,
+            expectedModel: model,
+            actualModel: model,
+            effort,
+            probeMode: "protocol",
+            status: 200,
+            verdict: "matched",
+            requestId: "old-req-preserved",
+            checkedAt: "2026-12-30T00:00:00.000Z",
+          }),
+        }
+      );
+
+      let oldStarted;
+      const oldStartedPromise = new Promise((r) => { oldStarted = r; });
+      let cancelStarted;
+      const cancelStartedPromise = new Promise((r) => { cancelStarted = r; });
+
+      await store.startCodexRoutingChecks(
+        { provider: "codex", model: "gpt-6.3-astra", effort: "low", fingerprint: true, parallel: 3, ids: [accNewDone.id, accOld.id, accNewCancel.id, accQueued.id] },
+        {
+          probeFn: async ({ connectionId, model, effort, signal, onProgress }) => {
+            if (connectionId === accNewDone.id) {
+              return {
+                connectionId,
+                provider: "codex",
+                requestedModel: model,
+                expectedModel: model,
+                actualModel: model,
+                effort,
+                probeMode: "fingerprint",
+                status: 200,
+                verdict: "matched",
+                requestId: "new-req-done",
+                checkedAt: "2026-12-31T01:00:00.000Z",
+              };
+            }
+            onProgress?.({ currentRound: 2, totalRounds: 3, completedRounds: 1, outputTail: "partial..." });
+            if (connectionId === accOld.id) oldStarted();
+            if (connectionId === accNewCancel.id) cancelStarted();
+            return new Promise((resolve) => {
+              const onAbort = () => resolve({
+                connectionId,
+                provider: "codex",
+                requestedModel: model,
+                expectedModel: model,
+                effort,
+                verdict: "error",
+                reasons: ["cancelled"],
+                error: "检测已取消。",
+              });
+              if (signal.aborted) return onAbort();
+              signal.addEventListener("abort", onAbort, { once: true });
+            });
+          },
+        }
+      );
+
+      await Promise.all([oldStartedPromise, cancelStartedPromise]);
+      // Verify accNewDone persisted before stop
+      await new Promise((r) => setTimeout(r, 20));
+      const stopRes = store.stopCodexRoutingChecks();
+      expect(stopRes.stopping).toBe(true);
+
+      // Queued card drops immediately before the in-flight promise even resolves
+      const stoppingSnap = await store.listCodexRoutingChecks();
+      expect(stoppingSnap.accounts.find((a) => a.id === accQueued.id).results).toHaveLength(0);
+
+      await globalThis.__ninerouterCodexRoutingChecks.batchPromise;
+
+      const after = await store.listCodexRoutingChecks();
+      expect(after.running).toBe(false);
+      expect(after.stopping).toBe(false);
+      expect(after.activeBatch).toBeNull();
+      expect(after.lastBatch).toMatchObject({ total: 4, completed: 1, failed: 0, cancelled: 3, aborted: true });
+      // No zombie active cards anywhere
+      for (const acc of after.accounts) {
+        expect(acc.results.every((r) => !["queued", "running"].includes(r.status))).toBe(true);
+      }
+      // accOld preserved its previous completed result
+      expect(after.accounts.find((a) => a.id === accOld.id).result.requestId).toBe("old-req-preserved");
+      expect(after.accounts.find((a) => a.id === accOld.id).result.verdict).toBe("matched");
+      // accNewDone kept its newly completed result
+      expect(after.accounts.find((a) => a.id === accNewDone.id).result.requestId).toBe("new-req-done");
+      // accNewCancel and accQueued have no zombie/error cards
+      expect(after.accounts.find((a) => a.id === accNewCancel.id).results).toHaveLength(0);
+      expect(after.accounts.find((a) => a.id === accQueued.id).results).toHaveLength(0);
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("POST /api/codex-routing-check returns HTTP 202 immediately without blocking on completion", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-route-202-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    delete globalThis.__ninerouterCodexRoutingChecks;
+
+    try {
+      vi.resetModules();
+      const db = await import("@/lib/localDb");
+      const conn = await db.createProviderConnection({
+        provider: "codex",
+        authType: "oauth",
+        name: "Async-API",
+        accessToken: "tok-api",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      });
+      const route = await import("@/app/api/codex-routing-check/route.js");
+      const store = await import("@/lib/codexRoutingCheck/store.js");
+      const res = await route.POST(new Request("http://localhost/api/codex-routing-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "codex", model: "gpt-6.3-astra", effort: "low", ids: [conn.id] }),
+      }));
+      expect(res.status).toBe(202);
+      const body = await res.json();
+      expect(body.accepted).toBe(true);
+      expect(body.count).toBe(1);
+      store.stopCodexRoutingChecks();
+      await globalThis.__ninerouterCodexRoutingChecks.batchPromise;
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      delete globalThis.__ninerouterCodexRoutingChecks;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders live running output, queued card, completed card, and live counters in CodexRoutingCheckPanel (zh-CN and en)", async () => {
+    const req = createRequire(import.meta.url);
+    const swc = req("next/dist/build/swc");
+    await swc.loadBindings();
+    const source = fs.readFileSync(
+      new URL("../../src/app/(dashboard)/dashboard/diagnostics/CodexRoutingCheckPanel.js", import.meta.url),
+      "utf8"
+    );
+    const { code } = await swc.transform(source, {
+      filename: "CodexRoutingCheckPanel.js",
+      jsc: { parser: { syntax: "ecmascript", jsx: true }, transform: { react: { runtime: "automatic" } } },
+      module: { type: "commonjs" },
+    });
+
+    const mount = (data, locale = "zh-CN") => {
+      const states = [];
+      let cursor = 0;
+      const mod = { exports: {} };
+      const scopedRequire = (name) => {
+        if (name === "react") {
+          return {
+            ...req("react"),
+            useEffect: () => {},
+            useCallback: (fn) => fn,
+            useMemo: (fn) => fn(),
+            useRef: (value) => ({ current: value }),
+            useState: (initial) => {
+              const index = cursor++;
+              if (!Object.hasOwn(states, index)) {
+                states[index] = index === 0 ? locale : index === 1 ? data : (typeof initial === "function" ? initial() : initial);
+              }
+              return [states[index], (value) => { states[index] = typeof value === "function" ? value(states[index]) : value; }];
+            },
+          };
+        }
+        if (name === "react/jsx-runtime") return req(name);
+        if (name === "next/link") return "a";
+        if (name === "@/shared/components/Button") return "button";
+        if (name === "@/shared/components/Modal") return { ConfirmModal: "confirm-modal" };
+        if (name === "@/shared/components/AccountQualityBadge") return "quality-badge";
+        if (name === "@/shared/components/AccountPlanBadge") return "plan-badge";
+        if (name === "@/shared/utils/codexRouting.js") return { ensureFingerprintProbabilities, resolveCodexOutputTokPerSec };
+        if (name === "open-sse/providers/thinkingLevels.js") return { getThinkingLevels: () => ["low", "medium", "high"] };
+        if (name === "@/i18n/preference") return { getPreferredLocale: () => locale };
+        if (name === "@/i18n/runtime") return { onLocaleChange: () => () => {} };
+        return name;
+      };
+      new Function("require", "module", "exports", code)(scopedRequire, mod, mod.exports);
+      const walk = (node) => {
+        if (Array.isArray(node)) return node.flatMap(walk);
+        if (!node || typeof node !== "object") return [];
+        if (typeof node.type === "function") return walk(node.type(node.props));
+        return [node, ...walk(node.props?.children)];
+      };
+      const textOf = (node) => {
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(textOf).join("");
+        if (!node || typeof node !== "object") return "";
+        if (typeof node.type === "function") return textOf(node.type(node.props));
+        return textOf(node.props?.children);
+      };
+      cursor = 0;
+      const nodes = walk(mod.exports.default());
+      return { nodes, textOf };
+    };
+
+    const liveData = {
+      serverNow: Date.parse("2026-12-31T01:40:20.000Z"),
+      running: true,
+      stopping: false,
+      activeBatch: { total: 4, completed: 1, failed: 0, cancelled: 0, running: 1, queued: 1, parallel: 2 },
+      defaultProvider: "codex",
+      providers: [{ id: "codex", name: "OpenAI Codex", defaultModel: "gpt-6.3-astra", models: [{ id: "gpt-6.3-astra", efforts: ["low"] }] }],
+      accounts: [
+        {
+          id: "acc-q",
+          name: "Queued Account",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          results: [{
+            id: "id-q",
+            connectionId: "acc-q",
+            provider: "codex",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            effort: "low",
+            status: "queued",
+            queueIndex: 2,
+            currentRound: 0,
+            totalRounds: 3,
+            completedRounds: 0,
+            queuedAt: "2026-12-31T01:40:00.000Z",
+            inCurrentBatch: true,
+          }],
+        },
+        {
+          id: "acc-run",
+          name: "Running Account",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          results: [{
+            id: "id-run",
+            connectionId: "acc-run",
+            provider: "codex",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            effort: "low",
+            status: "running",
+            phase: "streaming",
+            currentRound: 2,
+            totalRounds: 3,
+            completedRounds: 1,
+            startedAt: "2026-12-31T01:40:05.000Z",
+            lastOutputAt: "2026-12-31T01:40:19.000Z",
+            activity: "第 2/3 轮 · 正在接收流式输出…",
+            outputTail: "--- 第 1/3 轮 ---\n12, 34, 56\n\n--- 第 2/3 轮 ---\n78, 90, 11",
+            streamChars: 52,
+            liveOutputTokens: 24,
+            liveOutputTokensEstimated: true,
+            liveTokensPerSec: 42.5,
+            ttfbMs: 520,
+            hasPreviousResult: true,
+            inCurrentBatch: true,
+          }],
+        },
+        {
+          id: "acc-done",
+          name: "Done Account",
+          enabled: true,
+          provider: "codex",
+          providerName: "OpenAI Codex",
+          results: [{
+            id: "id-done",
+            connectionId: "acc-done",
+            provider: "codex",
+            probeMode: "fingerprint",
+            requestedModel: "gpt-6.3-astra",
+            expectedModel: "gpt-6.3-astra",
+            actualModel: "gpt-6.3-astra",
+            effort: "low",
+            status: 200,
+            verdict: "matched",
+            inCurrentBatch: true,
+            checkedAt: "2026-12-31T01:40:12.000Z",
+            fingerprint: {
+              decision: "scored",
+              prediction: "gpt-6.3-astra",
+              probability: 0.992,
+              usedOutputs: 3,
+              expectedOutputs: 3,
+              candidates: [{ model: "gpt-6.3-astra", displayName: "gpt-6.3-astra", probability: 0.992 }],
+            },
+          }],
+        },
+      ],
+    };
+
+    const zh = mount(liveData, "zh-CN");
+    const zhCards = zh.nodes.filter((n) => n.props?.["data-routing-card"]);
+    // Sorted: running -> just completed -> queued
+    expect(zhCards.map((c) => c.props["data-routing-card"])).toEqual(["id-run", "id-done", "id-q"]);
+    const runText = zh.textOf(zhCards[0]);
+    expect(runText).toContain("第 2/3 轮");
+    expect(runText).toContain("实时流式输出");
+    expect(runText).toContain("78, 90, 11");
+    expect(runText).toContain("≈ 42.5");
+    expect(runText).toContain("≈ 24");
+    expect(runText).toContain("停止将保留上次结果");
+    expect(zh.textOf(zhCards[1])).toContain("99.20%");
+    expect(zh.textOf(zhCards[2])).toContain("等待可用检测位置");
+    const summaryZh = zh.textOf(zh.nodes.find((n) => n.type === "p" && n.props?.["aria-live"] === "polite"));
+    expect(summaryZh).toContain("检测中 1");
+    expect(summaryZh).toContain("排队中 1");
+
+    const en = mount(liveData, "en");
+    const enRunText = en.textOf(en.nodes.find((n) => n.props?.["data-routing-card"] === "id-run"));
+    expect(enRunText).toContain("Round 2/3");
+    expect(enRunText).toContain("Live stream");
+    expect(enRunText).toContain("Stop");
+  });
+});

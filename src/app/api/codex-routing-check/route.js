@@ -1,7 +1,7 @@
 import {
   deleteCodexRoutingChecks,
   listCodexRoutingChecks,
-  runCodexRoutingChecks,
+  startCodexRoutingChecks,
   stopCodexRoutingChecks,
 } from "@/lib/codexRoutingCheck/store";
 
@@ -28,7 +28,8 @@ export async function POST(request) {
     if (input?.action === "stop") {
       return Response.json(stopCodexRoutingChecks(), { headers: { "Cache-Control": "no-store" } });
     }
-    return Response.json(await runCodexRoutingChecks(input, { signal: request.signal }), {
+    return Response.json(await startCodexRoutingChecks(input), {
+      status: 202,
       headers: { "Cache-Control": "no-store" },
     });
   } catch (error) {
