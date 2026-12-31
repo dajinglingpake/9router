@@ -88,4 +88,36 @@ describe("appeal message capture", () => {
     await returned.text(); await new Promise(resolve => setTimeout(resolve, 10));
     expect(packets).toEqual([]);
   });
+
+  it("extracts sanitized thread list metadata from threads.list and handles trailing slash", async () => {
+    const lists = [];
+    const capture = createAppealCollector(() => {}, () => {}, { onThreadList: list => lists.push(list) });
+    capture({
+      requestType: "threads.list",
+      payload: {
+        data: [
+          { id: "500VU00001Le6baYAB", title: "I use Codex on desktop", status: { type: "open" }, created_at: "2026-12-28T18:24:14Z", secret: "nope" },
+          { id: "../bad", title: "ignored" },
+        ],
+      },
+    });
+    expect(lists).toEqual([[{ id: "500VU00001Le6baYAB", title: "I use Codex on desktop", status: "open", createdAt: "2026-12-28T18:24:14.000Z" }]]);
+    expect(JSON.stringify(lists)).not.toContain("nope");
+
+    const { packets, returned } = await intercept(
+      Response.json({ id: "thread-slash", items: { data: [item()] } }),
+      { url: "https://support.api.openai.com/api/v1/chatkit/" }
+    );
+    await returned.text();
+    await vi.waitFor(() => expect(packets).toHaveLength(1));
+
+    // Caps threads.list payload length at 100.
+    const big = [];
+    const capCollector = createAppealCollector(() => {}, () => {}, { onThreadList: list => big.push(list) });
+    capCollector({
+      requestType: "threads.list",
+      payload: { data: Array.from({ length: 150 }, (_, i) => ({ id: `thr_${i}`, title: `t${i}` })) },
+    });
+    expect(big[0]).toHaveLength(100);
+  });
 });

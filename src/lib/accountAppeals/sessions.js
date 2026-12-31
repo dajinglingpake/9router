@@ -35,10 +35,124 @@ async function flushHistory(session) {
   }
 }
 
+function recomputeHistoryCounts(session) {
+  let total = 0;
+  const threads = new Set([
+    ...(session.historyLiveByThread?.keys() || []),
+    ...(session.historySnapshotsByThread?.keys() || []),
+  ]);
+  for (const threadId of threads) {
+    const snap = session.historySnapshotsByThread?.get(threadId);
+    const liveMap = session.historyLiveByThread?.get(threadId);
+    if (!snap) {
+      total += liveMap?.size || 0;
+      continue;
+    }
+    const baseIds = snap.full ? snap.ids : snap.partialIds;
+    const baseCount = snap.full ? Math.max(snap.count, snap.ids.size) : snap.partialIds.size;
+    let extraLive = 0;
+    if (liveMap) {
+      for (const [id, ts] of liveMap.entries()) {
+        if (!baseIds.has(id) && ts >= snap.at) extraLive++;
+      }
+    }
+    total += baseCount + extraLive;
+  }
+  session.historyCount = total;
+}
+
 function recordMessage(session, message) {
   const key = `${message.threadId}:${message.id}`;
-  if (!session.historySeen.has(key)) { session.historySeen.add(key); session.historyCount = (session.historyCount || 0) + 1; }
   session.historyPending.set(key, message);
+  session.historyLiveByThread ||= new Map();
+  session.historySnapshotsByThread ||= new Map();
+  session.historyThreadIds ||= new Set();
+  session.historyUserIds ||= new Set();
+  session.historySupportIds ||= new Set();
+  session.historyLiveUserIds ||= new Set();
+  if (message.threadId) session.historyThreadIds.add(message.threadId);
+  if (message.kind === "snapshot") {
+    session.historySnapshotCount = (session.historySnapshotCount || 0) + 1;
+    const validMessages = Array.isArray(message.messages) ? message.messages.filter(m => m?.text) : [];
+    const count = validMessages.length;
+    if (count === 0) {
+      session.historyEmptySnapshotCount = (session.historyEmptySnapshotCount || 0) + 1;
+    } else {
+      const snapAt = Number.isFinite(message.startedAt) ? message.startedAt : Date.now();
+      const validIds = validMessages.map(m => m.id).filter(Boolean);
+      const prev = session.historySnapshotsByThread.get(message.threadId);
+      if (!prev) {
+        session.historySnapshotsByThread.set(message.threadId, {
+          full: !!message.full,
+          at: snapAt,
+          count,
+          ids: message.full ? new Set(validIds) : new Set(),
+          partialIds: message.full ? new Set() : new Set(validIds),
+          partialPageKeys: new Set(message.full ? [] : [message.id]),
+        });
+      } else if (message.full) {
+        // Ignore stale out-of-order full snapshots so counts never regress.
+        if (!prev.full || snapAt >= prev.at) {
+          const nextIds = new Set(validIds);
+          if (!prev.full && prev.at > snapAt) {
+            for (const id of prev.partialIds) nextIds.add(id);
+          }
+          session.historySnapshotsByThread.set(message.threadId, {
+            full: true,
+            at: snapAt,
+            count: Math.max(count, nextIds.size),
+            ids: nextIds,
+            partialIds: new Set(),
+            partialPageKeys: new Set(),
+          });
+        }
+      } else if (!prev.partialPageKeys.has(message.id)) {
+        prev.partialPageKeys.add(message.id);
+        if (prev.full) {
+          // Only merge newer/same-window paginated records into an authoritative full snapshot.
+          if (snapAt >= prev.at) {
+            for (const id of validIds) prev.ids.add(id);
+            prev.count = Math.max(prev.count, prev.ids.size);
+            prev.at = Math.max(prev.at, snapAt);
+          }
+        } else {
+          // Accumulate distinct messages across paginated non-full pages instead of overwriting.
+          for (const id of validIds) prev.partialIds.add(id);
+          prev.count = prev.partialIds.size;
+          prev.at = Math.max(prev.at, snapAt);
+        }
+      }
+      for (const item of validMessages) {
+        if (!item?.id) continue;
+        const itemKey = `${message.threadId}:${item.id}`;
+        session.historySeen.add(itemKey);
+        if (item.role === "user") session.historyUserIds.add(itemKey);
+        if (item.role === "support") session.historySupportIds.add(itemKey);
+      }
+      session.historyUserCount = session.historyUserIds.size;
+      session.historySupportCount = session.historySupportIds.size;
+    }
+    recomputeHistoryCounts(session);
+  } else {
+    if (!session.historySeen.has(key)) {
+      session.historySeen.add(key);
+    }
+    if (message.threadId && message.id) {
+      let liveMap = session.historyLiveByThread.get(message.threadId);
+      if (!liveMap) { liveMap = new Map(); session.historyLiveByThread.set(message.threadId, liveMap); }
+      if (!liveMap.has(message.id)) liveMap.set(message.id, Date.now());
+    }
+    if (message.role === "user") {
+      session.historyUserIds.add(key);
+      session.historyLiveUserIds.add(key);
+      session.historyUserCount = session.historyUserIds.size;
+      session.historyLiveUserCount = session.historyLiveUserIds.size;
+    } else if (message.role === "support") {
+      session.historySupportIds.add(key);
+      session.historySupportCount = session.historySupportIds.size;
+    }
+    recomputeHistoryCounts(session);
+  }
   if (!session.historyTimer && !session.historyWriting) {
     session.historyTimer = setTimeout(() => { session.historyTimer = null; flushHistory(session); }, 500);
     session.historyTimer.unref();
@@ -135,7 +249,15 @@ export async function startAppeal(connectionId, owner, requestId, options = {}) 
     await waitForSlot(options.signal);
   }
   if (state.slotReservations) state.slotReservations--;
-  const session = { id: randomUUID(), requestId, owner, account: connection.email || connection.name, connectionId, status: "starting", message: "正在验证账号并启动独立浏览器…", lastSeen: Date.now(), lastInput: Date.now(), browser: null, user: null, authenticating: false, capturing: null, historyPending: new Map(), historySeen: new Set(), historyCount: 0 };
+  const session = {
+    id: randomUUID(), requestId, owner, account: connection.email || connection.name, connectionId,
+    status: "starting", message: "正在验证账号并启动独立浏览器…", lastSeen: Date.now(), lastInput: Date.now(),
+    browser: null, user: null, authenticating: false, capturing: null,
+    historyPending: new Map(), historySeen: new Set(), historyCount: 0,
+    historyLiveByThread: new Map(), historySnapshotsByThread: new Map(), historyThreadIds: new Set(),
+    historyUserIds: new Set(), historySupportIds: new Set(), historyLiveUserIds: new Set(),
+    historyUserCount: 0, historySupportCount: 0, historyLiveUserCount: 0, historySnapshotCount: 0, historyEmptySnapshotCount: 0,
+  };
   state.sessions.set(session.id, session);
   session.starting = prepare(session, connection);
   return { id: session.id, account: session.account };
@@ -180,6 +302,7 @@ export function validateAppealAction(action) {
   if (["fill_send", "dom_fill_send"].includes(action.type) && typeof action.text === "string" && action.text.trim() && action.text.length <= 20000) return;
   if (["escalate", "dom_escalate"].includes(action.type)) return;
   if (["auto", "auto_appeal", "dom_auto"].includes(action.type)) return;
+  if (action.type === "sync") return;
   if (action.type === "text" && typeof action.text === "string" && action.text.trim() && action.text.length <= 20000) return;
   const point = Number.isFinite(action.x) && Number.isFinite(action.y) && action.x >= 0 && action.y >= 0 && action.x < VIEWPORT.width && action.y < VIEWPORT.height;
   if (action.type === "click" && point) return;
@@ -195,16 +318,20 @@ export async function appealAction(id, owner, action) {
   if (!session.browser || ["closed", "error"].includes(session.status)) throw appealError("申诉浏览器尚未就绪。", 409);
   session.lastInput = Date.now();
   const browser = session.browser;
-  if (["fill_send", "dom_fill_send", "escalate", "dom_escalate", "auto", "auto_appeal", "dom_auto"].includes(action.type)) {
+  if (["fill_send", "dom_fill_send", "escalate", "dom_escalate", "auto", "auto_appeal", "dom_auto", "sync"].includes(action.type)) {
     if (session.status !== "ready") throw appealError("请等待所选账号登录完成。", 409);
     session.lastInput = Date.now();
-    const type = ["fill_send", "dom_fill_send"].includes(action.type) ? "fill_send"
+    const type = action.type === "sync" ? "sync"
+      : ["fill_send", "dom_fill_send"].includes(action.type) ? "fill_send"
       : ["escalate", "dom_escalate"].includes(action.type) ? "escalate" : "auto";
     const draft = typeof action.draft === "string" && action.draft.trim() ? action.draft : DEFAULT_APPEAL_DRAFT;
-    if (hasForbiddenAppealTerm(type === "fill_send" ? action.text : draft) || hasForbiddenAppealTerm(CLEAN_FOLLOWUP)) throw appealError("申诉文案包含不允许的敏感词，已停止发送。", 400);
-    const input = type === "fill_send" ? { type, text: action.text } : type === "escalate" ? { type } : {
-      type, draft, followup: CLEAN_FOLLOWUP, replyTimeoutMs: 90_000,
-    };
+    if (type !== "sync" && (hasForbiddenAppealTerm(type === "fill_send" ? action.text : draft) || hasForbiddenAppealTerm(CLEAN_FOLLOWUP))) throw appealError("申诉文案包含不允许的敏感词，已停止发送。", 400);
+    const preferredThreadIds = Array.isArray(action.preferredThreadIds) ? action.preferredThreadIds.filter(item => typeof item === "string" && /^[a-zA-Z0-9_-]{1,200}$/.test(item)).slice(0, 10) : [];
+    const input = type === "sync"
+      ? { type, preferredThreadIds }
+      : type === "fill_send" ? { type, text: action.text, preferredThreadIds }
+      : type === "escalate" ? { type }
+      : { type, draft, followup: CLEAN_FOLLOWUP, replyTimeoutMs: 90_000, preferredThreadIds };
     if (typeof browser.domAction !== "function") throw appealError("当前申诉浏览器不支持 DOM 自动操作。", 409);
     let result;
     const heartbeat = setInterval(() => { session.lastSeen = Date.now(); session.lastInput = Date.now(); }, 10_000);
@@ -213,13 +340,37 @@ export async function appealAction(id, owner, action) {
     catch (error) { throw appealError(error.message || "客服页面操作失败，请人工处理。", 502); }
     finally { clearInterval(heartbeat); }
     if (!result?.ok) {
-      if (result?.code === "manual_intervention" || (type === "auto" && ["timeout", "not_found"].includes(result?.code))) {
+      await flushHistory(session);
+      if (result?.code === "manual_intervention" || (type === "auto" && ["timeout", "not_found", "not_verified"].includes(result?.code))) {
         await close(session, result.reason || "客服页面操作失败，请人工处理。");
       } else session.message = result?.reason;
       throw appealError(result?.reason || "客服页面操作失败，请人工处理。", result?.code === "timeout" ? 504 : 409);
     }
-    session.message = type === "auto" ? "自动申诉/跟进已完成，正在同步客服对话。" : type === "escalate" ? "已点击转人工，正在同步客服对话。" : "申诉文案已发送，正在同步客服对话。";
-    return { ok: true, stage: result.stage || type };
+    await flushHistory(session);
+    const summary = {
+      ok: true,
+      stage: result.stage || type,
+      enteredVia: result.enteredVia || null,
+      method: result.method || null,
+      verified: result.verified ?? null,
+      threadId: result.threadId || null,
+      openedThreads: Array.isArray(result.openedThreads) ? result.openedThreads : [],
+      skippedBlankThreads: Array.isArray(result.skippedBlankThreads) ? result.skippedBlankThreads : [],
+      messageCount: session.historyCount || 0,
+      userMessageCount: session.historyUserCount || 0,
+      liveUserMessageCount: session.historyLiveUserCount || 0,
+      snapshotCount: session.historySnapshotCount || 0,
+      emptySnapshotCount: session.historyEmptySnapshotCount || 0,
+      historySavedAt: session.historySavedAt || null,
+      historyError: session.historyError || session.historyCaptureError || null,
+    };
+    session.lastActionResult = summary;
+    session.message = type === "sync"
+      ? (summary.messageCount > 0 ? `已同步最新客服回复（${summary.messageCount} 条）。` : "未捕获到客服对话，请人工检查。")
+      : type === "auto" ? "自动申诉/跟进已完成，正在同步客服对话。"
+      : type === "escalate" ? "已点击转人工，正在同步客服对话。"
+      : "申诉文案已发送，正在同步客服对话。";
+    return summary;
   }
   if (action.type === "text") {
     if (session.status !== "ready") throw appealError("请等待所选账号登录完成。", 409);

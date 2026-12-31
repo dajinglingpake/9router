@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { startAppeal, appealAction, appealFrame } from "./sessions";
+import { listAppealHistory } from "./history";
 
 const MAX_WORKERS = 2;
 const state = globalThis.__nineRouterAppealBatches ||= { tasks: new Map() };
@@ -39,20 +40,92 @@ async function runOne(task, item) {
     const ready = globalThis.__nineRouterAccountAppeals?.sessions.get(session.id)?.status === "ready";
     if (!ready) throw new Error("等待客服页面超时。");
     item.stage = task.mode === "sync" ? "同步最新客服回复" : "自动申诉/跟进";
-    if (task.mode === "smart") await appealAction(session.id, owner, { type: "auto_appeal", draft: task.draft });
-    else {
+    let preferredThreadIds = [];
+    const baselineCounts = new Map();
+    try {
+      const history = await listAppealHistory(item.id);
+      for (const row of history?.items || []) {
+        if (!row?.id) continue;
+        preferredThreadIds.push(row.id);
+        if (Number.isFinite(row.messageCount)) baselineCounts.set(row.id, row.messageCount);
+      }
+      preferredThreadIds = preferredThreadIds.slice(0, 10);
+    } catch { /* History lookup is best-effort. */ }
+    let actionResult = null;
+    if (task.mode === "smart") {
+      actionResult = await appealAction(session.id, owner, { type: "auto_appeal", draft: task.draft, preferredThreadIds });
       let stable = 0, previous = -1;
-      const syncDeadline = Date.now() + 15_000;
+      const waitDeadline = Date.now() + 4_000;
+      while (Date.now() < waitDeadline && stable < 3 && !task.cancelled) {
+        const liveNow = globalThis.__nineRouterAccountAppeals?.sessions.get(session.id);
+        const count = liveNow?.historyCount || 0;
+        if (count > 0 && count === previous) stable++;
+        else if (count !== previous) { previous = count; stable = 0; }
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+    } else {
+      actionResult = await appealAction(session.id, owner, { type: "sync", preferredThreadIds });
+      let stable = 0, previous = -1;
+      const syncDeadline = Date.now() + 8_000;
       while (Date.now() < syncDeadline && stable < 3 && !task.cancelled) {
-        const count = globalThis.__nineRouterAccountAppeals?.sessions.get(session.id)?.historyCount || 0;
-        if (count === previous) stable++; else { previous = count; stable = 0; }
+        const liveNow = globalThis.__nineRouterAccountAppeals?.sessions.get(session.id);
+        const count = liveNow?.historyCount || 0;
+        if (count > 0 && count === previous) stable++;
+        else if (count !== previous) { previous = count; stable = 0; }
         await new Promise(resolve => setTimeout(resolve, 500));
       }
     }
     const liveSession = globalThis.__nineRouterAccountAppeals?.sessions.get(session.id);
-    item.messageCount = liveSession?.historyCount || session.historyCount || 0;
+    const historyError = liveSession?.historyError || liveSession?.historyCaptureError || actionResult?.historyError || "";
+    item.messageCount = liveSession?.historyCount || actionResult?.messageCount || session.historyCount || 0;
+    const snapshotCount = liveSession?.historySnapshotCount || actionResult?.snapshotCount || 0;
+    const emptySnapshotCount = liveSession?.historyEmptySnapshotCount || actionResult?.emptySnapshotCount || 0;
+    const skippedBlankCount = actionResult?.skippedBlankThreads?.length || 0;
     if (task.cancelled) { item.status = "stopped"; item.stage = "已停止"; return; }
-    item.status = "success"; item.stage = "已完成"; item.summary = task.mode === "sync" ? `已同步最新客服回复（${item.messageCount} 条）` : (liveSession?.message || "自动申诉/跟进完成");
+    if (historyError) {
+      throw Object.assign(new Error(historyError), { public: true });
+    }
+    if (task.mode === "sync") {
+      if (item.messageCount <= 0) {
+        const detail = emptySnapshotCount > 0
+          ? `已打开工单但服务端返回空对话（snapshots=${snapshotCount}, empty=${emptySnapshotCount}）`
+          : skippedBlankCount > 0
+          ? `检测到 ${skippedBlankCount} 条空白工单且未获取到有效消息`
+          : snapshotCount === 0
+          ? "未捕获到 ChatKit 历史响应（请确认帮助中心已加载聊天记录或检查跨域抓包）"
+          : `同步完成但消息数为 0（snapshots=${snapshotCount}）`;
+        throw Object.assign(new Error(`同步未获取到任何客服消息：${detail}。`), { public: true });
+      }
+      item.status = "success"; item.stage = "已完成";
+      item.summary = `已同步最新客服回复（${item.messageCount} 条）`;
+    } else {
+      const liveUserCount = liveSession?.historyLiveUserCount || actionResult?.liveUserMessageCount || 0;
+      const enteredExisting = ["existing_thread", "duplicate"].includes(actionResult?.enteredVia);
+      const baselineForThread = actionResult?.threadId ? (baselineCounts.get(actionResult.threadId) || 0) : 0;
+      if (item.messageCount <= 0) {
+        const reason = actionResult?.verified
+          ? "页面已出现发送气泡，但未捕获到任何 ChatKit 历史/消息回执（messageCount=0），请人工复核。"
+          : "未确认消息发送成功且未捕获到客服对话（messageCount=0），已拦截假成功，请人工核查。";
+        throw Object.assign(new Error(reason), { public: true });
+      }
+      if (enteredExisting && baselineForThread > 0 && item.messageCount <= baselineForThread && liveUserCount <= 0) {
+        throw Object.assign(
+          new Error(`已进入旧工单 ${actionResult.threadId}，但未检测到新增消息增量（baseline=${baselineForThread}, current=${item.messageCount}, liveUserAdded=${liveUserCount}），已拦截假成功，请人工核查。`),
+          { public: true }
+        );
+      }
+      item.status = "success"; item.stage = "已完成";
+      const deltaSuffix = enteredExisting && baselineForThread > 0 ? `，增量 +${Math.max(liveUserCount, item.messageCount - baselineForThread)}` : "";
+      const threadSuffix = actionResult?.threadId ? `（工单 ${actionResult.threadId}，${item.messageCount} 条${deltaSuffix}）` : `（${item.messageCount} 条）`;
+      item.summary = `${liveSession?.message || "自动申诉/跟进完成"}${threadSuffix}`;
+    }
+    console.info("[ACCOUNT_APPEAL_BATCH]", JSON.stringify({
+      taskId: task.id, connectionId: item.id, account: item.account, mode: task.mode,
+      status: item.status, stage: item.stage, messageCount: item.messageCount,
+      enteredVia: actionResult?.enteredVia || null, method: actionResult?.method || null,
+      verified: actionResult?.verified ?? null, threadId: actionResult?.threadId || null,
+      snapshotCount, emptySnapshotCount, skippedBlankCount, summary: item.summary,
+    }));
   } catch (error) {
     item.status = task.cancelled ? "stopped" : "error"; item.stage = task.cancelled ? "已停止" : "需人工介入";
     item.summary = error.public ? error.message : "自动申诉失败，请人工处理。";

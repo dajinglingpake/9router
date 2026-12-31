@@ -170,20 +170,30 @@ describe("Help Center DOM inspection & automation", () => {
 
   it("locates composer and send button inside <openai-chatkit> shadowRoot itself", async () => {
     const composer = createFakeElement("textarea", { attrs: { placeholder: "Message" } });
-    const sendBtn = createFakeElement("button", { text: "Send", onClick: () => {} });
-    const chat = createFakeElement("openai-chatkit", { shadowChildren: [composer, sendBtn] });
+    const shadowChildren = [];
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
+    shadowChildren.push(composer, sendBtn);
+    const chat = createFakeElement("openai-chatkit", { shadowChildren });
     installPage({ bodyText: "Help Center 登录", bodyChildren: [chat] });
 
-    const result = await performAppealDomAction({ type: "fill_send", text: "Hello support", expandTimeoutMs: 0, sendWaitMs: 0 });
-    expect(result).toMatchObject({ ok: true, stage: "sent", method: "button" });
+    const result = await performAppealDomAction({ type: "fill_send", text: "Hello support", expandTimeoutMs: 0, sendWaitMs: 0, verifySendTimeoutMs: 300 });
+    expect(result).toMatchObject({ ok: true, stage: "sent", method: "button", verified: true });
     expect(composer.value).toBe("Hello support");
     expect(sendBtn.click).toHaveBeenCalledTimes(1);
   });
 
   it("traverses same-origin iframes nested inside <openai-chatkit> shadowRoot", async () => {
     const composer = createFakeElement("textarea", { attrs: { placeholder: "Write message" } });
-    const sendBtn = createFakeElement("button", { text: "发送" });
-    const iframeBody = createFakeElement("body", { children: [composer, sendBtn] });
+    const iframeKids = [];
+    const sendBtn = createFakeElement("button", {
+      text: "发送",
+      onClick: () => iframeKids.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
+    iframeKids.push(composer, sendBtn);
+    const iframeBody = createFakeElement("body", { children: iframeKids });
     const iframe = createFakeElement("iframe", {
       attrs: { src: "https://help.openai.com/chatkit" },
       contentDocument: { body: iframeBody, querySelectorAll: s => iframeBody.querySelectorAll(s) },
@@ -191,8 +201,8 @@ describe("Help Center DOM inspection & automation", () => {
     const chat = createFakeElement("openai-chatkit", { shadowChildren: [iframe] });
     installPage({ bodyChildren: [chat] });
 
-    const result = await performAppealDomAction({ type: "fill_send", text: "Follow up", expandTimeoutMs: 0, sendWaitMs: 0 });
-    expect(result).toMatchObject({ ok: true, stage: "sent", method: "button" });
+    const result = await performAppealDomAction({ type: "fill_send", text: "Follow up", expandTimeoutMs: 0, sendWaitMs: 0, verifySendTimeoutMs: 300 });
+    expect(result).toMatchObject({ ok: true, stage: "sent", method: "button", verified: true });
     expect(composer.value).toBe("Follow up");
     expect(sendBtn.click).toHaveBeenCalledTimes(1);
   });
@@ -200,8 +210,12 @@ describe("Help Center DOM inspection & automation", () => {
   it("enters the most recent open thread from the thread list, skips closed threads, follows up and escalates", async () => {
     const shadowChildren = [];
     const composer = createFakeElement("textarea", { attrs: { placeholder: "Reply" } });
-    const sendBtn = createFakeElement("button", { text: "Send" });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
     const escalateBtn = createFakeElement("button", { text: "Escalate" });
+    const existingMsg = createFakeElement("div", { text: "Earlier support message in this open ticket", attrs: { "data-message-role": "assistant" } });
     const closedThread = createFakeElement("button", {
       text: "Old account ticket · Closed",
       attrs: { "data-thread-id": "thr_closed", role: "listitem" },
@@ -211,7 +225,7 @@ describe("Help Center DOM inspection & automation", () => {
       attrs: { "data-thread-id": "thr_open", role: "listitem" },
       onClick: () => {
         shadowChildren.length = 0;
-        shadowChildren.push(composer, sendBtn, escalateBtn);
+        shadowChildren.push(existingMsg, composer, sendBtn, escalateBtn);
       },
     });
     shadowChildren.push(closedThread, openThread);
@@ -225,10 +239,12 @@ describe("Help Center DOM inspection & automation", () => {
       expandTimeoutMs: 0,
       loadTimeoutMs: 500,
       threadOpenTimeoutMs: 1000,
+      threadContentWaitMs: 300,
+      verifySendTimeoutMs: 300,
       escalateWaitMs: 0,
       sendWaitMs: 0,
     });
-    expect(result).toMatchObject({ ok: true, stage: "followed_up_and_escalated", enteredVia: "existing_thread" });
+    expect(result).toMatchObject({ ok: true, stage: "followed_up_and_escalated", enteredVia: "existing_thread", threadId: "thr_open", verified: true });
     expect(closedThread.click).not.toHaveBeenCalled();
     expect(openThread.click).toHaveBeenCalledTimes(1);
     expect(composer.value).toBe("Clean follow-up");
@@ -245,6 +261,7 @@ describe("Help Center DOM inspection & automation", () => {
       text: "Send",
       onClick: () => {
         sendCount++;
+        shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } }));
         if (sendCount === 1) setTimeout(() => { replyNode.innerText = "Assistant replied with details"; }, 60);
       },
     });
@@ -270,12 +287,13 @@ describe("Help Center DOM inspection & automation", () => {
       expandTimeoutMs: 0,
       loadTimeoutMs: 500,
       threadOpenTimeoutMs: 1000,
+      verifySendTimeoutMs: 300,
       replyTimeoutMs: 2000,
       pollIntervalMs: 50,
       escalateWaitMs: 0,
       sendWaitMs: 0,
     });
-    expect(result).toMatchObject({ ok: true, stage: "sent_and_escalated", enteredVia: "new_thread" });
+    expect(result).toMatchObject({ ok: true, stage: "sent_and_escalated", enteredVia: "new_thread", verified: true });
     expect(closedThread.click).not.toHaveBeenCalled();
     expect(newBtn.click).toHaveBeenCalledTimes(1);
     expect(sendCount).toBe(2);
@@ -286,7 +304,10 @@ describe("Help Center DOM inspection & automation", () => {
   it("handles duplicate Open existing thread prompts inside shadowRoot", async () => {
     const shadowChildren = [];
     const composer = createFakeElement("textarea");
-    const sendBtn = createFakeElement("button", { text: "Send" });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
     const escalateBtn = createFakeElement("button", { text: "Human specialist" });
     const banner = createFakeElement("div", { text: "You already have an existing thread. Open existing thread." });
     const openExisting = createFakeElement("button", {
@@ -307,10 +328,11 @@ describe("Help Center DOM inspection & automation", () => {
       expandTimeoutMs: 0,
       duplicateWaitMs: 0,
       threadOpenTimeoutMs: 1000,
+      verifySendTimeoutMs: 300,
       escalateWaitMs: 0,
       sendWaitMs: 0,
     });
-    expect(result).toMatchObject({ ok: true, stage: "followed_up_and_escalated", enteredVia: "duplicate" });
+    expect(result).toMatchObject({ ok: true, stage: "followed_up_and_escalated", enteredVia: "duplicate", verified: true });
     expect(openExisting.click).toHaveBeenCalledTimes(1);
     expect(composer.value).toBe("Follow-up");
   });
@@ -411,8 +433,9 @@ describe("Help Center DOM inspection & automation", () => {
     expect(evaluate.mock.calls[1][0]).toContain('"inFrame":true');
   });
 
-  it("falls back to imperative sendUserMessage({ text }) with replySeq tracking when OOPIF target is unavailable", async () => {
+  it("falls back to imperative sendUserMessage({ text }) with replySeq and userMessageSeq tracking when OOPIF target is unavailable", async () => {
     let seq = 0;
+    let userSeq = 0;
     const send = vi.fn(async method => method === "Target.getTargets" ? { targetInfos: [] } : {});
     const sentPayloads = [];
     const evaluate = vi.fn(async expr => {
@@ -425,6 +448,7 @@ describe("Help Center DOM inspection & automation", () => {
       }
       if (expr.includes("sendUserMessage({text:")) {
         sentPayloads.push(expr);
+        userSeq++;
         if (sentPayloads.length === 1) seq++;
         return true;
       }
@@ -432,12 +456,33 @@ describe("Help Center DOM inspection & automation", () => {
     });
 
     const result = await runAppealDomAction(
-      { type: "auto", draft: "First draft", followup: "Second followup", replyTimeoutMs: 500, frameDiscoverMs: 0 },
-      { send, evaluate, mainSessionId: "main-1", getReplySeq: () => seq }
+      { type: "auto", draft: "First draft", followup: "Second followup", replyTimeoutMs: 500, sendReceiptWaitMs: 300, frameDiscoverMs: 0 },
+      { send, evaluate, mainSessionId: "main-1", getReplySeq: () => seq, getUserMessageSeq: () => userSeq }
     );
-    expect(result).toMatchObject({ ok: true, stage: "followed_up", method: "sendUserMessage" });
+    expect(result).toMatchObject({ ok: true, stage: "followed_up", method: "sendUserMessage", verified: true, verifiedBy: "capture" });
     expect(sentPayloads[0]).toContain('{text:"First draft"}');
     expect(sentPayloads[1]).toContain('{text:"Second followup"}');
+  });
+
+  it("blocks sendUserMessage fallback fake success when no ChatKit capture receipt arrives", async () => {
+    const send = vi.fn(async method => method === "Target.getTargets" ? { targetInfos: [] } : {});
+    const evaluate = vi.fn(async expr => {
+      if (expr.includes("inspectAppealPage")) {
+        return {
+          ok: true, chatFound: true, chatVisible: true, hasShadowRoot: true,
+          hasIframe: true, iframeSrc: "https://cdn.platform.openai.com/chatkit/frame", iframeSameOrigin: false,
+          hasFocusComposer: true, hasSendUserMessage: true, url: "https://help.openai.com/zh-hans-cn",
+        };
+      }
+      if (expr.includes("sendUserMessage({text:")) return true;
+      return { ok: false, code: "not_ready", stage: "iframe_inaccessible", reason: "cross-origin" };
+    });
+
+    const result = await runAppealDomAction(
+      { type: "fill_send", text: "Ghost message", sendReceiptWaitMs: 250, frameDiscoverMs: 0 },
+      { send, evaluate, mainSessionId: "main-1", getReplySeq: () => 0, getUserMessageSeq: () => 0 }
+    );
+    expect(result).toMatchObject({ ok: false, code: "not_verified", stage: "send_unverified", method: "sendUserMessage", verified: false });
   });
 
   it("allows applyHelpIdentity to retry clicking the launcher if openai-chatkit has not mounted yet", async () => {
@@ -535,7 +580,11 @@ describe("Help Center DOM inspection & automation", () => {
   it("accepts lingering duplicate banner when composer becomes visible (P0-4) and ignores duplicate words in normal messages", async () => {
     const shadowChildren = [];
     const composer = createFakeElement("textarea");
-    const sendBtn = createFakeElement("button", { text: "Send", attrs: { "aria-label": "Send message", title: "Submit reply" } });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      attrs: { "aria-label": "Send message", title: "Submit reply" },
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
     const banner = createFakeElement("div", { text: "You already have an existing thread." });
     const openExisting = createFakeElement("button", {
       text: "Open existing thread",
@@ -550,18 +599,24 @@ describe("Help Center DOM inspection & automation", () => {
 
     const dupResult = await performAppealDomAction({
       type: "auto", draft: "Draft", followup: "Follow-up",
-      expandTimeoutMs: 0, duplicateWaitMs: 0, threadOpenTimeoutMs: 300, escalateWaitMs: 0, sendWaitMs: 0,
+      expandTimeoutMs: 0, duplicateWaitMs: 0, threadOpenTimeoutMs: 300, verifySendTimeoutMs: 300, escalateWaitMs: 0, sendWaitMs: 0,
     });
-    expect(dupResult).toMatchObject({ ok: true, stage: "followed_up", enteredVia: "duplicate" });
+    expect(dupResult).toMatchObject({ ok: true, stage: "followed_up", enteredVia: "duplicate", verified: true });
     expect(composer.value).toBe("Follow-up");
 
     // Normal conversation mentioning "duplicate" in text with a composer must NOT be treated as duplicate.
     const normalComposer = createFakeElement("textarea");
     const normalMsg = createFakeElement("div", { text: "This is not a duplicate ticket, I just have a question." });
-    const normalSend = createFakeElement("button", { text: "Send", attrs: { "aria-label": "Send message" } });
-    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: [normalMsg, normalComposer, normalSend] })] });
-    const normalResult = await performAppealDomAction({ type: "fill_send", text: "My appeal", expandTimeoutMs: 0, sendWaitMs: 0 });
-    expect(normalResult).toMatchObject({ ok: true, stage: "sent", method: "button" });
+    const normalKids = [normalMsg, normalComposer];
+    const normalSend = createFakeElement("button", {
+      text: "Send",
+      attrs: { "aria-label": "Send message" },
+      onClick: () => normalKids.push(createFakeElement("div", { text: normalComposer.value, attrs: { "data-message-role": "user" } })),
+    });
+    normalKids.push(normalSend);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: normalKids })] });
+    const normalResult = await performAppealDomAction({ type: "fill_send", text: "My appeal", expandTimeoutMs: 0, sendWaitMs: 0, verifySendTimeoutMs: 300 });
+    expect(normalResult).toMatchObject({ ok: true, stage: "sent", method: "button", verified: true });
     expect(normalComposer.value).toBe("My appeal");
   });
 
@@ -580,7 +635,11 @@ describe("Help Center DOM inspection & automation", () => {
     });
     const composer = createFakeElement("textarea");
     // P1-1: innerText="Send" + aria-label="Send message" + title="Click to send" must match /^send$/i.
-    const sendBtn = createFakeElement("button", { text: "Send", attrs: { "aria-label": "Send message", title: "Click to send" } });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      attrs: { "aria-label": "Send message", title: "Click to send" },
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
     const shadowChildren = [faqLink, listWrap, newBtn];
     const chat = createFakeElement("openai-chatkit", { shadowChildren });
     installPage({ href: "https://help.openai.com/zh-hans-cn?session=supersecret#frag", bodyChildren: [chat] });
@@ -588,8 +647,8 @@ describe("Help Center DOM inspection & automation", () => {
     const inspect = await inspectAppealPage({ expandTimeoutMs: 0 });
     expect(inspect.url).toBe("https://help.openai.com/zh-hans-cn");
 
-    const res = await performAppealDomAction({ type: "fill_send", text: "Hello", expandTimeoutMs: 0, loadTimeoutMs: 200, threadOpenTimeoutMs: 500, sendWaitMs: 0 });
-    expect(res).toMatchObject({ ok: true, stage: "sent", method: "button" });
+    const res = await performAppealDomAction({ type: "fill_send", text: "Hello", expandTimeoutMs: 0, loadTimeoutMs: 200, threadOpenTimeoutMs: 500, sendWaitMs: 0, verifySendTimeoutMs: 300 });
+    expect(res).toMatchObject({ ok: true, stage: "sent", method: "button", verified: true });
     expect(faqLink.click).not.toHaveBeenCalled();
     expect(plainLi.click).not.toHaveBeenCalled();
     expect(newBtn.click).toHaveBeenCalledTimes(1);
@@ -611,6 +670,8 @@ describe("Help Center DOM inspection & automation", () => {
           userBubble.innerText = "First appeal draft";
           setTimeout(() => { assistantBubble.innerText = "Hello"; }, 30);
           setTimeout(() => { assistantBubble.innerText = "Hello, I can help you review that."; }, 75);
+        } else {
+          userBubble.innerText = `${userBubble.innerText}\n${composer.value}`;
         }
       },
     });
@@ -619,9 +680,9 @@ describe("Help Center DOM inspection & automation", () => {
 
     const res = await performAppealDomAction({
       type: "auto", draft: "First appeal draft", followup: "Follow-up after stable reply",
-      expandTimeoutMs: 0, replyTimeoutMs: 2000, pollIntervalMs: 50, minReplyStablePolls: 2, escalateWaitMs: 0, sendWaitMs: 0,
+      expandTimeoutMs: 0, replyTimeoutMs: 2000, pollIntervalMs: 50, minReplyStablePolls: 2, verifySendTimeoutMs: 300, escalateWaitMs: 0, sendWaitMs: 0,
     });
-    expect(res).toMatchObject({ ok: true, stage: "followed_up" });
+    expect(res).toMatchObject({ ok: true, stage: "followed_up", verified: true });
     expect(sends).toBe(2);
     expect(assistantBubble.innerText).toBe("Hello, I can help you review that.");
 
@@ -638,6 +699,517 @@ describe("Help Center DOM inspection & automation", () => {
       }
     );
     expect(stopRes).toMatchObject({ ok: false, code: "stopped", stage: "stopped" });
+  });
+
+  it("opens Chat history even when a blank composer is visible, skips blank ticket 500VU00001LslVDYAZ, and follows up on 500VU00001Le6baYAB", async () => {
+    const shadowChildren = [];
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      attrs: { "aria-label": "Chat history" },
+      onClick: () => {
+        shadowChildren.length = 0;
+        const todayHeader = createFakeElement("h4", { text: "Today" });
+        const blankItem = createFakeElement("button", {
+          text: "500VU00001LslVDYAZ",
+          onClick: () => {
+            // Completely blank ticket view: only case ID title + composer
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "500VU00001LslVDYAZ" }),
+              historyBtn,
+              composer,
+              sendBtn
+            );
+          },
+        });
+        const blankGroup = createFakeElement("div", { children: [todayHeader, blankItem] });
+        const weekHeader = createFakeElement("h4", { text: "Last 7 days" });
+        const realItem = createFakeElement("button", {
+          text: "I use Codex on desktop for daily coding, an... 500VU00001Le6baYAB",
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "500VU00001Le6baYAB" }),
+              createFakeElement("div", { text: "I’ve sent your message for a closer look.", attrs: { "data-message-role": "assistant" } }),
+              historyBtn,
+              composer,
+              sendBtn
+            );
+          },
+        });
+        const weekGroup = createFakeElement("div", { children: [weekHeader, realItem] });
+        shadowChildren.push(blankGroup, weekGroup);
+      },
+    });
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ Ask a support question..." } });
+    const sentTexts = [];
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        sentTexts.push(composer.value);
+        shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } }));
+      },
+    });
+    // Initial view mimics real ChatKit: blank composer + Chat history toggle in header
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Should never be sent as new ticket",
+      followup: "Following up on existing open case",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 200,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      threadContentWaitMs: 500,
+      minBlankSettleMs: 0,
+      verifySendTimeoutMs: 300,
+      escalateWaitMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({
+      ok: true,
+      stage: "followed_up",
+      enteredVia: "existing_thread",
+      threadId: "500VU00001Le6baYAB",
+      verified: true,
+    });
+    expect(historyBtn.click).toHaveBeenCalled();
+    expect(sentTexts).toEqual(["Following up on existing open case"]);
+  });
+
+  it("rejects fake send when neither DOM bubble nor network receipt appears", async () => {
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ Ask a support question..." } });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        // Simulate ChatKit silently clearing composer without creating any bubble
+        composer.value = "";
+      },
+    });
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: [composer, sendBtn] })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Appeal message",
+      followup: "Follow-up message",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 100,
+      verifySendTimeoutMs: 250,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: false, code: "not_verified", stage: "send_unverified", verified: false, sentAttempted: true });
+  });
+
+  it("does not treat case ID title or Loading noise as an assistant reply", async () => {
+    const shadowChildren = [];
+    const header = createFakeElement("div", { text: "New chat" });
+    const composer = createFakeElement("textarea");
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } }));
+        // Only unrelated UI chrome changes (title -> bare case ID)
+        header.innerText = "500VU00001LslVDYAZ Today Loading...";
+      },
+    });
+    shadowChildren.push(header, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Initial appeal draft",
+      followup: "Second followup",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 100,
+      verifySendTimeoutMs: 250,
+      replyTimeoutMs: 350,
+      pollIntervalMs: 50,
+      minReplyStablePolls: 2,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: false, code: "timeout", stage: "reply_timeout", sentFirst: true });
+  });
+
+  it("supports read-only sync mode: opens Chat history, skips blank ticket, reads preferred existing thread without sending", async () => {
+    const shadowChildren = [];
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        shadowChildren.length = 0;
+        const todayHeader = createFakeElement("h4", { text: "Today" });
+        const blankItem = createFakeElement("button", {
+          text: "500VU00001LslVDYAZ",
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(createFakeElement("div", { text: "500VU00001LslVDYAZ" }), historyBtn, composer, sendBtn);
+          },
+        });
+        const weekHeader = createFakeElement("h4", { text: "Last 7 days" });
+        const realItem = createFakeElement("button", {
+          text: "I use Codex on desktop 500VU00001Le6baYAB",
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "500VU00001Le6baYAB" }),
+              createFakeElement("div", { text: "We received your appeal and escalated it.", attrs: { "data-message-role": "assistant" } }),
+              historyBtn,
+              composer,
+              sendBtn
+            );
+          },
+        });
+        shadowChildren.push(createFakeElement("div", { children: [todayHeader, blankItem] }), createFakeElement("div", { children: [weekHeader, realItem] }));
+      },
+    });
+    const composer = createFakeElement("textarea");
+    const sendBtn = createFakeElement("button", { text: "Send" });
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "sync",
+      preferredThreadIds: ["500VU00001Le6baYAB"],
+      expandTimeoutMs: 0,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      syncThreadWaitMs: 250,
+      minBlankSettleMs: 0,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.stage).toBe("synced_dom");
+    expect(res.openedThreads[0]).toMatchObject({ threadId: "500VU00001Le6baYAB", isBlank: false });
+    expect(sendBtn.click).not.toHaveBeenCalled();
+    expect(composer.value).toBe("");
+  });
+
+  it("recognizes Older / 更早 history group headers and skips them cleanly when empty or enters them when open", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ Ask a support question..." } });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } })),
+    });
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        shadowChildren.length = 0;
+        const olderHeader = createFakeElement("h4", { text: "Older" });
+        const olderItem = createFakeElement("button", {
+          text: "I noticed a drop in coding reasoning quality...",
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "Please review this older ticket.", attrs: { "data-message-role": "assistant" } }),
+              historyBtn,
+              composer,
+              sendBtn
+            );
+          },
+        });
+        shadowChildren.push(createFakeElement("div", { children: [olderHeader, olderItem] }));
+      },
+    });
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Should not open new",
+      followup: "Following up on Older thread",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 200,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      threadContentWaitMs: 400,
+      minBlankSettleMs: 0,
+      verifySendTimeoutMs: 300,
+      escalateWaitMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: true, stage: "followed_up", enteredVia: "existing_thread", verified: true });
+  });
+
+  it("stops with thread_loading_timeout instead of creating a duplicate new thread when an open thread is still loading", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea");
+    const sendBtn = createFakeElement("button", { text: "Send" });
+    const newBtn = createFakeElement("button", { text: "New conversation" });
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        shadowChildren.length = 0;
+        const header = createFakeElement("h4", { text: "Last 7 days" });
+        const item = createFakeElement("button", {
+          text: "Existing appeal 500VU00001Le6baYAB",
+          onClick: () => {
+            shadowChildren.length = 0;
+            shadowChildren.push(
+              createFakeElement("div", { text: "Loading...", attrs: { role: "progressbar" } }),
+              composer,
+              sendBtn
+            );
+          },
+        });
+        shadowChildren.push(newBtn, createFakeElement("div", { children: [header, item] }));
+      },
+    });
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Must never create duplicate",
+      followup: "Follow-up",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 200,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      threadContentWaitMs: 350,
+      minBlankSettleMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: false, code: "not_ready", stage: "thread_loading_timeout" });
+    expect(newBtn.click).not.toHaveBeenCalled();
+    expect(sendBtn.click).not.toHaveBeenCalled();
+  });
+
+  it("returns to composer when a brand-new account opens an empty Chat history panel with no New conversation button", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea", { attrs: { placeholder: "+ Ask a support question..." } });
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } }));
+        setTimeout(() => {
+          shadowChildren.push(createFakeElement("div", { text: "Thanks for reaching out, we can help.", attrs: { "data-message-role": "assistant" } }));
+        }, 40);
+      },
+    });
+    const backBtn = createFakeElement("button", {
+      text: "Back",
+      onClick: () => {
+        shadowChildren.length = 0;
+        shadowChildren.push(composer, sendBtn);
+      },
+    });
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        shadowChildren.length = 0;
+        shadowChildren.push(backBtn, createFakeElement("div", { text: "No conversations yet" }));
+      },
+    });
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "First appeal message",
+      followup: "Follow-up message",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 200,
+      historyWaitMs: 250,
+      threadOpenTimeoutMs: 300,
+      verifySendTimeoutMs: 300,
+      replyTimeoutMs: 1000,
+      pollIntervalMs: 50,
+      minReplyStablePolls: 2,
+      escalateWaitMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(backBtn.click).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ ok: true, stage: "followed_up", enteredVia: "new_thread", verified: true });
+  });
+
+  it("strips curly-quote and whitespace-folded draft echo so user bubble is not misclassified as AI reply", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea");
+    const straightDraft = `I've been using GPT for a long time, and noticed a "back to normal effort/model" drop.`;
+    const curlyEcho = `I’ve been using GPT   for a long time,\nand noticed a “back to normal effort/model” drop.`;
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        // Render echo WITHOUT data-message-role to exercise the text-diff fallback path.
+        shadowChildren.push(createFakeElement("div", { text: curlyEcho }));
+      },
+    });
+    shadowChildren.push(composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: straightDraft,
+      followup: "Follow-up",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 100,
+      verifySendTimeoutMs: 300,
+      replyTimeoutMs: 350,
+      pollIntervalMs: 50,
+      minReplyStablePolls: 2,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: false, code: "timeout", stage: "reply_timeout", sentFirst: true });
+  });
+
+  it("rescues auto send_unverified on existing_thread when real capture receipt arrives and ignores avatar/loading roles", async () => {
+    let userSeq = 0;
+    const send = vi.fn(async method => {
+      if (method === "Target.getTargets") return { targetInfos: [{ targetId: "if-1", type: "iframe", url: "https://cdn.platform.openai.com/chatkit" }] };
+      if (method === "Target.attachToTarget") return { sessionId: "sess-1" };
+      if (method === "Target.detachFromTarget") return {};
+      return {};
+    });
+    const evaluate = vi.fn(async (_expr, target) => {
+      if (target === "main-1") {
+        return {
+          ok: true, chatFound: true, chatVisible: true, hasShadowRoot: true,
+          hasIframe: true, iframeSrc: "https://cdn.platform.openai.com/chatkit", iframeSameOrigin: false,
+          hasSendUserMessage: false, url: "https://help.openai.com/zh-hans-cn",
+        };
+      }
+      setTimeout(() => { userSeq++; }, 30);
+      return { ok: false, code: "not_verified", stage: "send_unverified", enteredVia: "existing_thread", sentAttempted: true, threadId: "500VU00001Le6baYAB" };
+    });
+    const rescued = await runAppealDomAction(
+      { type: "auto", draft: "Draft", followup: "Follow", frameDiscoverMs: 0, sendReceiptWaitMs: 400 },
+      { send, evaluate, mainSessionId: "main-1", getUserMessageSeq: () => userSeq }
+    );
+    expect(rescued).toMatchObject({ ok: true, stage: "followed_up", verified: true, verifiedBy: "capture" });
+
+    // Avatar / loading testIds must NOT count as user/assistant message bubbles.
+    const avatarOnly = createFakeElement("div", { text: "Me", attrs: { "data-testid": "user-avatar" } });
+    const loadingOnly = createFakeElement("div", { text: "Thinking...", attrs: { "data-testid": "assistant-loading" } });
+    const composer = createFakeElement("textarea");
+    const sendBtn = createFakeElement("button", { text: "Send", onClick: () => { composer.value = ""; } });
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: [avatarOnly, loadingOnly, composer, sendBtn] })] });
+    const fakeSend = await performAppealDomAction({
+      type: "fill_send", text: "Hello", expandTimeoutMs: 0, loadTimeoutMs: 100, verifySendTimeoutMs: 250, sendWaitMs: 0,
+    });
+    expect(fakeSend).toMatchObject({ ok: false, stage: "send_unverified" });
+  });
+
+  it("sync visits all discovered preferredThreadIds instead of stopping at the first, and handles duplicate truncated titles", async () => {
+    const visited = [];
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea");
+    const sendBtn = createFakeElement("button", { text: "Send" });
+    const historyBtn = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        shadowChildren.length = 0;
+        const header = createFakeElement("h4", { text: "Older" });
+        const t1 = createFakeElement("button", {
+          text: "First ticket 500VU00001Le6baYAB",
+          onClick: () => {
+            visited.push("t1");
+            shadowChildren.length = 0;
+            shadowChildren.push(createFakeElement("div", { text: "Msg 1", attrs: { "data-message-role": "assistant" } }), historyBtn, composer, sendBtn);
+          },
+        });
+        const t2 = createFakeElement("button", {
+          text: "Second ticket 500VU00001LdjaEYAR",
+          onClick: () => {
+            visited.push("t2");
+            shadowChildren.length = 0;
+            shadowChildren.push(createFakeElement("div", { text: "Msg 2", attrs: { "data-message-role": "assistant" } }), historyBtn, composer, sendBtn);
+          },
+        });
+        shadowChildren.push(createFakeElement("div", { children: [header, t1, t2] }));
+      },
+    });
+    shadowChildren.push(historyBtn, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const syncRes = await performAppealDomAction({
+      type: "sync",
+      preferredThreadIds: ["500VU00001Le6baYAB", "500VU00001LdjaEYAR"],
+      expandTimeoutMs: 0,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      syncThreadWaitMs: 300,
+      minBlankSettleMs: 0,
+    });
+    expect(syncRes.ok).toBe(true);
+    expect(visited).toEqual(["t1", "t2"]);
+
+    // Duplicate truncated titles without threadId must BOTH be visited by sync.
+    const dupVisited = [];
+    const dupKids = [];
+    const dupHist = createFakeElement("button", {
+      text: "Chat history",
+      onClick: () => {
+        dupKids.length = 0;
+        const header = createFakeElement("h4", { text: "Older" });
+        const a = createFakeElement("button", {
+          text: "I use Codex on desktop...",
+          onClick: () => {
+            dupVisited.push("a");
+            dupKids.length = 0;
+            dupKids.push(createFakeElement("div", { text: "Reply A", attrs: { "data-message-role": "assistant" } }), dupHist, composer, sendBtn);
+          },
+        });
+        const b = createFakeElement("button", {
+          text: "I use Codex on desktop...",
+          onClick: () => {
+            dupVisited.push("b");
+            dupKids.length = 0;
+            dupKids.push(createFakeElement("div", { text: "Reply B", attrs: { "data-message-role": "assistant" } }), dupHist, composer, sendBtn);
+          },
+        });
+        dupKids.push(createFakeElement("div", { children: [header, a, b] }));
+      },
+    });
+    dupKids.push(dupHist, composer, sendBtn);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren: dupKids })] });
+    const dupSync = await performAppealDomAction({
+      type: "sync",
+      expandTimeoutMs: 0,
+      historyWaitMs: 300,
+      threadOpenTimeoutMs: 300,
+      syncThreadWaitMs: 300,
+      minBlankSettleMs: 0,
+    });
+    expect(dupSync.ok).toBe(true);
+    expect(dupVisited).toEqual(["a", "b"]);
+  });
+
+  it("ignores words like thinking/typing inside real assistant reply text", async () => {
+    const shadowChildren = [];
+    const composer = createFakeElement("textarea");
+    const assistant = createFakeElement("div", { text: "", attrs: { "data-message-role": "assistant" } });
+    let sends = 0;
+    const sendBtn = createFakeElement("button", {
+      text: "Send",
+      onClick: () => {
+        sends++;
+        shadowChildren.push(createFakeElement("div", { text: composer.value, attrs: { "data-message-role": "user" } }));
+        if (sends === 1) {
+          setTimeout(() => {
+            assistant.innerText = "I am thinking about your coding workflow and typing up a detailed response now.";
+          }, 40);
+        }
+      },
+    });
+    shadowChildren.push(composer, sendBtn, assistant);
+    installPage({ bodyChildren: [createFakeElement("openai-chatkit", { shadowChildren })] });
+
+    const res = await performAppealDomAction({
+      type: "auto",
+      draft: "Draft message",
+      followup: "Follow-up after reply containing thinking",
+      expandTimeoutMs: 0,
+      loadTimeoutMs: 100,
+      verifySendTimeoutMs: 300,
+      replyTimeoutMs: 800,
+      pollIntervalMs: 50,
+      minReplyStablePolls: 2,
+      escalateWaitMs: 0,
+      sendWaitMs: 0,
+    });
+    expect(res).toMatchObject({ ok: true, stage: "followed_up", verified: true });
+    expect(sends).toBe(2);
   });
 
   it("keeps inspectAppealPage and performAppealDomAction self-contained for browser evaluation", () => {

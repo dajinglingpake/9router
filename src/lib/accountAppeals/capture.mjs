@@ -12,7 +12,7 @@ export function installAppealCapture() {
     let body;
     try {
       const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url, location.href);
-      if (account && url.origin === "https://support.api.openai.com" && url.pathname === "/api/v1/chatkit") {
+      if (account && url.origin === "https://support.api.openai.com" && url.pathname.replace(/\/+$/, "") === "/api/v1/chatkit") {
         // Clone before fetch consumes Request bodies; ChatKit may use either fetch signature.
         body = typeof init?.body === "string" ? Promise.resolve(init.body) : input instanceof Request ? input.clone().text().catch(() => null) : null;
       }
@@ -82,8 +82,9 @@ export function normalizeAppealMessage(item, fallbackThreadId, complete = true) 
   return { id: item.id, threadId, role: item.type === "user_message" ? "user" : "support", createdAt: timestamp(item.created_at), text: content.slice(0, 100_000), truncated: content.length > 100_000 || !!item.captureTruncated, complete: complete || item.type === "user_message" };
 }
 
-export function createAppealCollector(onMessage, onError = () => {}) {
+export function createAppealCollector(onMessage, onError = () => {}, options = {}) {
   const pending = new Map();
+  const onThreadList = typeof options?.onThreadList === "function" ? options.onThreadList : null;
   let snapshotId = 0;
   const accept = (item, threadId, complete = true) => {
     const message = normalizeAppealMessage(item, threadId, complete);
@@ -94,6 +95,21 @@ export function createAppealCollector(onMessage, onError = () => {}) {
     if (packet?.error) { onError("客服对话读取中断，已保存的消息仍可查看。"); return; }
     const value = packet?.payload;
     if (!value || typeof value !== "object") return;
+    if (packet.requestType === "threads.list" && onThreadList) {
+      const list = Array.isArray(value.data) ? value.data : Array.isArray(value.threads?.data) ? value.threads.data : null;
+      if (!list) return;
+      const threads = list
+        .filter(entry => validId(entry?.id))
+        .slice(0, 100)
+        .map(entry => ({
+          id: entry.id,
+          title: typeof entry.title === "string" ? entry.title.slice(0, 200) : "",
+          status: typeof entry.status === "string" ? entry.status.slice(0, 40) : typeof entry.status?.type === "string" ? entry.status.type.slice(0, 40) : "",
+          createdAt: timestamp(entry.created_at),
+        }));
+      onThreadList(threads);
+      return;
+    }
     const threadId = value.thread?.id || value.thread_id || packet.threadId;
     if (["thread.item.added", "thread.item.done", "thread.item.replaced"].includes(value.type)) {
       const message = accept(value.item, threadId, value.type !== "thread.item.added");

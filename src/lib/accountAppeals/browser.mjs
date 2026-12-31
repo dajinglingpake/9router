@@ -284,14 +284,32 @@ export async function performAppealDomAction(action = {}) {
   const duplicatePattern = /open\s+existing\s+thread|existing\s+thread|duplicate(\s+ticket|\s+thread)?|already\s+have\s+an?\s+(open\s+)?(thread|ticket|conversation)|已有工单|重复工单|现有对话|打开现有工单/i;
   const closedPattern = /\b(closed|resolved|archived|ended|completed|cancelled|canceled|solved)\b|已关闭|已解决|已结束|已归档|已完成|已结单/i;
   const openStatusPattern = /\b(open|active|in\s*progress|waiting|pending|assigned|escalated)\b|处理中|进行中|待回复|等待中|已转人工|未关闭/i;
+  const caseIdPattern = /\b(500[A-Za-z0-9]{12,18})\b/;
+  const bareCaseIdPattern = /^500[A-Za-z0-9]{12,18}$/;
+  const groupHeaderPattern = /^(today|yesterday|last\s+\d+\s+days?|previous\s+\d+\s+days?|last\s+week|last\s+month|earlier|older|this\s+week|this\s+month|今天|昨天|最近\s*\d+\s*天|上周|上个月|更早|更早之前|本周|本月)$/i;
+  const emptyHistoryPattern = /(no\s+(conversations?|chats?|history|threads?|messages?)|nothing\s+here\s+yet|暂无对话|暂无历史|暂无记录|没有历史对话)/i;
   const newThreadPatterns = [
     /new\s+(conversation|chat|thread|message|inquiry)/i,
     /start\s+(a\s+)?(new\s+)?(conversation|chat|thread)/i,
     /send\s+us\s+a\s+message/i,
-    /ask\s+(a\s+)?question/i,
+    /ask\s+(a\s+)?(support\s+)?question/i,
     /contact\s+support/i,
     /新建对话/i, /新对话/i, /发起新对话/i, /开始对话/i, /开始新对话/i, /联系支持/i, /发起咨询/i,
   ];
+  const historyButtonPatterns = [
+    /\bchat\s+history\b/i,
+    /\bconversation\s+history\b/i,
+    /\bprevious\s+(conversations?|chats?|threads?)\b/i,
+    /\bpast\s+(conversations?|chats?|threads?)\b/i,
+    /^history$/i,
+    /^messages$/i,
+    /^conversations$/i,
+    /聊天记录/i, /历史记录/i, /历史对话/i, /会话历史/i, /^对话$/i, /^消息$/i,
+  ];
+  const backButtonPatterns = [/^back$/i, /^返回$/i, /back\s+to\s+(chat\s+)?history/i, /back\s+to\s+list/i, /返回历史/i];
+  const preferredThreadIds = Array.isArray(action.preferredThreadIds)
+    ? action.preferredThreadIds.filter(id => typeof id === "string" && id.trim())
+    : [];
   const openExistingPatterns = [
     /open\s+existing\s+thread/i, /open\s+existing/i, /existing\s+thread/i,
     /打开现有工单/i, /打开已有工单/i, /已有工单/i, /查看现有对话/i, /继续现有对话/i,
@@ -374,14 +392,133 @@ export async function performAppealDomAction(action = {}) {
     try { return new URL(raw, typeof location !== "undefined" ? location.href : "https://help.openai.com").origin; }
     catch { return String(raw || "unknown"); }
   };
+  const isComposerNode = node => {
+    if (!node) return false;
+    if (matches(node, "textarea,input,[contenteditable='true'],[contenteditable='']")) return true;
+    return node.getAttribute?.("role") === "textbox";
+  };
+  const insideComposer = node => {
+    let cur = node;
+    while (cur) {
+      if (isComposerNode(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
   const findComposer = () => nodes().find(node => {
     if (matches(node, "textarea") && !isDisabled(node)) return true;
     if (matches(node, "[contenteditable='true'], [contenteditable='']")) return true;
     const role = node.getAttribute?.("role");
     return role === "textbox" && !/search|搜索/i.test(textOf(node)) && !isDisabled(node);
   });
+  const collectNonComposerText = (scope = chat) => {
+    const out = [];
+    const seen = new Set();
+    for (const node of all(scope)) {
+      if (!visible(node) || insideComposer(node)) continue;
+      if (node.childNodes?.length) {
+        let direct = "";
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3) direct += child.textContent || "";
+        }
+        const trimmed = direct.trim();
+        if (trimmed && !seen.has(trimmed)) { seen.add(trimmed); out.push(trimmed); }
+        continue;
+      }
+      const kids = node.children;
+      if (kids && kids.length > 0) continue;
+      const raw = String(node.innerText || node.textContent || "").trim();
+      if (raw && !seen.has(raw)) { seen.add(raw); out.push(raw); }
+    }
+    return out.join(" ").replace(/\s+/g, " ").trim().slice(0, 500_000);
+  };
+  const normalizeText = value => String(value || "")
+    .replace(/[\u2018\u2019\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u2033]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  const messageSnippet = value => {
+    const normalized = normalizeText(value);
+    if (!normalized) return "";
+    return normalized.length > 48 ? normalized.slice(0, 48).trim() : normalized;
+  };
+  const getRoleNodes = roleName => nodes().filter(node => {
+    if (insideComposer(node)) return false;
+    const role = String(node.getAttribute?.("data-message-role") || node.getAttribute?.("data-role") || node.getAttribute?.("data-author") || "").toLowerCase();
+    const testId = String(node.getAttribute?.("data-testid") || "");
+    const cls = String(node.getAttribute?.("class") || "");
+    if (/(avatar|icon|loading|spinner|typing|skeleton|status|header|label|badge)/i.test(`${testId} ${cls}`)) return false;
+    const testIdPattern = roleName === "assistant"
+      ? /(?:^|[-_])assistant(?:[-_](?:message|msg|bubble|turn))?$/i
+      : /(?:^|[-_])user(?:[-_](?:message|msg|bubble|turn))?$/i;
+    const clsPattern = roleName === "assistant" ? /\bassistant[-_](?:message|msg|bubble)\b/i : /\buser[-_](?:message|msg|bubble)\b/i;
+    return role === roleName || testIdPattern.test(testId) || clsPattern.test(cls);
+  });
+  const isInsideMessageBubble = node => {
+    let cur = node;
+    while (cur) {
+      const role = String(cur.getAttribute?.("data-message-role") || cur.getAttribute?.("data-role") || cur.getAttribute?.("data-author") || "").toLowerCase();
+      const cls = String(cur.getAttribute?.("class") || "");
+      if (role === "user" || role === "assistant" || /\b(user|assistant)[-_](message|msg|bubble)\b/i.test(cls)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const isThreadLoading = () => nodes().some(node => {
+    if (insideComposer(node) || isInsideMessageBubble(node)) return false;
+    if (node.getAttribute?.("aria-busy") === "true") return true;
+    if (node.getAttribute?.("role") === "progressbar") return true;
+    const testId = String(node.getAttribute?.("data-testid") || "");
+    const cls = String(node.getAttribute?.("class") || "");
+    if (/(loading|spinner|skeleton)/i.test(`${testId} ${cls}`)) return true;
+    const kids = node.children;
+    if (kids && kids.length > 0) return false;
+    const txt = String(node.innerText || node.textContent || "").trim();
+    return txt.length > 0 && txt.length <= 32 && /^(loading|fetching|please\s+wait|加载中|正在加载|请稍候)[.…\s]*$/i.test(txt);
+  });
+  const getUserSnapshot = () => {
+    const userNodes = getRoleNodes("user");
+    return { count: userNodes.length, text: userNodes.map(n => (n.innerText || n.textContent || "").trim()).join("\n").trim() };
+  };
+  const getAssistantSnapshot = () => {
+    const assistantNodes = getRoleNodes("assistant");
+    return { count: assistantNodes.length, text: assistantNodes.map(n => (n.innerText || n.textContent || "").trim()).join("\n").trim() };
+  };
+  const stripUiChrome = (text, extraLabels = []) => {
+    let out = String(text || "").replace(/\s+/g, " ").trim();
+    for (const label of extraLabels) {
+      const target = String(label || "").trim();
+      if (target) out = out.split(target).join(" ");
+    }
+    out = out
+      .replace(/\b500[A-Za-z0-9]{12,18}\b/g, " ")
+      .replace(/\b(ask a support question|chat history|conversation history|new conversation|new chat|send message|send|back|loading|thinking|sending|generating|today|yesterday|last \d+ days?|previous \d+ days?|last week|last month|earlier|older|just now|close|minimize|escalate)\b/gi, " ")
+      .replace(/(聊天记录|历史记录|历史对话|新建对话|发送消息|发送|返回|加载中|正在加载|正在思考|正在生成|发送中|刚刚|今天|昨天|最近\s*\d+\s*天|上周|上个月|更早之前|更早|关闭|最小化|转人工)/g, " ")
+      .replace(/\b\d{1,2}:\d{2}\b/g, " ")
+      .replace(/[+•·.…—–\-_:;,.!?()[\]{}'"]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return out;
+  };
+  const isThreadBlank = (threadLabel = "", threadId = "") => {
+    if (getUserSnapshot().count > 0 || getAssistantSnapshot().count > 0) return false;
+    const raw = collectNonComposerText(chat);
+    const cleaned = stripUiChrome(raw, [threadLabel, threadId]);
+    return cleaned.length < 6;
+  };
   const findButtons = () => nodes().filter(item => matches(item, "button,[role='button'],a") && !isDisabled(item));
   const findButton = patterns => findButtons().find(item => matchesAnyLabel(item, patterns));
+  const findHistoryButton = () => nodes().filter(item => matches(item, "button,[role='button'],[role='tab']") && !isDisabled(item)).find(item => {
+    if (item.getAttribute?.("data-thread-id") !== null) return false;
+    const parts = labelPartsOf(item);
+    if (parts.some(p => /close|minimize|new\s+(chat|conversation|thread)|clear|delete|关闭|最小化|新建|清空|删除/i.test(p))) return false;
+    return matchesAnyLabel(item, historyButtonPatterns);
+  }) || null;
+  const findBackButton = () => findButton(backButtonPatterns);
   const findSendButton = () => {
     const buttons = findButtons();
     const byPattern = buttons.find(item => {
@@ -415,38 +552,96 @@ export async function performAppealDomAction(action = {}) {
     node.click?.();
     return true;
   };
+  const threadIdOf = item => {
+    const direct = item?.getAttribute?.("data-thread-id");
+    if (direct && String(direct).trim()) return String(direct).trim();
+    const container = item?.closest?.("[data-thread-id]");
+    const parentId = container?.getAttribute?.("data-thread-id");
+    if (parentId && String(parentId).trim()) return String(parentId).trim();
+    const combined = `${shortTextOf(item)} ${String(item?.getAttribute?.("href") || "")} ${String(item?.getAttribute?.("data-testid") || "")}`;
+    const match = combined.match(caseIdPattern);
+    return match ? match[1] : "";
+  };
+  const threadLabelOf = item => {
+    const container = item?.closest?.("[role='listitem'],li,[data-thread-id]") || item?.parentElement || item;
+    return shortTextOf(item).trim() || shortTextOf(container).trim();
+  };
+  const hasGroupHeaderContext = item => {
+    if (isInsideMessageBubble(item) || item.closest?.("[role='log']")) return false;
+    const headingTag = node => {
+      const tag = String(node?.tagName || "").toUpperCase();
+      return /^(H[1-6]|DIV|P|SPAN|DT|LEGEND)$/.test(tag) || node?.getAttribute?.("role") === "heading";
+    };
+    let cur = item;
+    for (let depth = 0; cur && depth < 4; depth++) {
+      let prev = cur.previousElementSibling;
+      for (let sib = 0; prev && sib < 3; sib++) {
+        if (headingTag(prev) && !isInsideMessageBubble(prev)) {
+          const text = String(prev.innerText || prev.textContent || "").trim();
+          if (text && text.length <= 40 && groupHeaderPattern.test(text)) return true;
+        }
+        prev = prev.previousElementSibling;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent !== chat && !isInsideMessageBubble(parent)) {
+        const firstChild = parent.children?.[0];
+        if (firstChild && firstChild !== cur && headingTag(firstChild) && !isInsideMessageBubble(firstChild)) {
+          const text = String(firstChild.innerText || firstChild.textContent || "").trim();
+          if (text && text.length <= 40 && groupHeaderPattern.test(text)) return true;
+        }
+      }
+      cur = parent;
+    }
+    return false;
+  };
   const findThreadCandidates = () => {
     const faqHrefPattern = /\/(articles|collections|sections|docs|hc)\//i;
     const faqLabelPattern = /^(how\s+to|faq|help\s+article|learn\s+more|read\s+more|guide|pricing|billing\s+faq|documentation|privacy|terms|status|changelog|如何|常见问题|帮助文章|了解更多|查看详情|使用指南|定价|条款|隐私)/i;
-    const dateBadgePattern = /\b(\d+[mhdw]\s*ago|yesterday|today|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b|\d+\s*(分钟|小时|天)前|昨天|今天|\d{1,2}[:/]\d{2}/i;
+    const dateBadgePattern = /\b(\d+[mhdw]\s*ago|yesterday|today|last\s+\d+\s+days?|previous\s+\d+\s+days?|last\s+week|last\s+month|earlier|older|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b|\d+\s*(分钟|小时|天)前|昨天|今天|最近\s*\d+\s*天|上周|上个月|更早之前|更早|\d{1,2}[:/]\d{2}/i;
+    const historyBtn = findHistoryButton();
     const allVisible = nodes();
     const candidates = allVisible.filter(item => {
-      if (!matches(item, "button,[role='button'],a,[role='listitem'],li,[data-thread-id]")) return false;
+      if (item === historyBtn || insideComposer(item)) return false;
+      if (!matches(item, "button,[role='button'],a,[role='listitem'],li,[role='option'],[role='menuitem'],[data-thread-id]")) return false;
       if (isDisabled(item)) return false;
       const href = String(item.getAttribute?.("href") || "");
       if (href && faqHrefPattern.test(href)) return false;
       const parts = labelPartsOf(item);
       const label = shortTextOf(item).trim();
       if (!label || label.length < 3) return false;
+      if (groupHeaderPattern.test(label)) return false;
       if (parts.some(p => faqLabelPattern.test(p))) return false;
       if (matchesAnyLabel(item, newThreadPatterns)) return false;
       if (matchesAnyLabel(item, openExistingPatterns)) return false;
       if (matchesAnyLabel(item, sendButtonPatterns)) return false;
       if (matchesAnyLabel(item, escalatePatterns)) return false;
+      if (matchesAnyLabel(item, historyButtonPatterns)) return false;
+      if (matchesAnyLabel(item, backButtonPatterns)) return false;
       if (matchesAnyLabel(item, [/^(close|minimize|back|menu|settings|search|home|help|faq|history|messages|conversations|关闭|最小化|返回|菜单|设置|搜索|首页|帮助|历史|消息|对话)$/i])) return false;
       const testId = String(item.getAttribute?.("data-testid") || "");
-      const hasExplicitId = item.getAttribute?.("data-thread-id") !== null || /thread|conversation|ticket|case/i.test(testId);
-      const inThreadContainer = !!item.closest?.("[data-testid*='thread' i],[data-testid*='conversation' i],[aria-label*='conversation' i],[aria-label*='thread' i],[aria-label*='recent' i],[aria-label*='对话'],[aria-label*='工单']");
+      const hasExplicitId = item.getAttribute?.("data-thread-id") !== null || /thread|conversation|ticket|case/i.test(testId) || caseIdPattern.test(label);
+      const inThreadContainer = !!item.closest?.("[data-testid*='thread' i],[data-testid*='conversation' i],[data-testid*='history' i],[aria-label*='conversation' i],[aria-label*='thread' i],[aria-label*='history' i],[aria-label*='recent' i],[aria-label*='对话'],[aria-label*='工单'],[aria-label*='历史']");
       const container = item.closest?.("[role='listitem'],li,[data-thread-id]") || item.parentElement || item;
       const contextText = shortTextOf(container).trim() || label;
       const hasStatus = openStatusPattern.test(contextText) || closedPattern.test(contextText);
       const inListWithDate = !!(item.closest?.("[role='list'],ul,ol") && dateBadgePattern.test(contextText));
-      return hasExplicitId || inThreadContainer || hasStatus || inListWithDate;
+      const inGroupedHistory = hasGroupHeaderContext(item);
+      return hasExplicitId || inThreadContainer || hasStatus || inListWithDate || inGroupedHistory;
     });
     const unique = candidates.filter(item => !candidates.some(other => other !== item && item.contains?.(other)));
     const rowText = item => {
       const container = item.closest?.("[role='listitem'],li,[data-thread-id]") || item.parentElement || item;
       return shortTextOf(container).trim() || shortTextOf(item).trim();
+    };
+    const priorityOf = item => {
+      const id = threadIdOf(item);
+      const label = threadLabelOf(item);
+      const isPreferred = id && preferredThreadIds.includes(id);
+      const isBareId = bareCaseIdPattern.test(label);
+      if (isPreferred && !isBareId) return 0;
+      if (isPreferred) return 1;
+      if (!isBareId) return 2;
+      return 3;
     };
     const open = [];
     const closed = [];
@@ -455,7 +650,11 @@ export async function performAppealDomAction(action = {}) {
       if (closedPattern.test(text)) closed.push(item);
       else open.push(item);
     }
-    return { open, closed };
+    const stableSortByPriority = list => list
+      .map((item, index) => ({ item, index, priority: priorityOf(item) }))
+      .sort((a, b) => a.priority - b.priority || a.index - b.index)
+      .map(entry => entry.item);
+    return { open: stableSortByPriority(open), closed: stableSortByPriority(closed) };
   };
   const diagnostics = (extra = {}) => {
     const { open, closed } = findThreadCandidates();
@@ -487,6 +686,11 @@ export async function performAppealDomAction(action = {}) {
       return { ok: false, code: "manual_intervention", stage: "login_expired", reason: "检测到账号登录失效提示（stage=login_expired），请人工处理。", diagnostics: diagnostics() };
     }
     return null;
+  };
+  const readComposerValue = composer => {
+    if (!composer) return "";
+    if (matches(composer, "[contenteditable='true'], [contenteditable='']")) return String(composer.textContent || "");
+    return String(composer.value || "");
   };
   const setComposer = value => {
     const composer = findComposer();
@@ -524,7 +728,9 @@ export async function performAppealDomAction(action = {}) {
       composer.dispatchEvent?.(new EventCtor("input", { bubbles: true }));
     }
     if (EventCtor) composer.dispatchEvent?.(new EventCtor("change", { bubbles: true }));
-    return true;
+    const actual = readComposerValue(composer).trim();
+    const target = String(value || "").trim();
+    return !target || actual === target || actual.includes(messageSnippet(target));
   };
   const submitViaEnter = composer => {
     if (!composer || typeof KeyboardEvent !== "function") return false;
@@ -534,55 +740,107 @@ export async function performAppealDomAction(action = {}) {
     composer.dispatchEvent?.(new KeyboardEvent("keyup", init));
     return true;
   };
+  const verifyDelivery = async (value, beforeUser, beforeAssistant, beforeNonComposer) => {
+    const snippet = messageSnippet(value);
+    const beforeHasSnippet = snippet && normalizeText(beforeNonComposer).includes(snippet);
+    const verifyTimeoutMs = Math.max(0, Math.min(12_000, Number(action.verifySendTimeoutMs ?? 4_500)));
+    const verifyDeadline = Date.now() + verifyTimeoutMs;
+    while (Date.now() <= verifyDeadline) {
+      const gate = failIfBlocked();
+      if (gate) return { gate };
+      const afterUser = getUserSnapshot();
+      const afterAssistant = getAssistantSnapshot();
+      if (afterUser.count > beforeUser.count) return { verified: true, verifiedBy: "user_bubble_count" };
+      if (snippet && afterUser.text && normalizeText(afterUser.text).includes(snippet) && !normalizeText(beforeUser.text).includes(snippet)) {
+        return { verified: true, verifiedBy: "user_bubble_text" };
+      }
+      if (afterAssistant.count > beforeAssistant.count) return { verified: true, verifiedBy: "assistant_reply" };
+      if (snippet && !beforeHasSnippet && normalizeText(collectNonComposerText(chat)).includes(snippet)) {
+        return { verified: true, verifiedBy: "conversation_text" };
+      }
+      if (Date.now() >= verifyDeadline) break;
+      await wait(150);
+    }
+    return { verified: false };
+  };
   const send = async value => {
+    const beforeUser = getUserSnapshot();
+    const beforeAssistant = getAssistantSnapshot();
+    const beforeNonComposer = collectNonComposerText(chat);
     if (!inFrame && typeof chat.focusComposer === "function") {
       try { await chat.focusComposer(); } catch { /* focusComposer is optional across ChatKit versions. */ }
     }
-    if (!setComposer(value)) {
+    let method = null;
+    if (!findComposer()) {
       const crossOrigin = !inFrame && getCrossOriginIframe();
       if (action.allowImperative !== false && !inFrame && typeof chat.sendUserMessage === "function") {
         await chat.sendUserMessage({ text: value });
-        return { ok: true, method: "sendUserMessage" };
-      }
-      if (crossOrigin) {
+        method = "sendUserMessage";
+      } else if (crossOrigin) {
         const d = diagnostics();
         return {
           ok: false, code: "not_ready", stage: "iframe_inaccessible",
           reason: `客服挂件内部为跨域 iframe 且未能直接定位输入框（stage=iframe_inaccessible；${diagText(d)}），请人工检查。`,
           diagnostics: d,
         };
+      } else {
+        const d = diagnostics();
+        return {
+          ok: false, code: "not_ready", stage: "composer_not_found",
+          reason: `找不到客服输入框（stage=composer_not_found；${diagText(d)}），请人工检查。`,
+          diagnostics: d,
+        };
       }
+    } else {
+      if (!setComposer(value)) {
+        const d = diagnostics();
+        return {
+          ok: false, code: "not_ready", stage: "composer_fill_failed",
+          reason: `客服输入框填入文案失败（stage=composer_fill_failed；${diagText(d)}），请人工检查。`,
+          diagnostics: d,
+        };
+      }
+      const sendDeadline = Date.now() + Math.max(0, Math.min(2000, Number(action.sendWaitMs ?? 600)));
+      let sendButton = findSendButton();
+      while (!sendButton && Date.now() < sendDeadline) {
+        await wait(100);
+        sendButton = findSendButton();
+      }
+      if (sendButton) {
+        sendButton.click?.();
+        method = "button";
+      } else if (action.allowImperative !== false && !inFrame && typeof chat.sendUserMessage === "function") {
+        await chat.sendUserMessage({ text: value });
+        method = "sendUserMessage";
+      } else {
+        const composer = findComposer();
+        if (composer && action.allowEnterFallback === true && submitViaEnter(composer)) {
+          method = "enter";
+        } else {
+          const d = diagnostics();
+          return {
+            ok: false, code: "not_ready", stage: "send_button_not_found",
+            reason: `已填入客服输入框，但找不到可用发送按钮（stage=send_button_not_found；${diagText(d)}），请人工检查。`,
+            diagnostics: d,
+          };
+        }
+      }
+    }
+    if (action.verifySend === false) {
+      return { ok: true, method, verified: true, verifiedBy: "skipped" };
+    }
+    const check = await verifyDelivery(value, beforeUser, beforeAssistant, beforeNonComposer);
+    if (check.gate) return check.gate;
+    if (!check.verified) {
       const d = diagnostics();
       return {
-        ok: false, code: "not_ready", stage: "composer_not_found",
-        reason: `找不到客服输入框（stage=composer_not_found；${diagText(d)}），请人工检查。`,
+        ok: false, code: "not_verified", stage: "send_unverified", method,
+        verified: false, sentAttempted: true,
+        reason: `已触发发送（method=${method}）但未在对话中确认消息出现（stage=send_unverified；${diagText(d)}），已拦截假成功，请人工核查。`,
         diagnostics: d,
       };
     }
-    const sendDeadline = Date.now() + Math.max(0, Math.min(2000, Number(action.sendWaitMs ?? 600)));
-    let sendButton = findSendButton();
-    while (!sendButton && Date.now() < sendDeadline) {
-      await wait(100);
-      sendButton = findSendButton();
-    }
-    if (sendButton) {
-      sendButton.click?.();
-      return { ok: true, method: "button" };
-    }
-    if (action.allowImperative !== false && !inFrame && typeof chat.sendUserMessage === "function") {
-      await chat.sendUserMessage({ text: value });
-      return { ok: true, method: "sendUserMessage" };
-    }
-    const composer = findComposer();
-    if (composer && action.allowEnterFallback === true && submitViaEnter(composer)) {
-      return { ok: true, method: "enter" };
-    }
-    const d = diagnostics();
-    return {
-      ok: false, code: "not_ready", stage: "send_button_not_found",
-      reason: `已填入客服输入框，但找不到可用发送按钮（stage=send_button_not_found；${diagText(d)}），请人工检查。`,
-      diagnostics: d,
-    };
+    return { ok: true, method, verified: true, verifiedBy: check.verifiedBy };
   };
   const escalate = () => clickButton(escalatePatterns);
   const waitForComposerOrDuplicate = async (timeoutMs, { preferComposer = false } = {}) => {
@@ -602,48 +860,172 @@ export async function performAppealDomAction(action = {}) {
     if (preferComposer) return { composer: !!findComposer(), duplicate: hasOpenExistingButton() };
     return { composer: !!findComposer(), duplicate: hasDuplicatePrompt() };
   };
+  const waitForHistoryList = async (timeoutMs) => {
+    const deadline = Date.now() + Math.max(0, Math.min(10_000, Number(timeoutMs ?? 2500)));
+    while (Date.now() <= deadline) {
+      const gate = failIfBlocked();
+      if (gate) return { gate };
+      const list = findThreadCandidates();
+      if (list.open.length > 0 || list.closed.length > 0) return { list };
+      if (emptyHistoryPattern.test(collectNonComposerText(chat))) return { list, empty: true };
+      if (Date.now() >= deadline) break;
+      await wait(200);
+    }
+    return { list: findThreadCandidates(), empty: emptyHistoryPattern.test(collectNonComposerText(chat)) };
+  };
+  const openHistoryPanel = async (timeoutMs) => {
+    const existing = findThreadCandidates();
+    if (existing.open.length > 0 || existing.closed.length > 0) return { opened: true, list: existing };
+    const histBtn = findHistoryButton();
+    if (!histBtn) return { opened: false, list: existing };
+    histBtn.click?.();
+    const waited = await waitForHistoryList(timeoutMs ?? action.historyWaitMs ?? 2500);
+    if (waited.gate) return { gate: waited.gate };
+    return { opened: true, list: waited.list, empty: waited.empty };
+  };
+  const waitForThreadContent = async (threadLabel, threadId, timeoutMs) => {
+    const waitMs = Math.max(0, Math.min(15_000, Number(timeoutMs ?? action.threadContentWaitMs ?? 6_000)));
+    const settleMs = Math.max(0, Math.min(waitMs, Number(action.minBlankSettleMs ?? Math.min(800, waitMs))));
+    const startedAt = Date.now();
+    const deadline = startedAt + waitMs;
+    let blankStablePolls = 0;
+    while (Date.now() <= deadline) {
+      const gate = failIfBlocked();
+      if (gate) return { gate };
+      if (!isThreadBlank(threadLabel, threadId)) return { blank: false, confirmed: true };
+      const loading = isThreadLoading();
+      if (!loading && Date.now() - startedAt >= settleMs) {
+        blankStablePolls++;
+        if (blankStablePolls >= 2) return { blank: true, confirmed: true };
+      } else {
+        blankStablePolls = 0;
+      }
+      if (Date.now() >= deadline) break;
+      await wait(200);
+    }
+    const stillBlank = isThreadBlank(threadLabel, threadId);
+    if (!stillBlank) return { blank: false, confirmed: true };
+    const loading = isThreadLoading();
+    return { blank: true, confirmed: !loading && blankStablePolls >= 2, loading };
+  };
+  const candidateKeyOf = (item, index) => {
+    const id = threadIdOf(item);
+    if (id) return `id:${id}`;
+    return `lbl:${threadLabelOf(item)}#${index}`;
+  };
+  const tryOpenThreads = async ({ includeClosed = false } = {}) => {
+    const skippedBlankThreads = [];
+    const unconfirmedBlankThreads = [];
+    const triedKeys = new Set();
+    let sawOpen = false;
+    const maxAttempts = Math.max(1, Math.min(8, Number(action.maxThreadAttempts ?? 5)));
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const list = findThreadCandidates();
+      const pool = includeClosed ? [...list.open, ...list.closed] : list.open;
+      if (list.open.length > 0) sawOpen = true;
+      const nextIndex = pool.findIndex((item, idx) => {
+        const key = candidateKeyOf(item, idx);
+        return key && !triedKeys.has(key);
+      });
+      if (nextIndex < 0) break;
+      const next = pool[nextIndex];
+      const threadId = threadIdOf(next);
+      const threadLabel = threadLabelOf(next);
+      triedKeys.add(candidateKeyOf(next, nextIndex));
+      next.click?.();
+      const waited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
+      if (waited.gate) return { error: waited.gate };
+      if (waited.duplicate) return { enteredVia: "duplicate", threadId, threadLabel, skippedBlankThreads };
+      if (!waited.composer) {
+        const re = await openHistoryPanel(action.historyWaitMs ?? 1500);
+        if (re.gate) return { error: re.gate };
+        if (!re.opened && findBackButton()) {
+          findBackButton().click?.();
+          await wait(300);
+        }
+        continue;
+      }
+      const content = await waitForThreadContent(threadLabel, threadId, action.threadContentWaitMs ?? 6_000);
+      if (content.gate) return { error: content.gate };
+      if (content.blank) {
+        const entry = { threadId: threadId || null, label: threadLabel.slice(0, 120), confirmed: !!content.confirmed, loading: !!content.loading };
+        if (content.confirmed) skippedBlankThreads.push(entry);
+        else unconfirmedBlankThreads.push(entry);
+        const re = await openHistoryPanel(action.historyWaitMs ?? 1500);
+        if (re.gate) return { error: re.gate };
+        if (!re.opened && findBackButton()) {
+          findBackButton().click?.();
+          await wait(300);
+          const reAfterBack = await openHistoryPanel(action.historyWaitMs ?? 1500);
+          if (reAfterBack.gate) return { error: reAfterBack.gate };
+        }
+        continue;
+      }
+      return { enteredVia: "existing_thread", threadId, threadLabel, skippedBlankThreads, unconfirmedBlankThreads };
+    }
+    return { enteredVia: null, sawOpen, skippedBlankThreads, unconfirmedBlankThreads };
+  };
   const ensureConversation = async () => {
+    const shouldCheckHistory = action.type === "auto" && action.checkHistory !== false;
     const loadDeadline = Date.now() + Math.max(0, Math.min(15_000, Number(action.loadTimeoutMs ?? 4000)));
     while (Date.now() <= loadDeadline) {
       const gate = failIfBlocked();
       if (gate) return { error: gate };
       if (hasDuplicatePrompt()) return { enteredVia: "duplicate" };
-      if (findComposer()) return { enteredVia: "composer" };
+      if (shouldCheckHistory && findHistoryButton()) break;
       const { open, closed } = findThreadCandidates();
       if (open.length || closed.length || findButton(newThreadPatterns)) break;
+      if (findComposer() && !shouldCheckHistory) return { enteredVia: "composer" };
+      if (findComposer() && !findHistoryButton()) {
+        // Only treat composer as ready when no Chat history toggle is exposed.
+        if (Date.now() + 250 >= loadDeadline) return { enteredVia: "composer" };
+      }
       if (!inFrame && getCrossOriginIframe()) {
-        // Let the caller handle cross-origin iframe via CDP or imperative API.
         return { enteredVia: "cross_origin_iframe" };
       }
       if (Date.now() >= loadDeadline) break;
       await wait(250);
     }
     if (hasDuplicatePrompt()) return { enteredVia: "duplicate" };
-    if (findComposer()) return { enteredVia: "composer" };
-    const { open, closed } = findThreadCandidates();
-    if (open.length > 0) {
-      open[0].click?.();
-      const waited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
-      if (waited.gate) return { error: waited.gate };
-      if (waited.duplicate) return { enteredVia: "duplicate" };
-      if (waited.composer) return { enteredVia: "existing_thread" };
-      // Thread may be read-only/closed; try going back or starting a new conversation.
-      if (findButton(newThreadPatterns)) {
-        clickButton(newThreadPatterns);
-        const newWaited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
-        if (newWaited.gate) return { error: newWaited.gate };
-        if (newWaited.duplicate) return { enteredVia: "duplicate" };
-        if (newWaited.composer) return { enteredVia: "new_thread" };
-      }
-      if (clickButton([/^back$/i, /^返回$/i])) {
-        await wait(400);
-        if (clickButton(newThreadPatterns)) {
-          const backWaited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
-          if (backWaited.gate) return { error: backWaited.gate };
-          if (backWaited.duplicate) return { enteredVia: "duplicate" };
-          if (backWaited.composer) return { enteredVia: "new_thread" };
-        }
-      }
+    // Always open Chat history FIRST for smart/auto when the toggle is visible,
+    // even if ChatKit booted onto a blank "+ Ask a support question..." composer.
+    let historyChecked = false;
+    let skippedBlankThreads = [];
+    let unconfirmedBlankThreads = [];
+    let historySawOpen = false;
+    if (shouldCheckHistory && findHistoryButton()) {
+      historyChecked = true;
+      const hist = await openHistoryPanel(action.historyWaitMs ?? 2500);
+      if (hist.gate) return { error: hist.gate };
+      const attempt = await tryOpenThreads({ includeClosed: false });
+      if (attempt.error) return { error: attempt.error };
+      skippedBlankThreads = attempt.skippedBlankThreads || [];
+      unconfirmedBlankThreads = attempt.unconfirmedBlankThreads || [];
+      historySawOpen = !!attempt.sawOpen;
+      if (attempt.enteredVia) return attempt;
+    }
+    const existingList = findThreadCandidates();
+    if (existingList.open.length > 0 && !historyChecked) {
+      const attempt = await tryOpenThreads({ includeClosed: false });
+      if (attempt.error) return { error: attempt.error };
+      skippedBlankThreads = [...skippedBlankThreads, ...(attempt.skippedBlankThreads || [])];
+      unconfirmedBlankThreads = [...unconfirmedBlankThreads, ...(attempt.unconfirmedBlankThreads || [])];
+      historySawOpen = historySawOpen || !!attempt.sawOpen;
+      if (attempt.enteredVia) return attempt;
+    }
+    // Never silently open a duplicate new thread if an existing open thread was still loading
+    // or timed out before we could confirm it is genuinely blank.
+    if (unconfirmedBlankThreads.length > 0) {
+      const d = diagnostics();
+      return {
+        error: {
+          ok: false, code: "not_ready", stage: "thread_loading_timeout",
+          reason: `检测到开放工单但内容仍在加载或超时未确认是否为空（stage=thread_loading_timeout；${diagText(d)}），为防止重复新建工单已安全停止，请人工核查。`,
+          diagnostics: { ...d, unconfirmedBlankThreads },
+        },
+      };
+    }
+    if (historySawOpen && skippedBlankThreads.length === 0 && !findComposer()) {
       const d = diagnostics();
       return {
         error: {
@@ -656,8 +1038,8 @@ export async function performAppealDomAction(action = {}) {
     if (clickButton(newThreadPatterns)) {
       const waited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
       if (waited.gate) return { error: waited.gate };
-      if (waited.duplicate) return { enteredVia: "duplicate" };
-      if (waited.composer) return { enteredVia: "new_thread" };
+      if (waited.duplicate) return { enteredVia: "duplicate", skippedBlankThreads };
+      if (waited.composer) return { enteredVia: "new_thread", skippedBlankThreads };
       const d = diagnostics();
       return {
         error: {
@@ -667,26 +1049,23 @@ export async function performAppealDomAction(action = {}) {
         },
       };
     }
-    // Some ChatKit Home layouts place the thread list behind a "Messages" / "消息" tab.
-    if (clickButton([/^messages$/i, /^conversations$/i, /^消息$/i, /^对话$/i, /^历史对话$/i])) {
-      await wait(500);
-      const retryCandidates = findThreadCandidates();
-      if (retryCandidates.open.length > 0) {
-        retryCandidates.open[0].click?.();
-        const waited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
+    // If a brand-new account opened an empty Chat history panel with no "New conversation"
+    // button, close/back out of the history panel to return to the composer.
+    if (historyChecked && !findComposer()) {
+      const backBtn = findBackButton() || findButton([/^close$/i, /^关闭$/i, /close\s+history/i, /关闭历史/i]) || findHistoryButton();
+      if (backBtn) {
+        backBtn.click?.();
+        const waited = await waitForComposerOrDuplicate(Math.min(4000, action.threadOpenTimeoutMs ?? 4000));
         if (waited.gate) return { error: waited.gate };
-        if (waited.duplicate) return { enteredVia: "duplicate" };
-        if (waited.composer) return { enteredVia: "existing_thread" };
-      }
-      if (clickButton(newThreadPatterns)) {
-        const waited = await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 8000);
-        if (waited.gate) return { error: waited.gate };
-        if (waited.duplicate) return { enteredVia: "duplicate" };
-        if (waited.composer) return { enteredVia: "new_thread" };
+        if (waited.duplicate) return { enteredVia: "duplicate", skippedBlankThreads };
+        if (waited.composer) return { enteredVia: "new_thread", skippedBlankThreads };
       }
     }
+    if (findComposer()) {
+      return { enteredVia: historyChecked ? "new_thread" : "composer", skippedBlankThreads };
+    }
     const d = diagnostics();
-    if (open.length || closed.length || d.hasNewThreadButton) {
+    if (existingList.open.length || existingList.closed.length || d.hasNewThreadButton || historySawOpen) {
       return {
         error: {
           ok: false, code: "not_ready", stage: "thread_list_stuck",
@@ -712,6 +1091,75 @@ export async function performAppealDomAction(action = {}) {
     if (gate) return gate;
     return { ok: true, stage: "inspected", diagnostics: diagnostics() };
   }
+  if (action.type === "sync") {
+    const gate = failIfBlocked();
+    if (gate) return gate;
+    const openedThreads = [];
+    const skippedBlankThreads = [];
+    const visitedKeys = new Set();
+    const maxSyncThreads = Math.max(1, Math.min(8, Number(action.maxSyncThreads ?? 4)));
+    const hist = await openHistoryPanel(action.historyWaitMs ?? 3000);
+    if (hist.gate) return hist.gate;
+    const initialList = findThreadCandidates();
+    const candidateCount = initialList.open.length + initialList.closed.length;
+    if (candidateCount === 0) {
+      const currentBlank = isThreadBlank();
+      if (!currentBlank) {
+        openedThreads.push({ threadId: null, label: "current", isBlank: false });
+      }
+      return {
+        ok: true,
+        stage: currentBlank ? "sync_empty" : "current_thread_only",
+        openedThreads,
+        skippedBlankThreads,
+        candidateCount: 0,
+        diagnostics: diagnostics(),
+      };
+    }
+    const initialPool = [...initialList.open, ...initialList.closed];
+    const preferredFound = new Set(initialPool.map(item => threadIdOf(item)).filter(id => id && preferredThreadIds.includes(id)));
+    const preferredVisited = new Set();
+    for (let i = 0; i < maxSyncThreads; i++) {
+      if (i > 0) {
+        const re = await openHistoryPanel(action.historyWaitMs ?? 1500);
+        if (re.gate) return re.gate;
+        if (!re.opened && findBackButton()) {
+          findBackButton().click?.();
+          await wait(300);
+          const re2 = await openHistoryPanel(action.historyWaitMs ?? 1500);
+          if (re2.gate) return re2.gate;
+        }
+      }
+      const list = findThreadCandidates();
+      const pool = [...list.open, ...list.closed];
+      const nextIndex = pool.findIndex((item, idx) => {
+        const key = candidateKeyOf(item, idx);
+        return key && !visitedKeys.has(key);
+      });
+      if (nextIndex < 0) break;
+      const next = pool[nextIndex];
+      const threadId = threadIdOf(next);
+      const threadLabel = threadLabelOf(next);
+      visitedKeys.add(candidateKeyOf(next, nextIndex));
+      next.click?.();
+      await waitForComposerOrDuplicate(action.threadOpenTimeoutMs ?? 4000);
+      const content = await waitForThreadContent(threadLabel, threadId, action.syncThreadWaitMs ?? 2000);
+      if (content.gate) return content.gate;
+      openedThreads.push({ threadId: threadId || null, label: threadLabel.slice(0, 120), isBlank: !!content.blank });
+      if (content.blank) skippedBlankThreads.push({ threadId: threadId || null, label: threadLabel.slice(0, 120) });
+      else if (threadId && preferredFound.has(threadId)) preferredVisited.add(threadId);
+      // Stop early only after every discovered preferred thread has been visited.
+      if (preferredFound.size > 0 && preferredVisited.size >= preferredFound.size) break;
+    }
+    return failIfBlocked() || {
+      ok: true,
+      stage: "synced_dom",
+      openedThreads,
+      skippedBlankThreads,
+      candidateCount,
+      diagnostics: diagnostics(),
+    };
+  }
   if (action.type === "fill_send") {
     const gate = failIfBlocked();
     if (gate) return gate;
@@ -721,7 +1169,7 @@ export async function performAppealDomAction(action = {}) {
     }
     const sent = await send(String(action.text || ""));
     if (!sent.ok) return sent;
-    return failIfBlocked() || { ok: true, stage: "sent", method: sent.method };
+    return failIfBlocked() || { ok: true, stage: "sent", method: sent.method, verified: sent.verified, verifiedBy: sent.verifiedBy };
   }
   if (action.type === "escalate") {
     const gate = failIfBlocked();
@@ -767,10 +1215,10 @@ export async function performAppealDomAction(action = {}) {
       };
     }
     const sent = await send(followup);
-    if (!sent.ok) return sent;
+    if (!sent.ok) return { ...sent, enteredVia: "duplicate" };
     await wait(Math.min(800, Math.max(0, Number(action.escalateWaitMs ?? 800))));
     const escalated = escalate();
-    return failIfBlocked() || { ok: true, stage: escalated ? "followed_up_and_escalated" : "followed_up", enteredVia: "duplicate" };
+    return failIfBlocked() || { ok: true, stage: escalated ? "followed_up_and_escalated" : "followed_up", enteredVia: "duplicate", method: sent.method, verified: sent.verified, verifiedBy: sent.verifiedBy };
   };
 
   if (nav.enteredVia === "duplicate" || hasDuplicatePrompt()) {
@@ -778,39 +1226,53 @@ export async function performAppealDomAction(action = {}) {
   }
   if (nav.enteredVia === "existing_thread") {
     const sent = await send(followup);
-    if (!sent.ok) return sent;
+    if (!sent.ok) return { ...sent, enteredVia: "existing_thread", threadId: nav.threadId || null, skippedBlankThreads: nav.skippedBlankThreads || [] };
     await wait(Math.min(800, Math.max(0, Number(action.escalateWaitMs ?? 800))));
     const escalated = escalate();
-    return failIfBlocked() || { ok: true, stage: escalated ? "followed_up_and_escalated" : "followed_up", enteredVia: "existing_thread" };
+    return failIfBlocked() || { ok: true, stage: escalated ? "followed_up_and_escalated" : "followed_up", enteredVia: "existing_thread", threadId: nav.threadId || null, skippedBlankThreads: nav.skippedBlankThreads || [], method: sent.method, verified: sent.verified, verifiedBy: sent.verifiedBy };
   }
 
-  const getAssistantSnapshot = () => {
-    const assistantNodes = nodes().filter(node => {
-      const role = String(node.getAttribute?.("data-message-role") || node.getAttribute?.("data-role") || node.getAttribute?.("data-author") || "").toLowerCase();
-      const testId = String(node.getAttribute?.("data-testid") || "");
-      const cls = String(node.getAttribute?.("class") || "");
-      return role === "assistant" || /assistant/i.test(testId) || /\bassistant[-_]message\b/i.test(cls);
-    });
-    return { count: assistantNodes.length, text: assistantNodes.map(n => (n.innerText || n.textContent || "").trim()).join("\n").trim() };
-  };
   const isGenerating = () => {
     const stopBtn = findButtons().find(item => matchesAnyLabel(item, [/stop\s*(generating|responding)?/i, /停止生成/i, /停止回复/i]));
     if (stopBtn) return true;
-    const tail = bodyText().slice(-300);
-    return /thinking|正在思考|typing|正在输入|generating|正在生成/i.test(tail);
+    return nodes().some(node => {
+      if (insideComposer(node) || isInsideMessageBubble(node)) return false;
+      if (node.getAttribute?.("aria-busy") === "true") return true;
+      if (node.getAttribute?.("role") === "progressbar") return true;
+      const testId = String(node.getAttribute?.("data-testid") || "");
+      const cls = String(node.getAttribute?.("class") || "");
+      if (/(typing|thinking|generating|streaming|spinner)/i.test(`${testId} ${cls}`)) return true;
+      const kids = node.children;
+      if (kids && kids.length > 0) return false;
+      const txt = String(node.innerText || node.textContent || "").trim();
+      return txt.length > 0 && txt.length <= 32 && /^(thinking|typing|generating|正在思考|正在输入|正在生成)[.…\s]*$/i.test(txt);
+    });
   };
-  const stripDraftEcho = (fullText, draftText) => {
-    let out = String(fullText || "").replace(/\s+/g, " ").trim();
-    const target = String(draftText || "").replace(/\s+/g, " ").trim();
-    if (target) out = out.split(target).join(" ").replace(/\s+/g, " ").trim();
-    return out;
+  const stripDraftEcho = (fullText, draftText, extraEchoes = []) => {
+    let out = normalizeText(fullText);
+    for (const raw of [draftText, ...extraEchoes]) {
+      const target = normalizeText(raw);
+      if (!target) continue;
+      out = out.split(target).join(" ");
+      // Also strip sentence-level fragments when ChatKit wraps paragraphs differently.
+      for (const part of target.split(/(?<=[.!?。！？])\s+/)) {
+        const piece = part.trim();
+        if (piece.length >= 20) out = out.split(piece).join(" ");
+      }
+    }
+    return stripUiChrome(out.replace(/\s+/g, " ").trim());
+  };
+  const newMeaningfulDiff = (current, base) => {
+    const curWords = String(current || "").split(/\s+/).filter(Boolean);
+    const baseSet = new Set(String(base || "").split(/\s+/).filter(Boolean));
+    return curWords.filter(word => !baseSet.has(word)).join(" ").trim();
   };
   const draftText = String(action.draft || "");
   const beforeAssistant = getAssistantSnapshot();
-  const beforeReplyBase = stripDraftEcho(bodyText(), draftText);
+  const beforeReplyBase = stripDraftEcho(collectNonComposerText(chat), draftText, [getUserSnapshot().text]);
 
   const firstSend = await send(draftText);
-  if (!firstSend.ok) return firstSend;
+  if (!firstSend.ok) return { ...firstSend, enteredVia: nav.enteredVia, skippedBlankThreads: nav.skippedBlankThreads || [] };
   const replyWaitMs = Math.min(120_000, Math.max(100, Number(action.replyTimeoutMs) || 90_000));
   const pollMs = Math.min(1000, Math.max(50, Number(action.pollIntervalMs) || 1000));
   const minStablePolls = Math.max(1, Math.min(5, Number(action.minReplyStablePolls) || 2));
@@ -828,8 +1290,9 @@ export async function performAppealDomAction(action = {}) {
     if (assistant.count > beforeAssistant.count || (assistant.text && assistant.text !== beforeAssistant.text)) {
       candidate = assistant.text;
     } else {
-      const stripped = stripDraftEcho(bodyText(), draftText);
-      if (stripped && stripped !== beforeReplyBase) candidate = stripped;
+      const stripped = stripDraftEcho(collectNonComposerText(chat), draftText, [getUserSnapshot().text]);
+      const diff = newMeaningfulDiff(stripped, beforeReplyBase);
+      if (diff.length >= 12) candidate = diff;
     }
     if (!candidate || isGenerating()) {
       lastCandidate = candidate;
@@ -853,12 +1316,22 @@ export async function performAppealDomAction(action = {}) {
     return {
       ...secondSend,
       sentFirst: true,
+      enteredVia: nav.enteredVia,
+      skippedBlankThreads: nav.skippedBlankThreads || [],
       reason: `客服已回复，但发送跟进失败：${secondSend.reason}`,
     };
   }
   await wait(Math.min(800, Math.max(0, Number(action.escalateWaitMs ?? 800))));
   const escalated = escalate();
-  return failIfBlocked() || { ok: true, stage: escalated ? "sent_and_escalated" : "followed_up", enteredVia: nav.enteredVia };
+  return failIfBlocked() || {
+    ok: true,
+    stage: escalated ? "sent_and_escalated" : "followed_up",
+    enteredVia: nav.enteredVia,
+    skippedBlankThreads: nav.skippedBlankThreads || [],
+    method: secondSend.method,
+    verified: !!(firstSend.verified && secondSend.verified),
+    verifiedBy: secondSend.verifiedBy || firstSend.verifiedBy,
+  };
 }
 
 // Recursively collects frames from CDP Page.getFrameTree.
@@ -872,7 +1345,69 @@ function flattenFrameTree(node, out = []) {
 // Coordinates main-page inspection, ChatKit widget expansion, cross-origin iframe
 // execution (both OOPIF via Target.getTargets and same-process via Page.getFrameTree
 // + Page.createIsolatedWorld), and imperative ChatKit API fallback.
-export async function runAppealDomAction(action, { send, evaluate, mainSessionId, getReplySeq = () => 0, isStopped = () => false } = {}) {
+export async function runAppealDomAction(action, {
+  send,
+  evaluate,
+  mainSessionId,
+  getReplySeq = () => 0,
+  getUserMessageSeq = () => 0,
+  getMessageSeq = () => 0,
+  getSnapshotSeq = () => 0,
+  isStopped = () => false,
+} = {}) {
+  const beforeReplySeq = getReplySeq();
+  const beforeUserSeq = getUserMessageSeq();
+  const beforeMessageSeq = getMessageSeq();
+  const beforeSnapshotSeq = getSnapshotSeq();
+
+  const waitForSendReceipt = async (timeoutMs = 2_000, refUserSeq = beforeUserSeq, refReplySeq = beforeReplySeq) => {
+    const deadline = Date.now() + Math.max(0, Math.min(10_000, Number(timeoutMs)));
+    while (Date.now() <= deadline) {
+      if (isStopped()) return false;
+      if (getUserMessageSeq() > refUserSeq || getReplySeq() > refReplySeq) return true;
+      if (Date.now() >= deadline) break;
+      await pause(200);
+    }
+    return getUserMessageSeq() > refUserSeq || getReplySeq() > refReplySeq;
+  };
+  const waitForSyncCapture = async (timeoutMs = 4_000) => {
+    const deadline = Date.now() + Math.max(0, Math.min(15_000, Number(timeoutMs)));
+    let stable = 0;
+    let prev = -1;
+    while (Date.now() <= deadline) {
+      if (isStopped()) break;
+      const cur = getMessageSeq() + getSnapshotSeq();
+      if (cur > beforeMessageSeq + beforeSnapshotSeq) {
+        if (cur === prev) { stable++; if (stable >= 3) break; }
+        else { prev = cur; stable = 0; }
+      }
+      if (Date.now() >= deadline) break;
+      await pause(300);
+    }
+  };
+  const finalizeOutcome = async (result) => {
+    if (action.type === "sync" && result?.ok) {
+      await waitForSyncCapture(action.syncCaptureWaitMs ?? 2_000);
+      return result;
+    }
+    if (result?.stage === "send_unverified" && result?.sentAttempted) {
+      const canRescueAuto = action.type === "auto"
+        && (result.enteredVia === "existing_thread" || result.enteredVia === "duplicate" || result.sentFirst === true);
+      if (action.type === "fill_send" || canRescueAuto) {
+        if (await waitForSendReceipt(action.sendReceiptWaitMs ?? 2_000)) {
+          return {
+            ...result,
+            ok: true,
+            stage: action.type === "fill_send" ? "sent" : "followed_up",
+            verified: true,
+            verifiedBy: "capture",
+          };
+        }
+      }
+    }
+    return result;
+  };
+
   const inspect = await evaluate(
     `(${inspectAppealPage.toString()})(${JSON.stringify({ expandTimeoutMs: 12_000, iframeWaitMs: action.iframeWaitMs ?? 8_000 })})`,
     mainSessionId,
@@ -951,7 +1486,7 @@ export async function runAppealDomAction(action, { send, evaluate, mainSessionId
           const frameResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(frameAction)})`, iframeSessionId, 130_000);
           // Once we executed inside the real ChatKit frame, return its exact outcome
           // instead of masking it or risking duplicate sends via sendUserMessage.
-          return frameResult;
+          return await finalizeOutcome(frameResult);
         }
       } catch (error) {
         return {
@@ -987,7 +1522,7 @@ export async function runAppealDomAction(action, { send, evaluate, mainSessionId
               diagnostics: sanitizedDiagnostics(inspect),
             };
           }
-          return response?.result?.value;
+          return await finalizeOutcome(response?.result?.value);
         }
       } catch (error) {
         return {
@@ -1010,16 +1545,30 @@ export async function runAppealDomAction(action, { send, evaluate, mainSessionId
     allowImperative: !isCrossOrigin && inspect.hasSendUserMessage,
   };
   const mainResult = await evaluate(`(${performAppealDomAction.toString()})(${JSON.stringify(mainAction)})`, mainSessionId, 130_000);
-  if (mainResult?.ok || mainResult?.sentFirst || mainResult?.code === "manual_intervention" || mainResult?.code === "timeout") return mainResult;
+  if (mainResult?.ok || mainResult?.sentFirst || mainResult?.sentAttempted || mainResult?.code === "manual_intervention" || mainResult?.code === "timeout") {
+    return await finalizeOutcome(mainResult);
+  }
 
   // Last-resort imperative send ONLY when neither OOPIF nor same-process subframe could be accessed
   // AND ChatKit exposes sendUserMessage({ text }).
   if (isCrossOrigin && inspect.hasSendUserMessage && ["fill_send", "auto"].includes(action.type)) {
     const value = action.type === "fill_send" ? String(action.text || "") : String(action.draft || "");
     const beforeSeq = getReplySeq();
+    const beforeSendUserSeq = getUserMessageSeq();
     try {
       await evaluate(`(async()=>{const c=document.querySelector('openai-chatkit');if(!c?.sendUserMessage)throw new Error('missing');await c.sendUserMessage({text:${JSON.stringify(value)}});return true;})()`, mainSessionId, 20_000);
-      if (action.type === "fill_send") return { ok: true, stage: "sent", method: "sendUserMessage" };
+      if (action.type === "fill_send") {
+        const confirmed = await waitForSendReceipt(action.sendReceiptWaitMs ?? 4_000, beforeSendUserSeq, beforeSeq);
+        if (!confirmed) {
+          return {
+            ok: false, code: "not_verified", stage: "send_unverified", method: "sendUserMessage",
+            verified: false, sentAttempted: true,
+            reason: "已调用 sendUserMessage 发送消息，但未收到任何 ChatKit 消息回执（stage=send_unverified），已拦截假成功，请人工核查。",
+            diagnostics: sanitizedDiagnostics(inspect),
+          };
+        }
+        return { ok: true, stage: "sent", method: "sendUserMessage", verified: true, verifiedBy: "capture" };
+      }
       const deadline = Date.now() + Math.min(90_000, Math.max(100, Number(action.replyTimeoutMs) || 90_000));
       while (Date.now() < deadline) {
         if (isStopped()) return { ok: false, code: "stopped", stage: "stopped", sentFirst: true, reason: "申诉浏览器已关闭，已停止等待回复。" };
@@ -1033,8 +1582,19 @@ export async function runAppealDomAction(action, { send, evaluate, mainSessionId
           diagnostics: sanitizedDiagnostics(inspect),
         };
       }
+      const beforeFollowupUserSeq = getUserMessageSeq();
+      const beforeFollowupReplySeq = getReplySeq();
       await evaluate(`(async()=>{const c=document.querySelector('openai-chatkit');if(!c?.sendUserMessage)throw new Error('missing');await c.sendUserMessage({text:${JSON.stringify(String(action.followup || ""))}});return true;})()`, mainSessionId, 20_000);
-      return { ok: true, stage: "followed_up", method: "sendUserMessage" };
+      const followupConfirmed = await waitForSendReceipt(action.sendReceiptWaitMs ?? 4_000, beforeFollowupUserSeq, beforeFollowupReplySeq);
+      if (!followupConfirmed) {
+        return {
+          ok: false, code: "not_verified", stage: "send_unverified", method: "sendUserMessage",
+          sentFirst: true, sentAttempted: true, verified: false,
+          reason: "已调用 sendUserMessage 发送跟进，但未收到真实 ChatKit 消息回执（stage=send_unverified），已拦截假成功，请人工核查。",
+          diagnostics: sanitizedDiagnostics(inspect),
+        };
+      }
+      return { ok: true, stage: "followed_up", method: "sendUserMessage", verified: true, verifiedBy: "capture" };
     } catch {
       return mainResult;
     }
@@ -1109,16 +1669,24 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
     args.push(`--proxy-server=${proxy.protocol}//${proxy.host}`);
     if (!allowLocalCallbacks) args.push("--proxy-bypass-list=<-loopback>");
   }
-  let child, stopped = false, nextId = 0, sessionId, pending = Buffer.alloc(0), replySeq = 0;
+  let child, stopped = false, nextId = 0, sessionId, pending = Buffer.alloc(0);
+  let replySeq = 0, userMessageSeq = 0, messageSeq = 0, snapshotSeq = 0;
   const seenSupportIds = new Set();
+  const seenUserIds = new Set();
   const requests = new Map();
   const handleCapturedMessage = message => {
-    // Only live completed support messages advance replySeq; history snapshot refreshes never trigger it.
-    if (message && !message.kind && message.role === "support" && message.complete === true && message.threadId && message.id) {
+    if (message?.kind === "snapshot") {
+      snapshotSeq++;
+      messageSeq += Array.isArray(message.messages) ? message.messages.filter(m => m?.text).length : 0;
+    } else if (message && message.threadId && message.id) {
+      messageSeq++;
       const key = `${message.threadId}:${message.id}`;
-      if (!seenSupportIds.has(key)) {
+      if (message.role === "support" && message.complete === true && !seenSupportIds.has(key)) {
         seenSupportIds.add(key);
         replySeq++;
+      } else if (message.role === "user" && !seenUserIds.has(key)) {
+        seenUserIds.add(key);
+        userMessageSeq++;
       }
     }
     onMessage(message);
@@ -1217,7 +1785,19 @@ export async function launchAppealBrowser({ proxyUrl, onExit = () => {}, onMessa
     };
     return {
       pid: child.pid, close, send, evaluate,
-      domAction: action => runAppealDomAction(action, { send, evaluate, mainSessionId, getReplySeq: () => replySeq, isStopped: () => stopped }),
+      domAction: action => runAppealDomAction(action, {
+        send,
+        evaluate,
+        mainSessionId,
+        getReplySeq: () => replySeq,
+        getUserMessageSeq: () => userMessageSeq,
+        getMessageSeq: () => messageSeq,
+        getSnapshotSeq: () => snapshotSeq,
+        isStopped: () => stopped,
+      }),
+      getCaptureStats: () => ({
+        replySeq, userMessageSeq, messageSeq, snapshotSeq,
+      }),
       evaluateMain: expression => evaluate(expression, mainSessionId),
       navigate: async (url = HELP_URL) => {
         if (followPopups) {
