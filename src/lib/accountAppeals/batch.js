@@ -56,6 +56,9 @@ async function runOne(task, item) {
   } catch (error) {
     item.status = task.cancelled ? "stopped" : "error"; item.stage = task.cancelled ? "已停止" : "需人工介入";
     item.summary = error.public ? error.message : "自动申诉失败，请人工处理。";
+    if (!task.cancelled) {
+      console.warn("[ACCOUNT_APPEAL_BATCH]", JSON.stringify({ taskId: task.id, account: item.account, mode: task.mode, stage: item.stage, summary: item.summary }));
+    }
   } finally {
     if (session) {
       try { await appealAction(session.id, owner, { type: "close" }); } catch { /* Session cleanup is best effort. */ }
